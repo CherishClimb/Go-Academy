@@ -1,0 +1,219 @@
+{
+  "locale": "en",
+  "rows": {
+    "beginner": "Beginner (30k–16k)",
+    "15k-9k": "Intermediate (15k–9k)",
+    "8k-4k": "Advanced (8k–4k)",
+    "3k-1k": "Dan Rush (3k–1k)",
+    "1d-3d": "Low Dan (1d–3d)"
+  },
+  "columns": {
+    "opening": "Opening",
+    "middle": "Middle Game",
+    "endgame": "Endgame",
+    "tsumego": "Tsumego",
+    "semeai": "Semeai"
+  },
+  "units": {
+    "beginner-opening": {
+      "title": "Opening Basics: Corners to Sides",
+      "summary": "Understand corners, sides, and center, and build a sound opening order.",
+      "objectives": [
+        "Distinguish corners, sides, and center",
+        "Choose sensible corner-occupying points on an empty board"
+      ]
+    },
+    "beginner-middle": {
+      "title": "Connecting and Cutting",
+      "summary": "Learn to protect your own stones while spotting cutting points for both sides.",
+      "objectives": [
+        "Recognize connected groups of stones",
+        "Spot and defend direct cutting points"
+      ]
+    },
+    "beginner-endgame": {
+      "title": "Intro to Endgame & Counting",
+      "summary": "Identify open territorial borders and practice finishing simple games cleanly.",
+      "objectives": [
+        "Find unfinished territory boundaries",
+        "Compare the size of basic endgame moves"
+      ]
+    },
+    "beginner-tsumego": {
+      "title": "Liberties, Eyes & Two-Eye Life",
+      "summary": "Start from counting liberties to recognize real eyes, false eyes, and basic living shapes.",
+      "objectives": [
+        "Accurately count the liberties of a group",
+        "Distinguish true eyes from false eyes"
+      ]
+    },
+    "beginner-semeai": {
+      "title": "Liberty Races & Filling Liberties",
+      "summary": "Practice simple capturing races without shared liberties (dame).",
+      "objectives": [
+        "Count outside liberties for both sides",
+        "Choose an effective order to reduce liberties"
+      ]
+    },
+    "elementary-opening": {
+      "title": "Enclosures, Approaches & Extensions",
+      "summary": "Learn standard opening moves and how stones work together across corners and sides.",
+      "objectives": [
+        "Understand the purpose of corner enclosures and approaches",
+        "Choose the right direction for side extensions"
+      ]
+    },
+    "elementary-middle": {
+      "title": "Good Shape & Basic Tesuji",
+      "summary": "Recognize fundamental tactical motifs including double atari, ladders, and nets.",
+      "objectives": [
+        "Spot double atari opportunities",
+        "Read whether a simple ladder works"
+      ]
+    },
+    "elementary-endgame": {
+      "title": "Sente and Gote Endgame",
+      "summary": "Observe forcing follow-ups and develop endgame move-order awareness.",
+      "objectives": [
+        "Distinguish sente from gote endgame plays",
+        "Compare common corner and side endgame choices"
+      ]
+    },
+    "elementary-tsumego": {
+      "title": "Basic Life & Death Vital Points",
+      "summary": "Practice making life and killing in basic eye shapes such as straight-three and bent-three.",
+      "objectives": [
+        "Identify vital points of basic eye shapes",
+        "Read simple eye-making and eye-destroying sequences"
+      ]
+    },
+    "elementary-semeai": {
+      "title": "Shared vs. Outside Liberties",
+      "summary": "Understand how shared liberties affect move order in eye-less capturing races.",
+      "objectives": [
+        "Distinguish shared liberties from outside liberties",
+        "Recognize when to fill outside liberties first"
+      ]
+    },
+    "intermediate-opening": {
+      "title": "Joseki Selection & Whole-Board Direction",
+      "summary": "Select fundamental joseki and direction of play based on surrounding stones.",
+      "objectives": [
+        "Compare the roles of territory and outside influence",
+        "Choose joseki direction according to nearby stones"
+      ]
+    },
+    "intermediate-middle": {
+      "title": "Weak Groups, Attack, Defense & Sabaki",
+      "summary": "Build attacking or stabilizing plans around strong and weak groups.",
+      "objectives": [
+        "Identify weak groups needing attention on both sides",
+        "Use contact plays to settle and improve local shape"
+      ]
+    },
+    "intermediate-endgame": {
+      "title": "Endgame Value & Reverse Sente",
+      "summary": "Calculate local point swings and recognize the value of reverse sente.",
+      "objectives": [
+        "Calculate the point value of simple gote endgame plays",
+        "Decide when to play reverse sente against an opponent's sente"
+      ]
+    },
+    "intermediate-tsumego": {
+      "title": "Expanding and Reducing Eye Space",
+      "summary": "Practice multi-step life-and-death reading along eye-space boundaries.",
+      "objectives": [
+        "Find key points that maximize your eye space",
+        "Read eye-destroying sequences against strongest resistance"
+      ]
+    },
+    "intermediate-semeai": {
+      "title": "Eye vs. No-Eye Semeai & Extending Liberties",
+      "summary": "Incorporate eye liberties and liberty-extending tesuji into capturing race reading.",
+      "objectives": [
+        "Analyze how an eye changes liberty counts",
+        "Spot tesuji that increase your group's liberties"
+      ]
+    },
+    "advanced-opening": {
+      "title": "Opening Efficiency & Invasion Timing",
+      "summary": "Judge invasions vs. reductions using thickness, aji, and moyo potential.",
+      "objectives": [
+        "Evaluate moyo borders and underlying weaknesses",
+        "Weigh the risks and rewards of invading versus reducing"
+      ]
+    },
+    "advanced-middle": {
+      "title": "Sacrifices and Trades",
+      "summary": "Make strategic give-and-take decisions using local reading and global judgment.",
+      "objectives": [
+        "Identify useful sacrifice stones and squeeze tesuji",
+        "Compare territory and thickness before and after a trade"
+      ]
+    },
+    "advanced-endgame": {
+      "title": "Compound Endgame & Follow-Up Order",
+      "summary": "Handle endgame plays with follow-up aji and conditional sente.",
+      "objectives": [
+        "Calculate follow-up gains in compound endgame positions",
+        "Sequence multiple local endgame areas accurately"
+      ]
+    },
+    "advanced-tsumego": {
+      "title": "Ko Life & Tenacious Resistance",
+      "summary": "Compare unconditional life, ko, and unconditional death outcomes.",
+      "objectives": [
+        "Read ko-creating defensive resources",
+        "Distinguish clean kills from ko-kill variations"
+      ]
+    },
+    "advanced-semeai": {
+      "title": "Shortage of Liberties & Semeai Tesuji",
+      "summary": "Combine throw-ins, snapbacks, and damezumari for maximum liberty efficiency.",
+      "objectives": [
+        "Recognize liberty shortages caused by self-atari / damezumari",
+        "Count true liberties after sacrifice throw-ins"
+      ]
+    },
+    "dan-opening": {
+      "title": "Whole-Board Strategy & Opening Evaluation",
+      "summary": "Compare opening plans based on efficiency, initiative, and long-term follow-ups.",
+      "objectives": [
+        "Formulate a coherent whole-board opening plan",
+        "Explain pros and cons of candidate opening variations"
+      ]
+    },
+    "dan-middle": {
+      "title": "Positional Judgment & Attack/Defense Decisions",
+      "summary": "Adapt middle-game strategy according to the score balance and group burdens.",
+      "objectives": [
+        "Estimate the position combining cash territory and potential",
+        "Choose attacking or defensive plans matching the game state"
+      ]
+    },
+    "dan-endgame": {
+      "title": "Precision Endgame & Ko-Threat Management",
+      "summary": "Balance exact point counts, sente/gote, and ko threats near the end of the game.",
+      "objectives": [
+        "Accurately compare closely valued endgame plays",
+        "Judge how preserving ko threats affects endgame move order"
+      ]
+    },
+    "dan-tsumego": {
+      "title": "Complex Life & Death Verification",
+      "summary": "Verify full variation trees against the opponent's strongest local resistance.",
+      "objectives": [
+        "Systematically enumerate key defensive resistances",
+        "Compare ko, seki, and unconditional life outcomes"
+      ]
+    },
+    "dan-semeai": {
+      "title": "Multi-Group Semeai & Global Trade-Offs",
+      "summary": "Evaluate complex capturing races involving multiple groups, ko, and tenuki trades.",
+      "objectives": [
+        "Calculate liberty-filling order across multiple interacting groups",
+        "Compare finishing the capturing race versus switching elsewhere"
+      ]
+    }
+  }
+}

@@ -1,0 +1,478 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function hasProfile() {
+      return isSignedIn() && exists(userPath(request.auth.uid));
+    }
+
+    function me() {
+      return get(userPath(request.auth.uid)).data;
+    }
+
+    function isActive() {
+      return hasProfile() && me().status == 'active';
+    }
+
+    function isAdmin() {
+      return isActive() && me().role == 'admin';
+    }
+
+    function isTeacher() {
+      return isActive() && me().role == 'teacher';
+    }
+
+    function isTeacherOrAdmin() {
+      return isActive() && (me().role == 'teacher' || me().role == 'admin');
+    }
+
+    // ---------------------------------------------------------
+    // users/{uid}
+    // Single-source-of-truth note: classIds[] is NOT stored here.
+    // Enrollment lives solely in classes/{classId}.studentIds[].
+    // ---------------------------------------------------------
+    match /users/{uid} {
+      // Users can read their own profile (including while status == 'pending').
+      // Active teachers and admins can read user profiles for approval & rosters.
+      allow read: if (isSignedIn() && request.auth.uid == uid) || isTeacherOrAdmin();
+
+      // Self-registration MUST create role == 'student' and status == 'pending'.
+      // No client can self-assign teacher/admin or self-activate.
+      allow create: if (
+        isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == 'student'
+        && request.resource.data.status == 'pending'
+        && request.resource.data.keys().hasOnly([
+          'email',
+          'displayName',
+          'role',
+          'status',
+          'rank',
+          'createdAt',
+          'updatedAt'
+        ])
+      ) || (
+        isAdmin()
+        && request.resource.data.role in ['student', 'teacher', 'admin']
+        && request.resource.data.status in ['pending', 'active']
+      );
+
+      // Update permissions:
+      // 1) Self: can only edit displayName, rank, updatedAt (NEVER role or status).
+      // 2) Teacher: can only flip a student's status ('pending' <-> 'active') or rank (NEVER role).
+      // 3) Admin: can manage role ('student' | 'teacher' | 'admin') and status.
+      allow update: if (
+        isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.status == resource.data.status
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName',
+          'rank',
+          'updatedAt'
+        ])
+      ) || (
+        isTeacher()
+        && resource.data.role == 'student'
+        && request.resource.data.role == 'student'
+        && request.resource.data.status in ['pending', 'active']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status',
+          'rank',
+          'updatedAt'
+        ])
+      ) || (
+        isAdmin()
+        && request.resource.data.role in ['student', 'teacher', 'admin']
+        && request.resource.data.status in ['pending', 'active']
+      );
+
+      allow delete: if isAdmin();
+
+      // Student Progression, Awards & Study Vault (1 Spark-safe summary doc: main)
+      match /academyProgress/{docId} {
+        allow read: if (isActive() && request.auth.uid == uid) || isTeacherOrAdmin();
+        allow create, update: if docId == 'main'
+          && ((isActive() && request.auth.uid == uid) || isTeacherOrAdmin())
+          && request.resource.data.totalPoints is int
+          && request.resource.data.totalPoints >= 0
+          && request.resource.data.vaultPuzzleIds is list
+          && request.resource.data.masteredPuzzleIds is list;
+        allow delete: if isAdmin();
+      }
+    }
+
+    // ---------------------------------------------------------
+    // classes/{classId}
+    // Single source of truth for student enrollment (studentIds[]).
+    // ---------------------------------------------------------
+    match /classes/{classId} {
+      allow read: if isAdmin()
+        || (isTeacher() && resource.data.teacherId == request.auth.uid)
+        || (isActive() && request.auth.uid in resource.data.studentIds);
+
+      allow create: if (
+        isAdmin()
+        || (isTeacher() && request.resource.data.teacherId == request.auth.uid)
+      )
+      && request.resource.data.name is string
+      && request.resource.data.name.size() > 0
+      && request.resource.data.tier is string
+      && request.resource.data.studentIds is list
+      && request.resource.data.archived is bool;
+
+      // Teachers can manage their own classes (including atomic writeBatch transfers
+      // between two classes they own). Cross-teacher transfers require an admin.
+      allow update: if (
+        isAdmin()
+        || (
+          isTeacher()
+          && resource.data.teacherId == request.auth.uid
+          && request.resource.data.teacherId == request.auth.uid
+        )
+      )
+      && request.resource.data.studentIds is list
+      && request.resource.data.archived is bool;
+
+      allow delete: if isAdmin();
+    }
+
+    // Phase 3 additions. Existing users/classes permissions above are unchanged.
+    function phase3Class(classId) {
+      return get(/databases/$(database)/documents/classes/$(classId)).data;
+    }
+
+    function isClassTeacher(classId) {
+      return isTeacher() && phase3Class(classId).teacherId == request.auth.uid;
+    }
+
+    function isEnrolledStudent(classId) {
+      return isActive() && me().role == 'student'
+        && request.auth.uid in phase3Class(classId).studentIds;
+    }
+
+    function phase3Teacher(classId) {
+      return isAdmin() || isClassTeacher(classId);
+    }
+
+    function phase3Member(classId) {
+      return phase3Teacher(classId) || isEnrolledStudent(classId);
+    }
+
+    function validBoard(data, classId) {
+      return data.keys().hasOnly(['boardSize', 'controlMode', 'activeStudentUid',
+          'rootNodeId', 'nodes', 'studentNodes', 'activeNodeId', 'sourceGameId',
+          'version', 'updatedBy', 'updatedAt'])
+        && data.boardSize in [9, 13, 19]
+        && data.controlMode in ['teacher_only', 'selected_student', 'unlocked']
+        && ((data.controlMode == 'selected_student'
+            && data.activeStudentUid is string
+            && data.activeStudentUid in phase3Class(classId).studentIds)
+          || (data.controlMode != 'selected_student' && data.activeStudentUid == null))
+        && data.rootNodeId is string && data.nodes is map && data.studentNodes is map
+        && data.rootNodeId in data.nodes
+        && data.nodes.size() + data.studentNodes.size() <= 2000
+        && !data.studentNodes.keys().hasAny(data.nodes.keys())
+        && data.activeNodeId is string
+        && (data.activeNodeId in data.nodes || data.activeNodeId in data.studentNodes)
+        && (data.sourceGameId == null || data.sourceGameId is string)
+        && data.version is int && data.version > 0
+        && data.updatedBy == request.auth.uid && data.updatedAt == request.time;
+    }
+
+    match /classes/{classId}/boards/{boardId} {
+      allow read: if phase3Member(classId);
+      allow create: if boardId == 'live' && phase3Teacher(classId)
+        && request.resource.data.version == 1 && validBoard(request.resource.data, classId);
+      allow delete: if phase3Teacher(classId);
+      allow update: if boardId == 'live'
+        && validBoard(request.resource.data, classId)
+        && request.resource.data.version == resource.data.version + 1
+        && (phase3Teacher(classId) || (
+          isEnrolledStudent(classId)
+          && (resource.data.controlMode == 'unlocked'
+            || (resource.data.controlMode == 'selected_student'
+              && resource.data.activeStudentUid == request.auth.uid))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'studentNodes', 'activeNodeId', 'version', 'updatedBy', 'updatedAt'
+          ])
+        ));
+    }
+
+    // Class-scoped Warm-up sessions (1/3/5/10 min) + accuracy leaderboard results
+    match /classes/{classId}/warmups/{warmupId} {
+      allow read: if phase3Member(classId);
+      allow create, update: if warmupId == 'active'
+        && phase3Teacher(classId)
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.mode in ['rush', 'set']
+        && request.resource.data.durationSec in [60, 180, 300, 600, 900, 1200]
+        && request.resource.data.active is bool
+        && request.resource.data.puzzleIds is list
+        && request.resource.data.inlinePuzzles is list
+        && request.resource.data.inlinePuzzles.size() <= 50;
+      allow delete: if phase3Teacher(classId);
+
+      match /results/{studentUid} {
+        allow read: if phase3Member(classId);
+        allow create, update: if warmupId == 'active'
+          && phase3Member(classId)
+          && request.auth.uid == studentUid
+          && request.resource.data.accuracyPct is number
+          && request.resource.data.accuracyPct >= 0
+          && request.resource.data.accuracyPct <= 100
+          && request.resource.data.solvedCount is int
+          && request.resource.data.attemptedCount is int;
+        allow delete: if phase3Teacher(classId);
+      }
+    }
+
+    // Live Classroom Next-Move Poll (teacher pushes position, students each pick 1 intersection)
+    match /classes/{classId}/livePolls/{pollDoc} {
+      allow read: if phase3Member(classId);
+      allow create, update: if pollDoc == 'active'
+        && phase3Teacher(classId)
+        && request.resource.data.pollId is string
+        && request.resource.data.boardSize is int
+        && request.resource.data.boardSize >= 2
+        && request.resource.data.boardSize <= 19
+        && request.resource.data.toPlay in ['B', 'W']
+        && request.resource.data.stones is list
+        && request.resource.data.active is bool
+        && request.resource.data.revealToStudents is bool;
+      allow delete: if phase3Teacher(classId);
+
+      match /picks/{studentUid} {
+        allow read: if phase3Member(classId);
+        allow create, update: if pollDoc == 'active'
+          && phase3Member(classId)
+          && request.auth.uid == studentUid
+          && request.resource.data.pollId is string
+          && request.resource.data.displayName is string
+          && request.resource.data.x is int
+          && request.resource.data.y is int;
+        allow delete: if phase3Teacher(classId);
+      }
+    }
+
+    function validHandicap(size, handicap) {
+      return handicap is int && (handicap == 0
+        || (handicap >= 2 && handicap <= (size == 9 ? 5 : 9)));
+    }
+
+    function gameParticipant(data) {
+      return request.auth.uid == data.blackUid || request.auth.uid == data.whiteUid;
+    }
+
+    function validGame(data, gameId) {
+      return data.keys().hasOnly(['id', 'classId', 'boardSize', 'ruleset', 'handicap', 'komi',
+          'timeControl', 'clock', 'scoring', 'status',
+          'blackUid', 'blackName', 'whiteUid', 'whiteName', 'toPlay', 'moves',
+          'consecutivePasses', 'result', 'sgf', 'reviewRequested', 'reviewedAt',
+          'version', 'createdAt', 'updatedAt', 'finishedAt'])
+        && data.id == gameId && data.classId is string
+        && data.boardSize in [9, 13, 19] && validHandicap(data.boardSize, data.handicap)
+        && (!('ruleset' in data) || data.ruleset in ['chinese', 'japanese'])
+        && data.komi is number && data.komi >= 0 && data.komi <= 15
+        && data.status in ['open', 'active', 'scoring', 'finished', 'cancelled']
+        && data.blackUid is string && data.blackName is string && data.blackName.size() > 0
+        && (data.whiteUid == null || (data.whiteUid is string && data.whiteUid != data.blackUid))
+        && (data.whiteName == null || data.whiteName is string)
+        && data.toPlay in ['B', 'W'] && data.moves is list && data.moves.size() <= 1500
+        && data.consecutivePasses is int && data.consecutivePasses >= 0 && data.consecutivePasses <= 2
+        && (data.result == null || data.result is string)
+        && (data.sgf == null || (data.sgf is string && data.sgf.size() <= 750000))
+        && data.reviewRequested is bool
+        && (data.reviewedAt == null || data.reviewedAt is timestamp)
+        && data.version is int && data.version > 0 && data.createdAt is timestamp
+        && data.updatedAt == request.time
+        && (data.finishedAt == null || data.finishedAt is timestamp);
+    }
+
+    function cancelGame(before, after) {
+      return before.status == 'open' && after.status == 'cancelled'
+        && (request.auth.uid == before.blackUid || phase3Teacher(before.classId))
+        && after.diff(before).affectedKeys().hasOnly(['status', 'version', 'updatedAt']);
+    }
+
+    function joinGame(before, after) {
+      return before.status == 'open' && before.whiteUid == null && after.status == 'active'
+        && request.auth.uid != before.blackUid && after.whiteUid == request.auth.uid
+        && after.whiteName is string && after.whiteName.size() > 0
+        && after.diff(before).affectedKeys().hasOnly(['whiteUid', 'whiteName', 'status', 'clock', 'version', 'updatedAt']);
+    }
+
+    function validNewMove(move, before) {
+      return move is map && move.color == before.toPlay
+        && ((move.type == 'pass' && move.keys().hasOnly(['type', 'color']))
+          || (move.type == 'play' && move.keys().hasOnly(['type', 'color', 'x', 'y'])
+            && move.x is int && move.y is int
+            && move.x >= 0 && move.y >= 0 && move.x < before.boardSize && move.y < before.boardSize));
+    }
+
+    // Prefix equality prevents rewriting earlier moves, even repeated passes.
+    // Rules do not implement flood-fill, suicide or ko; the pure client engine does.
+    function playGame(before, after) {
+      let move = after.moves[before.moves.size()];
+      return before.status == 'active' && after.status in ['active', 'scoring', 'finished']
+        && request.auth.uid == (before.toPlay == 'B' ? before.blackUid : before.whiteUid)
+        && after.moves.size() == before.moves.size() + 1
+        && after.moves == before.moves.concat([move]) && validNewMove(move, before)
+        && after.toPlay == (before.toPlay == 'B' ? 'W' : 'B')
+        && after.consecutivePasses == (move.type == 'pass' ? before.consecutivePasses + 1 : 0)
+        && ((after.consecutivePasses == 2 && after.status == 'scoring' && after.scoring is map)
+          || (after.consecutivePasses == 2 && after.status == 'finished'
+            && after.result is string && after.sgf is string && after.finishedAt == request.time)
+          || (after.consecutivePasses < 2 && after.status == 'active'
+            && after.result == null && after.sgf == null && after.finishedAt == null))
+        && after.diff(before).affectedKeys().hasOnly(['moves', 'toPlay', 'consecutivePasses',
+          'status', 'clock', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
+    }
+
+    function resignGame(before, after) {
+      return before.status in ['active', 'scoring'] && after.status == 'finished' && gameParticipant(before)
+        && after.result == (request.auth.uid == before.blackUid ? 'W+R' : 'B+R')
+        && after.sgf is string && after.finishedAt == request.time
+        && after.diff(before).affectedKeys().hasOnly(['status', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
+    }
+
+    function scoringPhaseUpdate(before, after) {
+      return before.status == 'scoring'
+        && (gameParticipant(before) || phase3Teacher(before.classId))
+        && (
+          (after.status == 'scoring' && after.scoring is map
+            && after.diff(before).affectedKeys().hasOnly(['scoring', 'version', 'updatedAt']))
+          || (after.status == 'active' && after.consecutivePasses == 0 && after.scoring == null
+            && after.diff(before).affectedKeys().hasOnly(['status', 'consecutivePasses', 'scoring', 'clock', 'version', 'updatedAt']))
+          || (after.status == 'finished' && after.result is string && after.sgf is string && after.finishedAt == request.time
+            && after.diff(before).affectedKeys().hasOnly(['status', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']))
+        );
+    }
+
+    function teacherAdjudicateGame(before, after) {
+      return before.status in ['active', 'scoring']
+        && phase3Teacher(before.classId)
+        && (
+          (after.status == 'scoring' && after.scoring is map
+            && after.diff(before).affectedKeys().hasOnly(['status', 'scoring', 'clock', 'version', 'updatedAt']))
+          || (after.status == 'finished' && after.result is string && after.result.size() > 0
+            && after.sgf is string && after.finishedAt == request.time
+            && after.diff(before).affectedKeys().hasOnly(['status', 'scoring', 'result', 'sgf', 'clock', 'finishedAt', 'version', 'updatedAt']))
+        );
+    }
+
+    function timeoutGame(before, after) {
+      return before.status == 'active' && after.status == 'finished'
+        && (gameParticipant(before) || phase3Teacher(before.classId))
+        && after.result in ['B+T', 'W+T']
+        && after.sgf is string && after.finishedAt == request.time
+        && after.diff(before).affectedKeys().hasOnly(['status', 'clock', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
+    }
+
+    function reviewGame(before, after) {
+      return before.status == 'finished' && after.status == 'finished'
+        && ((gameParticipant(before)
+            && after.diff(before).affectedKeys().hasOnly(['reviewRequested', 'version', 'updatedAt']))
+          || (phase3Teacher(before.classId)
+            && after.diff(before).affectedKeys().hasOnly(['reviewRequested', 'reviewedAt', 'version', 'updatedAt'])
+            && (after.reviewedAt == before.reviewedAt || after.reviewedAt == request.time)));
+    }
+
+    match /games/{gameId} {
+      allow read: if phase3Member(resource.data.classId);
+      allow create: if validGame(request.resource.data, gameId)
+        && phase3Member(request.resource.data.classId)
+        && request.resource.data.blackUid == request.auth.uid
+        && request.resource.data.whiteUid == null && request.resource.data.whiteName == null
+        && request.resource.data.status == 'open' && request.resource.data.version == 1
+        && request.resource.data.moves.size() == 0 && request.resource.data.consecutivePasses == 0
+        && request.resource.data.toPlay == (request.resource.data.handicap == 0 ? 'B' : 'W')
+        && request.resource.data.result == null && request.resource.data.sgf == null
+        && request.resource.data.reviewRequested == false && request.resource.data.reviewedAt == null
+        && request.resource.data.createdAt == request.time && request.resource.data.finishedAt == null;
+      allow update: if validGame(request.resource.data, gameId)
+        && phase3Member(resource.data.classId)
+        && request.resource.data.classId == resource.data.classId
+        && request.resource.data.boardSize == resource.data.boardSize
+        && request.resource.data.handicap == resource.data.handicap
+        && request.resource.data.komi == resource.data.komi
+        && request.resource.data.blackUid == resource.data.blackUid
+        && request.resource.data.blackName == resource.data.blackName
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.version == resource.data.version + 1
+        && (cancelGame(resource.data, request.resource.data)
+          || joinGame(resource.data, request.resource.data)
+          || resignGame(resource.data, request.resource.data)
+          || scoringPhaseUpdate(resource.data, request.resource.data)
+          || teacherAdjudicateGame(resource.data, request.resource.data)
+          || timeoutGame(resource.data, request.resource.data)
+          || reviewGame(resource.data, request.resource.data)
+          || playGame(resource.data, request.resource.data));
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // problemPool/{puzzleId} (Spark-safe: teachers list/filter; students get lecture puzzles only)
+    // ---------------------------------------------------------
+    match /problemPool/{puzzleId} {
+      allow get: if isActive();
+      allow list: if isTeacherOrAdmin();
+      allow create, update: if isTeacherOrAdmin()
+        && request.resource.data.id == puzzleId
+        && request.resource.data.commercialUse == true
+        && request.resource.data.boardSize is int
+        && request.resource.data.boardSize >= 2
+        && request.resource.data.boardSize <= 19
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0;
+      allow delete: if isAdmin()
+        || (isTeacher() && resource.data.createdBy == request.auth.uid);
+    }
+
+    // ---------------------------------------------------------
+    // lectures/{lectureId} (Guojuan IGS-aligned Lecture System)
+    // ---------------------------------------------------------
+    match /lectures/{lectureId} {
+      allow read: if isTeacherOrAdmin()
+        || (isActive() && resource.data.published == true);
+      allow create, update: if isTeacherOrAdmin()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.level in ['beginner', '15k-9k', '8k-4k', '3k-1k', '1d-3d']
+        && request.resource.data.puzzleIds is list
+        && request.resource.data.published is bool;
+      allow delete: if isAdmin()
+        || (isTeacher() && resource.data.createdBy == request.auth.uid);
+    }
+
+    // ---------------------------------------------------------
+    // originalGames/{gameKey} (1 compact SGF doc per source game, auto-loaded in Author & Lectures)
+    // ---------------------------------------------------------
+    match /originalGames/{gameKey} {
+      allow get: if isActive();
+      allow list: if isTeacherOrAdmin();
+      allow create, update: if isTeacherOrAdmin()
+        && request.resource.data.fileName is string
+        && request.resource.data.fileName.size() > 0
+        && request.resource.data.sgf is string
+        && request.resource.data.sgf.size() <= 750000;
+      allow delete: if isAdmin();
+    }
+
+    // Deny all other paths by default until later phases add games/boards.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

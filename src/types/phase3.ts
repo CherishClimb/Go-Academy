@@ -1,0 +1,79 @@
+import type { Timestamp } from 'firebase/firestore';
+import type { BoardNode, BoardSize, GameMove, StoneColor } from '../lib/goEngine';
+import type { GoRuleset } from '../lib/goScoring';
+
+export type { GameMove } from '../lib/goEngine';
+export type { GoRuleset } from '../lib/goScoring';
+export type BoardControlMode = 'teacher_only' | 'selected_student' | 'unlocked';
+
+export interface TeachingBoardDoc {
+  boardSize: BoardSize;
+  controlMode: BoardControlMode;
+  activeStudentUid: string | null;
+  rootNodeId: string;
+  nodes: Record<string, BoardNode>;
+  studentNodes: Record<string, BoardNode>;
+  activeNodeId: string;
+  sourceGameId: string | null;
+  version: number;
+  updatedBy: string;
+  updatedAt: Timestamp | null;
+}
+
+export type GameStatus = 'open' | 'active' | 'scoring' | 'finished' | 'cancelled';
+
+export interface TimeControlConfig {
+  mainSec: number;
+  byoYomiSec: number;
+  byoYomiPeriods: number;
+}
+
+export interface GameClockState {
+  blackMainSec: number;
+  whiteMainSec: number;
+  blackPeriods: number;
+  whitePeriods: number;
+  /** Epoch milliseconds when the active turn started (null before first move or outside active play). */
+  lastMoveAtMs: number | null;
+}
+
+export interface GameScoringState {
+  deadStones: string[];
+  blackAgreed: boolean;
+  whiteAgreed: boolean;
+  /** When true, Monte Carlo estimator scores unfinished open borders automatically. */
+  useEstimate: boolean;
+  /** Set when a player flags a scoring dispute for the class teacher to adjudicate. */
+  disputeRequested?: boolean;
+  blackTotal: number;
+  whiteTotal: number;
+  resultPreview: string;
+}
+
+export interface GameDoc {
+  id: string;
+  classId: string;
+  boardSize: BoardSize;
+  ruleset?: GoRuleset;
+  handicap: number;
+  komi: number;
+  timeControl?: TimeControlConfig | null;
+  clock?: GameClockState | null;
+  scoring?: GameScoringState | null;
+  status: GameStatus;
+  blackUid: string;
+  blackName: string;
+  whiteUid: string | null;
+  whiteName: string | null;
+  toPlay: StoneColor;
+  moves: GameMove[];
+  consecutivePasses: number;
+  result: string | null;
+  sgf: string | null;
+  reviewRequested: boolean;
+  reviewedAt: Timestamp | null;
+  version: number;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+  finishedAt: Timestamp | null;
+}

@@ -1,0 +1,703 @@
+import {
+  collection,
+  doc,
+  onSnapshot,
+  query,
+  runTransaction,
+  serverTimestamp,
+  where,
+} from 'firebase/firestore';
+import {
+  applyMove,
+  createPosition,
+  replayMoves,
+  type BoardSize,
+  type GameMove,
+  type StoneColor,
+} from '../lib/goEngine';
+import {
+  defaultKomiFor,
+  estimateUnfinishedBoard,
+  replayPositionWithCaptures,
+  scoreGoPosition,
+  type GoRuleset,
+} from '../lib/goScoring';
+import { exportGameToSgf } from '../lib/sgf';
+import type {
+  GameClockState,
+  GameDoc,
+  GameScoringState,
+  TimeControlConfig,
+} from '../types/phase3';
+import { checkPayloadSize, classAccess, requireActor, requireDb } from './phase3Access';
+
+const gameRef = (id: string) => doc(requireDb(), 'games', id);
+
+/**
+ * Computes live remaining clock state after `elapsedSec` seconds for `mover`.
+ */
+export function computeRemainingClock(
+  clock: GameClockState,
+  tc: TimeControlConfig,
+  mover: StoneColor,
+  nowMs: number
+): {
+  mainSec: number;
+  periods: number;
+  byoYomiLeftSec: number;
+  expired: boolean;
+} {
+  const prevMain = mover === 'B' ? clock.blackMainSec : clock.whiteMainSec;
+  const prevPeriods = mover === 'B' ? clock.blackPeriods : clock.whitePeriods;
+  const elapsed =
+    clock.lastMoveAtMs !== null
+      ? Math.max(0, (nowMs - clock.lastMoveAtMs) / 1000)
+      : 0;
+
+  if (prevMain > elapsed) {
+    return {
+      mainSec: Math.max(0, Math.ceil(prevMain - elapsed)),
+      periods: prevPeriods,
+      byoYomiLeftSec: tc.byoYomiSec,
+      expired: false,
+    };
+  }
+
+  // Main time exhausted -> consume byo-yomi periods
+  const overtime = elapsed - prevMain;
+  if (tc.byoYomiSec <= 0 || tc.byoYomiPeriods <= 0) {
+    return { mainSec: 0, periods: 0, byoYomiLeftSec: 0, expired: overtime > 0 };
+  }
+  const periodsUsed = Math.floor(overtime / tc.byoYomiSec);
+  const periodsLeft = prevPeriods - periodsUsed;
+  if (periodsLeft <= 0) {
+    return { mainSec: 0, periods: 0, byoYomiLeftSec: 0, expired: true };
+  }
+  const remInPeriod = Math.max(
+    0,
+    Math.ceil(tc.byoYomiSec - (overtime % tc.byoYomiSec))
+  );
+  return {
+    mainSec: 0,
+    periods: periodsLeft,
+    byoYomiLeftSec: remInPeriod,
+    expired: false,
+  };
+}
+
+function advanceClockOnMove(
+  clock: GameClockState | null | undefined,
+  tc: TimeControlConfig | null | undefined,
+  mover: StoneColor,
+  nowMs: number
+): { nextClock: GameClockState | null; expired: boolean } {
+  if (!clock || !tc) return { nextClock: clock ?? null, expired: false };
+  const rem = computeRemainingClock(clock, tc, mover, nowMs);
+  const nextClock: GameClockState =
+    mover === 'B'
+      ? {
+          ...clock,
+          blackMainSec: rem.mainSec,
+          blackPeriods: rem.periods,
+          lastMoveAtMs: nowMs,
+        }
+      : {
+          ...clock,
+          whiteMainSec: rem.mainSec,
+          whitePeriods: rem.periods,
+          lastMoveAtMs: nowMs,
+        };
+  return { nextClock, expired: rem.expired };
+}
+
+function computeScoringStateForGame(
+  game: Pick<GameDoc, 'boardSize' | 'moves' | 'handicap' | 'ruleset' | 'komi'>,
+  deadStones: readonly string[],
+  useEstimate: boolean,
+  blackAgreed: boolean,
+  whiteAgreed: boolean,
+  disputeRequested = false
+): GameScoringState {
+  const replayed = replayPositionWithCaptures(
+    game.boardSize,
+    game.moves,
+    game.handicap
+  );
+  const score = scoreGoPosition({
+    board: replayed.board,
+    toPlay: replayed.toPlay,
+    ruleset: game.ruleset ?? 'chinese',
+    komi: game.komi,
+    deadStones,
+    capturedByBlack: replayed.blackCaptures,
+    capturedByWhite: replayed.whiteCaptures,
+    useEstimate,
+  });
+  return {
+    deadStones: score.deadStones,
+    blackAgreed,
+    whiteAgreed,
+    useEstimate,
+    disputeRequested,
+    blackTotal: score.blackTotal,
+    whiteTotal: score.whiteTotal,
+    resultPreview: score.resultText,
+  };
+}
+
+export function subscribeToClassGames(
+  classId: string,
+  onData: (games: GameDoc[]) => void,
+  onError: (error: Error) => void
+) {
+  return onSnapshot(
+    query(collection(requireDb(), 'games'), where('classId', '==', classId)),
+    (snapshot) => {
+      const games = snapshot.docs.map(
+        (snap) => ({ ...snap.data(), id: snap.id }) as GameDoc
+      );
+      games.sort(
+        (a, b) =>
+          ((b.updatedAt ?? b.createdAt)?.toMillis() ?? 0) -
+            ((a.updatedAt ?? a.createdAt)?.toMillis() ?? 0) ||
+          a.id.localeCompare(b.id)
+      );
+      onData(games);
+    },
+    onError
+  );
+}
+
+export function subscribeToGame(
+  gameId: string,
+  onData: (game: GameDoc | null) => void,
+  onError: (error: Error) => void
+) {
+  return onSnapshot(
+    gameRef(gameId),
+    (snap) =>
+      onData(
+        snap.exists() ? ({ ...snap.data(), id: snap.id } as GameDoc) : null
+      ),
+    onError
+  );
+}
+
+export async function createOpenGame(input: {
+  classId: string;
+  boardSize: BoardSize;
+  ruleset?: GoRuleset;
+  handicap: number;
+  komi?: number;
+  timeControl?: TimeControlConfig | null;
+  creatorUid: string;
+  creatorName: string;
+}): Promise<string> {
+  requireActor(input.creatorUid);
+  const ruleset: GoRuleset = input.ruleset ?? 'chinese';
+  const komi = input.komi ?? defaultKomiFor(ruleset, input.handicap);
+  const initial = createPosition(input.boardSize, input.handicap);
+  if (!input.creatorName.trim()) throw new Error('Creator name is required.');
+  const tc = input.timeControl ?? null;
+  const clock: GameClockState | null = tc
+    ? {
+        blackMainSec: tc.mainSec,
+        whiteMainSec: tc.mainSec,
+        blackPeriods: tc.byoYomiPeriods,
+        whitePeriods: tc.byoYomiPeriods,
+        lastMoveAtMs: null,
+      }
+    : null;
+
+  const ref = doc(collection(requireDb(), 'games'));
+  await runTransaction(requireDb(), async (transaction) => {
+    await classAccess(transaction, input.classId, input.creatorUid);
+    const game: GameDoc = {
+      id: ref.id,
+      classId: input.classId,
+      boardSize: input.boardSize,
+      ruleset,
+      handicap: input.handicap,
+      komi,
+      timeControl: tc,
+      clock,
+      scoring: null,
+      status: 'open',
+      blackUid: input.creatorUid,
+      blackName: input.creatorName.trim(),
+      whiteUid: null,
+      whiteName: null,
+      toPlay: initial.toPlay,
+      moves: [],
+      consecutivePasses: 0,
+      result: null,
+      sgf: null,
+      reviewRequested: false,
+      reviewedAt: null,
+      version: 1,
+      createdAt: null,
+      updatedAt: null,
+      finishedAt: null,
+    };
+    checkPayloadSize(game);
+    transaction.set(ref, {
+      ...game,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+  return ref.id;
+}
+
+type Access = Awaited<ReturnType<typeof classAccess>>;
+
+async function changeGame(
+  gameId: string,
+  actorUid: string,
+  mutate: (game: GameDoc, access: Access) => Partial<GameDoc>
+) {
+  requireActor(actorUid);
+  const ref = gameRef(gameId);
+  await runTransaction(requireDb(), async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists()) throw new Error('Game does not exist.');
+    const current = { ...snapshot.data(), id: snapshot.id } as GameDoc;
+    const access = await classAccess(transaction, current.classId, actorUid);
+    const patch = mutate(current, access);
+    const finished =
+      current.status !== 'finished' && patch.status === 'finished';
+    const next = { ...current, ...patch, version: current.version + 1 };
+    checkPayloadSize(next);
+    transaction.update(ref, {
+      ...patch,
+      version: next.version,
+      updatedAt: serverTimestamp(),
+      ...(finished ? { finishedAt: serverTimestamp() } : {}),
+    });
+  });
+}
+
+export function cancelOpenGame(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'open') throw new Error('Only open games may be cancelled.');
+    if (game.blackUid !== actorUid && !access.teacher) {
+      throw new Error('Creator or class teacher/admin required.');
+    }
+    return { status: 'cancelled' };
+  });
+}
+
+export function joinOpenGame(
+  gameId: string,
+  joinerUid: string,
+  joinerName: string
+) {
+  if (!joinerName.trim()) throw new Error('Joiner name is required.');
+  return changeGame(gameId, joinerUid, (game) => {
+    if (game.status !== 'open' || game.whiteUid !== null) {
+      throw new Error('Game is no longer open.');
+    }
+    if (game.blackUid === joinerUid) {
+      throw new Error('Cannot join your own game.');
+    }
+    const nextClock: GameClockState | null = game.clock
+      ? { ...game.clock, lastMoveAtMs: Date.now() }
+      : null;
+    return {
+      whiteUid: joinerUid,
+      whiteName: joinerName.trim(),
+      status: 'active',
+      ...(game.clock ? { clock: nextClock } : {}),
+    };
+  });
+}
+
+function requireParticipant(game: GameDoc, actorUid: string): void {
+  if (game.blackUid !== actorUid && game.whiteUid !== actorUid) {
+    throw new Error('Game participant required.');
+  }
+}
+
+export function submitGameMove(
+  gameId: string,
+  actorUid: string,
+  move: GameMove
+) {
+  return changeGame(gameId, actorUid, (game) => {
+    if (game.status !== 'active') throw new Error('Game is not active.');
+    if (game.moves.length >= 1500) {
+      throw new Error(
+        'Game move limit is 1500; resign or export for teacher review.'
+      );
+    }
+    const position = replayMoves(game.boardSize, game.moves, game.handicap);
+    if (
+      position.toPlay !== game.toPlay ||
+      position.consecutivePasses !== game.consecutivePasses
+    ) {
+      throw new Error('Stored game state disagrees with move history.');
+    }
+    const owner = position.toPlay === 'B' ? game.blackUid : game.whiteUid;
+    if (owner !== actorUid) throw new Error('It is not your turn.');
+
+    const nowMs = Date.now();
+    const { nextClock, expired } = advanceClockOnMove(
+      game.clock,
+      game.timeControl,
+      position.toPlay,
+      nowMs
+    );
+
+    if (expired) {
+      const winnerResult = position.toPlay === 'B' ? 'W+T' : 'B+T';
+      return {
+        status: 'finished',
+        clock: nextClock,
+        result: winnerResult,
+        sgf: exportGameToSgf({ ...game, result: winnerResult }),
+      };
+    }
+
+    const next = applyMove(position, move);
+    const canonicalMove: GameMove =
+      move.type === 'pass'
+        ? { type: 'pass', color: move.color }
+        : { type: 'play', color: move.color, x: move.x, y: move.y };
+    const moves = [...game.moves, canonicalMove];
+    const patch: Partial<GameDoc> = {
+      moves,
+      toPlay: next.toPlay,
+      consecutivePasses: next.consecutivePasses,
+      ...(game.clock ? { clock: nextClock } : {}),
+    };
+
+    // Two consecutive passes -> enter Scoring Phase with automatic Monte Carlo dead-stone & unfinished-border estimate!
+    if (next.finished) {
+      const replayed = replayPositionWithCaptures(
+        game.boardSize,
+        moves,
+        game.handicap
+      );
+      const est = estimateUnfinishedBoard(replayed.board, replayed.toPlay);
+      const score = scoreGoPosition({
+        board: replayed.board,
+        toPlay: replayed.toPlay,
+        ruleset: game.ruleset ?? 'chinese',
+        komi: game.komi,
+        deadStones: est.suggestedDeadStones,
+        capturedByBlack: replayed.blackCaptures,
+        capturedByWhite: replayed.whiteCaptures,
+        useEstimate: true,
+        precomputedEstimate: est,
+      });
+      patch.status = 'scoring';
+      patch.scoring = {
+        deadStones: score.deadStones,
+        blackAgreed: false,
+        whiteAgreed: false,
+        useEstimate: true,
+        blackTotal: score.blackTotal,
+        whiteTotal: score.whiteTotal,
+        resultPreview: score.resultText,
+      };
+      if (nextClock) {
+        patch.clock = { ...nextClock, lastMoveAtMs: null };
+      }
+    }
+    return patch;
+  });
+}
+
+export function toggleScoringDeadGroup(
+  gameId: string,
+  actorUid: string,
+  groupKeys: readonly string[]
+) {
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'scoring' || !game.scoring) {
+      throw new Error('Game is not in scoring phase.');
+    }
+    if (!access.teacher) requireParticipant(game, actorUid);
+
+    const deadSet = new Set(game.scoring.deadStones);
+    const allDead = groupKeys.every((k) => deadSet.has(k));
+    for (const k of groupKeys) {
+      if (allDead) deadSet.delete(k);
+      else deadSet.add(k);
+    }
+
+    const scoring = computeScoringStateForGame(
+      game,
+      Array.from(deadSet),
+      game.scoring.useEstimate,
+      false,
+      false,
+      Boolean(game.scoring.disputeRequested)
+    );
+    return { scoring };
+  });
+}
+
+export function setScoringEstimateMode(
+  gameId: string,
+  actorUid: string,
+  useEstimate: boolean
+) {
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'scoring' || !game.scoring) {
+      throw new Error('Game is not in scoring phase.');
+    }
+    if (!access.teacher) requireParticipant(game, actorUid);
+
+    const scoring = computeScoringStateForGame(
+      game,
+      game.scoring.deadStones,
+      useEstimate,
+      false,
+      false,
+      Boolean(game.scoring.disputeRequested)
+    );
+    return { scoring };
+  });
+}
+
+export function requestScoringDispute(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'scoring' || !game.scoring) {
+      throw new Error('Game is not in scoring phase.');
+    }
+    if (!access.teacher) requireParticipant(game, actorUid);
+    return {
+      scoring: {
+        ...game.scoring,
+        disputeRequested: true,
+      },
+    };
+  });
+}
+
+export function agreeToScoring(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game) => {
+    if (game.status !== 'scoring' || !game.scoring) {
+      throw new Error('Game is not in scoring phase.');
+    }
+    requireParticipant(game, actorUid);
+
+    const blackAgreed =
+      actorUid === game.blackUid ? true : game.scoring.blackAgreed;
+    const whiteAgreed =
+      actorUid === game.whiteUid ? true : game.scoring.whiteAgreed;
+
+    const scoring = computeScoringStateForGame(
+      game,
+      game.scoring.deadStones,
+      game.scoring.useEstimate,
+      blackAgreed,
+      whiteAgreed
+    );
+
+    if (blackAgreed && whiteAgreed) {
+      const result = scoring.resultPreview;
+      return {
+        status: 'finished',
+        scoring,
+        result,
+        sgf: exportGameToSgf({ ...game, result }),
+      };
+    }
+
+    return { scoring };
+  });
+}
+
+export function resumeGameFromScoring(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'scoring') {
+      throw new Error('Game is not in scoring phase.');
+    }
+    if (!access.teacher) requireParticipant(game, actorUid);
+    return {
+      status: 'active',
+      consecutivePasses: 0,
+      scoring: null,
+      ...(game.clock
+        ? { clock: { ...game.clock, lastMoveAtMs: Date.now() } }
+        : {}),
+    };
+  });
+}
+
+export function teacherEnterScoring(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'active') {
+      throw new Error('Game must be active to enter scoring.');
+    }
+    if (!access.teacher) {
+      throw new Error('Only the class teacher or admin can start scoring.');
+    }
+    const replayed = replayPositionWithCaptures(
+      game.boardSize,
+      game.moves,
+      game.handicap
+    );
+    const est = estimateUnfinishedBoard(replayed.board, replayed.toPlay);
+    const score = scoreGoPosition({
+      board: replayed.board,
+      toPlay: replayed.toPlay,
+      ruleset: game.ruleset ?? 'chinese',
+      komi: game.komi,
+      deadStones: est.suggestedDeadStones,
+      capturedByBlack: replayed.blackCaptures,
+      capturedByWhite: replayed.whiteCaptures,
+      useEstimate: true,
+      precomputedEstimate: est,
+    });
+    return {
+      status: 'scoring',
+      scoring: {
+        deadStones: score.deadStones,
+        blackAgreed: false,
+        whiteAgreed: false,
+        useEstimate: true,
+        disputeRequested: false,
+        blackTotal: score.blackTotal,
+        whiteTotal: score.whiteTotal,
+        resultPreview: score.resultText,
+      },
+      ...(game.clock ? { clock: { ...game.clock, lastMoveAtMs: null } } : {}),
+    };
+  });
+}
+
+export function teacherAdjudicateScore(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'scoring' || !game.scoring) {
+      throw new Error('Game is not in scoring phase.');
+    }
+    if (!access.teacher) {
+      throw new Error('Only the class teacher or admin can adjudicate.');
+    }
+    const scoring = computeScoringStateForGame(
+      game,
+      game.scoring.deadStones,
+      game.scoring.useEstimate,
+      true,
+      true,
+      false
+    );
+    const result = scoring.resultPreview;
+    return {
+      status: 'finished',
+      scoring,
+      result,
+      sgf: exportGameToSgf({ ...game, result }),
+    };
+  });
+}
+
+export function teacherManualVerdict(
+  gameId: string,
+  actorUid: string,
+  resultText: string
+) {
+  const cleanResult = resultText.trim();
+  if (!cleanResult || cleanResult.length > 24) {
+    throw new Error('Valid result label is required (e.g. B+Adj, W+Adj, Draw, B+3.5).');
+  }
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'active' && game.status !== 'scoring') {
+      throw new Error('Only active or scoring games can be adjudicated.');
+    }
+    if (!access.teacher) {
+      throw new Error('Only the class teacher or admin can adjudicate.');
+    }
+    return {
+      status: 'finished',
+      scoring: game.scoring
+        ? { ...game.scoring, disputeRequested: false }
+        : null,
+      ...(game.clock ? { clock: { ...game.clock, lastMoveAtMs: null } } : {}),
+      result: cleanResult,
+      sgf: exportGameToSgf({ ...game, result: cleanResult }),
+    };
+  });
+}
+
+export function claimTimeoutWin(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'active' || !game.clock || !game.timeControl) {
+      throw new Error('Active timed game required.');
+    }
+    if (!access.teacher) requireParticipant(game, actorUid);
+    const rem = computeRemainingClock(
+      game.clock,
+      game.timeControl,
+      game.toPlay,
+      Date.now()
+    );
+    if (!rem.expired) {
+      throw new Error('Current player still has time remaining.');
+    }
+    const result = game.toPlay === 'B' ? 'W+T' : 'B+T';
+    const finalClock: GameClockState =
+      game.toPlay === 'B'
+        ? { ...game.clock, blackMainSec: 0, blackPeriods: 0, lastMoveAtMs: null }
+        : { ...game.clock, whiteMainSec: 0, whitePeriods: 0, lastMoveAtMs: null };
+    return {
+      status: 'finished',
+      clock: finalClock,
+      result,
+      sgf: exportGameToSgf({ ...game, result }),
+    };
+  });
+}
+
+export function resignGame(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game) => {
+    if (game.status !== 'active' && game.status !== 'scoring') {
+      throw new Error('Game is not active.');
+    }
+    requireParticipant(game, actorUid);
+    const result = actorUid === game.blackUid ? 'W+R' : 'B+R';
+    return {
+      status: 'finished',
+      scoring: null,
+      result,
+      sgf: exportGameToSgf({ ...game, result }),
+    };
+  });
+}
+
+export function setGameReviewRequested(gameId: string, requested: boolean) {
+  const actorUid = requireActor();
+  if (typeof requested !== 'boolean') {
+    throw new Error('Review request must be boolean.');
+  }
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'finished') {
+      throw new Error('Only finished games may be submitted for review.');
+    }
+    if (!access.teacher) requireParticipant(game, actorUid);
+    return { reviewRequested: requested };
+  });
+}
+
+export function markGameReviewed(gameId: string) {
+  const actorUid = requireActor();
+  const ref = gameRef(gameId);
+  return runTransaction(requireDb(), async (transaction) => {
+    const snapshot = await transaction.get(ref);
+    if (!snapshot.exists()) throw new Error('Game does not exist.');
+    const game = { ...snapshot.data(), id: snapshot.id } as GameDoc;
+    const access = await classAccess(transaction, game.classId, actorUid);
+    if (!access.teacher || game.status !== 'finished') {
+      throw new Error('Class teacher/admin and finished game required.');
+    }
+    transaction.update(ref, {
+      reviewRequested: false,
+      reviewedAt: serverTimestamp(),
+      version: game.version + 1,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}

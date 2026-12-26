@@ -1,0 +1,236 @@
+import {
+  addDoc,
+  arrayRemove,
+  arrayUnion,
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+  type Timestamp,
+} from 'firebase/firestore';
+import { db } from '../config/firebase';
+import {
+  normalizeTaughtLevel,
+  PUZZLE_STAGES,
+  TAUGHT_LEVELS,
+} from '../lib/puzzleTags';
+import type { PuzzleStage, TaughtLevel } from '../types/puzzle';
+
+export interface LectureDoc {
+  id: string;
+  title: string;
+  level: TaughtLevel;
+  stage?: PuzzleStage;
+  /** Guojuan IGS-style curriculum module/group (e.g. "Opening Principles", "Life & Death"). */
+  moduleName: string;
+  /** Ordered puzzle IDs referencing problemPool/{puzzleId}. */
+  puzzleIds: string[];
+  teacherNotes: string;
+  igsHomeworkUrl: string;
+  igsHomeworkNote: string;
+  order: number;
+  published: boolean;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface CreateLectureInput {
+  title: string;
+  level: TaughtLevel;
+  stage?: PuzzleStage;
+  moduleName: string;
+  teacherNotes?: string;
+  igsHomeworkUrl?: string;
+  igsHomeworkNote?: string;
+  order?: number;
+  published?: boolean;
+}
+
+export interface UpdateLectureInput {
+  title?: string;
+  level?: TaughtLevel;
+  stage?: PuzzleStage | null;
+  moduleName?: string;
+  puzzleIds?: string[];
+  teacherNotes?: string;
+  igsHomeworkUrl?: string;
+  igsHomeworkNote?: string;
+  order?: number;
+  published?: boolean;
+}
+
+function requireDb() {
+  if (!db) {
+    throw new Error(
+      'Firebase is not configured. Copy .env.example to .env.local and add your Firebase keys.'
+    );
+  }
+  return db;
+}
+
+function mapLectureDoc(id: string, data: Record<string, unknown>): LectureDoc {
+  const level: TaughtLevel = normalizeTaughtLevel(data.level) ?? 'beginner';
+
+  const stage: PuzzleStage | undefined =
+    typeof data.stage === 'string' &&
+    (PUZZLE_STAGES as readonly string[]).includes(data.stage)
+      ? (data.stage as PuzzleStage)
+      : undefined;
+
+  return {
+    id,
+    title: typeof data.title === 'string' ? data.title : 'Untitled Lecture',
+    level,
+    stage,
+    moduleName:
+      typeof data.moduleName === 'string' && data.moduleName.trim()
+        ? data.moduleName.trim()
+        : 'General',
+    puzzleIds: Array.isArray(data.puzzleIds)
+      ? data.puzzleIds.filter((v): v is string => typeof v === 'string')
+      : [],
+    teacherNotes:
+      typeof data.teacherNotes === 'string' ? data.teacherNotes : '',
+    igsHomeworkUrl:
+      typeof data.igsHomeworkUrl === 'string' ? data.igsHomeworkUrl : '',
+    igsHomeworkNote:
+      typeof data.igsHomeworkNote === 'string' ? data.igsHomeworkNote : '',
+    order: typeof data.order === 'number' && Number.isFinite(data.order) ? data.order : 1,
+    published: Boolean(data.published),
+    createdBy: typeof data.createdBy === 'string' ? data.createdBy : '',
+    createdAt: (data.createdAt as Timestamp | null) ?? null,
+    updatedAt: (data.updatedAt as Timestamp | null) ?? null,
+  };
+}
+
+/**
+ * Spark-safe on-demand lecture list fetch (getDocs).
+ * Students automatically query published == true; teachers/admins see all lectures.
+ */
+export async function listLectures(options?: {
+  level?: TaughtLevel;
+  onlyPublished?: boolean;
+}): Promise<LectureDoc[]> {
+  const firestore = requireDb();
+  const col = collection(firestore, 'lectures');
+
+  let q;
+  if (options?.onlyPublished) {
+    q = query(col, where('published', '==', true));
+  } else if (options?.level) {
+    q = query(col, where('level', '==', options.level));
+  } else {
+    q = col;
+  }
+
+  const snap = await getDocs(q);
+  const levelOrder = new Map<TaughtLevel, number>(
+    TAUGHT_LEVELS.map((lvl, idx) => [lvl, idx])
+  );
+
+  return snap.docs
+    .map((d) => mapLectureDoc(d.id, d.data() as Record<string, unknown>))
+    .filter((lec) => {
+      if (options?.level && lec.level !== options.level) return false;
+      if (options?.onlyPublished && !lec.published) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const la = levelOrder.get(a.level) ?? 99;
+      const lb = levelOrder.get(b.level) ?? 99;
+      if (la !== lb) return la - lb;
+      const modCmp = a.moduleName.localeCompare(b.moduleName);
+      if (modCmp !== 0) return modCmp;
+      if (a.order !== b.order) return a.order - b.order;
+      return a.title.localeCompare(b.title);
+    });
+}
+
+export async function createLecture(
+  input: CreateLectureInput,
+  actorUid: string
+): Promise<string> {
+  const firestore = requireDb();
+  const payload: Record<string, unknown> = {
+    title: input.title.trim(),
+    level: input.level,
+    moduleName: input.moduleName.trim() || 'General',
+    puzzleIds: [],
+    teacherNotes: input.teacherNotes?.trim() ?? '',
+    igsHomeworkUrl: input.igsHomeworkUrl?.trim() ?? '',
+    igsHomeworkNote: input.igsHomeworkNote?.trim() ?? '',
+    order: input.order ?? 1,
+    published: Boolean(input.published),
+    createdBy: actorUid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (input.stage) payload.stage = input.stage;
+
+  const ref = await addDoc(collection(firestore, 'lectures'), payload);
+  return ref.id;
+}
+
+export async function updateLecture(
+  lectureId: string,
+  updates: UpdateLectureInput
+): Promise<void> {
+  const firestore = requireDb();
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.title !== undefined) payload.title = updates.title.trim();
+  if (updates.level !== undefined) payload.level = updates.level;
+  if (updates.stage !== undefined) {
+    payload.stage = updates.stage === null ? '' : updates.stage;
+  }
+  if (updates.moduleName !== undefined) {
+    payload.moduleName = updates.moduleName.trim() || 'General';
+  }
+  if (updates.puzzleIds !== undefined) payload.puzzleIds = updates.puzzleIds;
+  if (updates.teacherNotes !== undefined) {
+    payload.teacherNotes = updates.teacherNotes.trim();
+  }
+  if (updates.igsHomeworkUrl !== undefined) {
+    payload.igsHomeworkUrl = updates.igsHomeworkUrl.trim();
+  }
+  if (updates.igsHomeworkNote !== undefined) {
+    payload.igsHomeworkNote = updates.igsHomeworkNote.trim();
+  }
+  if (updates.order !== undefined) payload.order = updates.order;
+  if (updates.published !== undefined) payload.published = updates.published;
+
+  await updateDoc(doc(firestore, 'lectures', lectureId), payload);
+}
+
+export async function addPuzzleToLecture(
+  lectureId: string,
+  puzzleId: string
+): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, 'lectures', lectureId), {
+    puzzleIds: arrayUnion(puzzleId),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function removePuzzleFromLecture(
+  lectureId: string,
+  puzzleId: string
+): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, 'lectures', lectureId), {
+    puzzleIds: arrayRemove(puzzleId),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function deleteLecture(lectureId: string): Promise<void> {
+  const firestore = requireDb();
+  await deleteDoc(doc(firestore, 'lectures', lectureId));
+}

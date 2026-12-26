@@ -1,0 +1,3277 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react';
+import { Link } from 'react-router-dom';
+import {
+  AuthorGoBoard,
+  computeCropBounds,
+  type BoardBranchMarker,
+  type BoardPoint,
+  type BoardStone,
+} from '../components/AuthorGoBoard';
+import { VariationReviewModal } from '../components/VariationReviewModal';
+import { VariationTreeGraph } from '../components/VariationTreeGraph';
+import { useAuth } from '../context/AuthContext';
+import { fmt, useI18n } from '../context/LanguageContext';
+import {
+  normalizeBlackScoreLead,
+  replayVariationToStep,
+} from '../lib/authorPlayback';
+import {
+  buildUnifiedMoveTree,
+  flattenVariationBranches,
+  resolveTreePath,
+} from '../lib/variationTree';
+import { getNodePosition, type BoardNode, type GameMove } from '../lib/goEngine';
+import { parsePuzzlePack } from '../lib/packExport';
+import {
+  PUZZLE_LEVELS,
+  PUZZLE_SOURCE_CATEGORIES,
+  PUZZLE_STAGES,
+  PUZZLE_TOPICS,
+  TAUGHT_LEVELS,
+} from '../lib/puzzleTags';
+import { parseSgf, type ParsedSgf } from '../lib/sgf';
+import { subscribeToClassesForUser } from '../services/classService';
+import {
+  addPuzzleToLecture,
+  createLecture,
+  deleteLecture,
+  listLectures,
+  removePuzzleFromLecture,
+  updateLecture,
+  type LectureDoc,
+} from '../services/lectureService';
+import {
+  aggregatePicksByPoint,
+  closeLivePoll,
+  publishLivePoll,
+  setLivePollReveal,
+  subscribeToLivePicks,
+  subscribeToLivePoll,
+  type LivePickDoc,
+  type LivePollDoc,
+} from '../services/livePollService';
+import {
+  fetchOriginalGame,
+  parseOriginalGamesBundle,
+  saveOriginalGamesBatch,
+  toOriginalGameKey,
+  type OriginalGameEntry,
+} from '../services/originalGameService';
+import {
+  deletePuzzleFromPool,
+  fetchPuzzlesByIds,
+  queryProblemPool,
+  saveBatchToPool,
+  syncVariationsToPool,
+  type PoolPuzzleDoc,
+} from '../services/poolService';
+import type {
+  AuthorDraftPuzzle,
+  CurriculumData,
+  CurriculumLevel,
+  CurriculumPillar,
+  CurriculumUnit,
+} from '../types/curriculum';
+import type { ClassDoc } from '../types/models';
+import type {
+  AiHighlight,
+  DefaultPuzzleTopic,
+  PuzzleKind,
+  PuzzleLevel,
+  PuzzleSourceCategory,
+  PuzzleStage,
+  TaughtLevel,
+} from '../types/puzzle';
+
+type MainTab = 'lectures' | 'pool' | 'studies' | 'matrix';
+
+interface CurriculumOverlay {
+  locale: string;
+  rows?: Partial<Record<CurriculumLevel, string>>;
+  columns?: Partial<Record<CurriculumPillar, string>>;
+  units?: Record<
+    string,
+    {
+      title?: string;
+      summary?: string;
+      objectives?: string[];
+    }
+  >;
+}
+
+const LEVEL_BADGE_STYLES: Record<CurriculumLevel, string> = {
+  beginner: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  '15k-9k': 'bg-sky-50 text-sky-800 border-sky-200',
+  '8k-4k': 'bg-amber-50 text-amber-900 border-amber-200',
+  '3k-1k': 'bg-orange-50 text-orange-900 border-orange-200',
+  '1d-3d': 'bg-stone-900 text-amber-200 border-stone-800',
+};
+
+const MODULE_SUGGESTIONS = [
+  'Opening Principles / 布局原则',
+  'Joseki & Direction / 定式与方向',
+  'Middle Game & Fighting / 中盘攻防',
+  'Life & Death (Tsumego) / 死活',
+  'Capturing Races (Semeai) / 对杀',
+  'Tesuji & Shape / 手筋与棋形',
+  'Endgame / 官子',
+];
+
+function isDefaultTopic(tag: string): tag is DefaultPuzzleTopic {
+  return (PUZZLE_TOPICS as readonly string[]).includes(tag);
+}
+
+export function CurriculumPage() {
+  const { profile } = useAuth();
+  const { t } = useI18n();
+  const isStaff = profile?.role === 'teacher' || profile?.role === 'admin';
+
+  const [activeTab, setActiveTab] = useState<MainTab>('lectures');
+  const [poolInitialLevel, setPoolInitialLevel] = useState<'all' | PuzzleLevel>('all');
+
+  // Shared lectures & classes lists (loaded on demand — Spark free-tier safe)
+  const [lectures, setLectures] = useState<LectureDoc[]>([]);
+  const [classes, setClasses] = useState<ClassDoc[]>([]);
+  const [lecturesLoading, setLecturesLoading] = useState(false);
+  const [lecturesError, setLecturesError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!profile || !isStaff) return;
+    return subscribeToClassesForUser(
+      profile,
+      (list) => setClasses(list.filter((c) => !c.archived)),
+      () => {}
+    );
+  }, [profile, isStaff]);
+
+  const loadLecturesList = useCallback(async () => {
+    setLecturesLoading(true);
+    setLecturesError(null);
+    try {
+      const list = await listLectures({ onlyPublished: !isStaff });
+      setLectures(list);
+    } catch (err: unknown) {
+      setLecturesError(
+        err instanceof Error ? err.message : 'Failed to load lectures.'
+      );
+    } finally {
+      setLecturesLoading(false);
+    }
+  }, [isStaff]);
+
+  useEffect(() => {
+    void loadLecturesList();
+  }, [loadLecturesList]);
+
+  return (
+    <main className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6">
+      {/* Top Header + Tabs */}
+      <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-stone-200 bg-white px-6 py-4 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('lectures')}
+            className={`cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition ${
+              activeTab === 'lectures'
+                ? 'bg-stone-900 text-white'
+                : 'text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            {t.curriculum.tabs.lectures} ({lectures.length})
+          </button>
+
+          {isStaff && (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveTab('pool')}
+                className={`cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition ${
+                  activeTab === 'pool'
+                    ? 'bg-stone-900 text-white'
+                    : 'text-stone-700 hover:bg-stone-100'
+                }`}
+              >
+                {t.curriculum.tabs.pool}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('studies')}
+                className={`cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition ${
+                  activeTab === 'studies'
+                    ? 'bg-indigo-700 text-white'
+                    : 'text-stone-700 hover:bg-stone-100'
+                }`}
+              >
+                {t.curriculum.tabs.studies}
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('matrix')}
+            className={`cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition ${
+              activeTab === 'matrix'
+                ? 'bg-stone-900 text-white'
+                : 'text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            {t.curriculum.tabs.matrix}
+          </button>
+        </div>
+
+        {isStaff && (
+          <Link
+            to="/author"
+            className="rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700"
+          >
+            {t.curriculum.openAuthor}
+          </Link>
+        )}
+      </section>
+
+      {activeTab === 'lectures' && (
+        <LecturesView
+          lectures={lectures}
+          classes={classes}
+          loading={lecturesLoading}
+          error={lecturesError}
+          isStaff={isStaff}
+          uid={profile?.uid ?? ''}
+          onRefresh={() => void loadLecturesList()}
+          onJumpToPool={(initialLevel?: PuzzleLevel) => {
+            setPoolInitialLevel(initialLevel ?? 'all');
+            setActiveTab('pool');
+          }}
+        />
+      )}
+
+      {activeTab === 'pool' && isStaff && (
+        <ProblemPoolView
+          kind="puzzle"
+          uid={profile?.uid ?? ''}
+          lectures={lectures}
+          classes={classes}
+          initialLevelFilter={poolInitialLevel}
+          onRefreshLectures={() => void loadLecturesList()}
+        />
+      )}
+
+      {activeTab === 'studies' && isStaff && (
+        <ProblemPoolView
+          kind="study"
+          uid={profile?.uid ?? ''}
+          lectures={lectures}
+          classes={classes}
+          initialLevelFilter="all"
+          onRefreshLectures={() => void loadLecturesList()}
+        />
+      )}
+
+      {activeTab === 'matrix' && <MatrixView isStaff={isStaff} />}
+    </main>
+  );
+}
+
+/* ============================================================================
+ * TAB 1: LECTURE SYSTEM (Guojuan IGS Structure + Live Lecture Player)
+ * ========================================================================== */
+function LecturesView({
+  lectures,
+  classes,
+  loading,
+  error,
+  isStaff,
+  uid,
+  onRefresh,
+  onJumpToPool,
+}: {
+  lectures: LectureDoc[];
+  classes: ClassDoc[];
+  loading: boolean;
+  error: string | null;
+  isStaff: boolean;
+  uid: string;
+  onRefresh: () => void;
+  onJumpToPool: (initialLevel?: PuzzleLevel) => void;
+}) {
+  const { t } = useI18n();
+  const [levelFilter, setLevelFilter] = useState<'all' | TaughtLevel>('all');
+  const [showCreate, setShowCreate] = useState(false);
+  const [openLectureId, setOpenLectureId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Create lecture form (restricted to 5 taught Academy tiers)
+  const [title, setTitle] = useState('');
+  const [level, setLevel] = useState<TaughtLevel>('beginner');
+  const [moduleName, setModuleName] = useState('Opening Principles / 布局原则');
+  const [stage, setStage] = useState<PuzzleStage | ''>('');
+  const [order, setOrder] = useState(1);
+  const [teacherNotes, setTeacherNotes] = useState('');
+  const [igsHomeworkUrl, setIgsHomeworkUrl] = useState('');
+  const [igsHomeworkNote, setIgsHomeworkNote] = useState('');
+  const [published, setPublished] = useState(true);
+
+  const openLecture = useMemo(
+    () =>
+      openLectureId
+        ? lectures.find((l) => l.id === openLectureId) ?? null
+        : null,
+    [lectures, openLectureId]
+  );
+
+  const groupedByLevel = useMemo(() => {
+    const filtered =
+      levelFilter === 'all'
+        ? lectures
+        : lectures.filter((l) => l.level === levelFilter);
+
+    const byLevel = new Map<TaughtLevel, Map<string, LectureDoc[]>>();
+    for (const lec of filtered) {
+      let modMap = byLevel.get(lec.level);
+      if (!modMap) {
+        modMap = new Map();
+        byLevel.set(lec.level, modMap);
+      }
+      const list = modMap.get(lec.moduleName) ?? [];
+      list.push(lec);
+      modMap.set(lec.moduleName, list);
+    }
+    return byLevel;
+  }, [lectures, levelFilter]);
+
+  async function handleCreateLecture(e: FormEvent) {
+    e.preventDefault();
+    if (!title.trim() || !uid) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await createLecture(
+        {
+          title,
+          level,
+          stage: stage || undefined,
+          moduleName,
+          order,
+          teacherNotes,
+          igsHomeworkUrl,
+          igsHomeworkNote,
+          published,
+        },
+        uid
+      );
+      setTitle('');
+      setTeacherNotes('');
+      setIgsHomeworkUrl('');
+      setIgsHomeworkNote('');
+      setShowCreate(false);
+      setFeedback(t.curriculum.lectures.createdMsg);
+      onRefresh();
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to create lecture.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (openLecture) {
+    return (
+      <LecturePlayer
+        lecture={openLecture}
+        classes={classes}
+        isStaff={isStaff}
+        uid={uid}
+        onBack={() => setOpenLectureId(null)}
+        onLectureChanged={onRefresh}
+        onJumpToPool={onJumpToPool}
+      />
+    );
+  }
+
+  return (
+    <section className="space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-4 rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
+        <div>
+          <h1 className="text-xl font-bold text-stone-900">
+            {t.curriculum.lectures.heading}
+          </h1>
+          <p className="mt-1 text-sm text-stone-600">
+            {t.curriculum.lectures.subtitle}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+          >
+            {t.curriculum.lectures.refreshBtn}
+          </button>
+          {isStaff && (
+            <button
+              type="button"
+              onClick={() => setShowCreate((prev) => !prev)}
+              className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-stone-800"
+            >
+              {showCreate
+                ? t.common.cancel
+                : t.curriculum.lectures.newLectureBtn}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          className={`rounded-xl border px-4 py-2.5 text-xs ${
+            feedback.startsWith('Error:')
+              ? 'border-red-200 bg-red-50 text-red-900'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+          }`}
+        >
+          {feedback}
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-900">
+          {error}
+        </div>
+      )}
+
+      {/* Create Lecture Form */}
+      {showCreate && isStaff && (
+        <form
+          onSubmit={handleCreateLecture}
+          className="rounded-2xl border border-amber-200 bg-amber-50/40 p-6 shadow-xs"
+        >
+          <h2 className="text-sm font-bold text-stone-900">
+            {t.curriculum.lectures.createHeading}
+          </h2>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-medium text-stone-700">
+                {t.curriculum.lectures.titleLabel}
+              </label>
+              <input
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder={t.curriculum.lectures.titlePlaceholder}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-stone-700">
+                {t.curriculum.lectures.levelLabel}
+              </label>
+              <select
+                value={level}
+                onChange={(e) => setLevel(e.target.value as TaughtLevel)}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
+              >
+                {TAUGHT_LEVELS.map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {t.common.puzzleLevels[lvl]}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-stone-700">
+                {t.curriculum.lectures.moduleLabel}
+              </label>
+              <input
+                type="text"
+                required
+                list="igs-module-suggestions"
+                value={moduleName}
+                onChange={(e) => setModuleName(e.target.value)}
+                placeholder={t.curriculum.lectures.modulePlaceholder}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
+              />
+              <datalist id="igs-module-suggestions">
+                {MODULE_SUGGESTIONS.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-stone-700">
+                  {t.curriculum.lectures.stageLabel}
+                </label>
+                <select
+                  value={stage}
+                  onChange={(e) =>
+                    setStage(e.target.value as PuzzleStage | '')
+                  }
+                  className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">—</option>
+                  {PUZZLE_STAGES.map((s) => (
+                    <option key={s} value={s}>
+                      {t.author.tagging.stages[s]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-700">
+                  {t.curriculum.lectures.orderLabel}
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={order}
+                  onChange={(e) => setOrder(Number(e.target.value) || 1)}
+                  className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-stone-700">
+                {t.curriculum.lectures.igsUrlLabel}
+              </label>
+              <input
+                type="url"
+                value={igsHomeworkUrl}
+                onChange={(e) => setIgsHomeworkUrl(e.target.value)}
+                placeholder="https://internetgoschool.com/..."
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-stone-700">
+                {t.curriculum.lectures.igsNoteLabel}
+              </label>
+              <input
+                type="text"
+                value={igsHomeworkNote}
+                onChange={(e) => setIgsHomeworkNote(e.target.value)}
+                placeholder={t.curriculum.lectures.igsNotePlaceholder}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-stone-700">
+                {t.curriculum.lectures.notesLabel}
+              </label>
+              <textarea
+                rows={2}
+                value={teacherNotes}
+                onChange={(e) => setTeacherNotes(e.target.value)}
+                placeholder={t.curriculum.lectures.notesPlaceholder}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
+              />
+            </div>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-stone-700">
+              <input
+                type="checkbox"
+                checked={published}
+                onChange={(e) => setPublished(e.target.checked)}
+                className="h-4 w-4 rounded border-stone-300"
+              />
+              {t.curriculum.lectures.publishNow}
+            </label>
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="cursor-pointer rounded-lg bg-stone-900 px-5 py-2 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-50"
+            >
+              {t.curriculum.lectures.createSubmit}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* 5 Taught-Level Filter Pills */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setLevelFilter('all')}
+          className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
+            levelFilter === 'all'
+              ? 'bg-stone-900 text-white'
+              : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+          }`}
+        >
+          {t.curriculum.lectures.allLevels}
+        </button>
+        {TAUGHT_LEVELS.map((lvl) => (
+          <button
+            key={lvl}
+            type="button"
+            onClick={() => setLevelFilter(lvl)}
+            className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
+              levelFilter === lvl
+                ? 'bg-indigo-700 text-white'
+                : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            {t.common.puzzleLevels[lvl]}
+          </button>
+        ))}
+      </div>
+
+      {/* Grouped Lectures List */}
+      {loading ? (
+        <div className="rounded-xl border border-stone-200 bg-white py-12 text-center text-sm text-stone-500">
+          {t.common.loading}
+        </div>
+      ) : groupedByLevel.size === 0 ? (
+        <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center">
+          <p className="text-sm font-semibold text-stone-800">
+            {t.curriculum.lectures.emptyTitle}
+          </p>
+          <p className="mt-1 text-xs text-stone-500">
+            {isStaff
+              ? t.curriculum.lectures.emptyStaff
+              : t.curriculum.lectures.emptyStudent}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {TAUGHT_LEVELS.filter((lvl) => groupedByLevel.has(lvl)).map((lvl) => {
+            const modMap = groupedByLevel.get(lvl)!;
+            return (
+              <div
+                key={lvl}
+                className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 shadow-xs"
+              >
+                <div className="flex items-center gap-2 border-b border-stone-100 pb-3">
+                  <span className="rounded-md bg-indigo-100 px-2.5 py-0.5 text-xs font-bold text-indigo-900">
+                    {t.common.puzzleLevels[lvl]}
+                  </span>
+                </div>
+
+                {Array.from(modMap.entries()).map(([mod, list]) => (
+                  <div key={mod} className="space-y-2.5">
+                    <h3 className="text-xs font-bold uppercase tracking-wide text-stone-500">
+                      {mod}
+                    </h3>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {list.map((lec) => (
+                        <button
+                          key={lec.id}
+                          type="button"
+                          onClick={() => setOpenLectureId(lec.id)}
+                          className="group flex cursor-pointer flex-col justify-between rounded-xl border border-stone-200 bg-stone-50/40 p-4 text-left transition hover:border-amber-400 hover:bg-amber-50/40"
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-stone-500">
+                                {fmt(t.curriculum.lectures.puzzlesCount, {
+                                  count: lec.puzzleIds.length,
+                                })}
+                              </span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                                  lec.published
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-stone-200 text-stone-600'
+                                }`}
+                              >
+                                {lec.published
+                                  ? t.curriculum.lectures.publishedBadge
+                                  : t.curriculum.lectures.draftBadge}
+                              </span>
+                            </div>
+                            <h4 className="mt-2 text-sm font-bold text-stone-900 group-hover:text-amber-800">
+                              {lec.title}
+                            </h4>
+                            {lec.teacherNotes && (
+                              <p className="mt-1 line-clamp-2 text-xs text-stone-600">
+                                {lec.teacherNotes}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="mt-3 flex items-center justify-between text-[11px] text-stone-500">
+                            <span>
+                              {lec.stage
+                                ? t.author.tagging.stages[lec.stage]
+                                : ''}
+                            </span>
+                            <span className="font-semibold text-stone-900">
+                              {t.common.open} →
+                            </span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Lightweight High Dan (4d+) Exchange & Guest Study Banner (Austausch) */}
+      <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-5 sm:flex sm:items-center sm:justify-between sm:gap-4">
+        <div>
+          <span className="inline-block rounded-full bg-stone-900 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-amber-200">
+            {t.curriculum.lectures.highDanBadge}
+          </span>
+          <h2 className="mt-2 text-base font-bold text-stone-900">
+            {t.curriculum.lectures.highDanTitle}
+          </h2>
+          <p className="mt-1 max-w-2xl text-xs leading-relaxed text-stone-600">
+            {t.curriculum.lectures.highDanDesc}
+          </p>
+        </div>
+        {isStaff && (
+          <button
+            type="button"
+            onClick={() => onJumpToPool('4d+')}
+            className="mt-3 shrink-0 cursor-pointer rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800 sm:mt-0"
+          >
+            {t.curriculum.lectures.highDanPoolBtn}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/* ============================================================================
+ * LECTURE PLAYER (Spark-safe: fetches ONLY lecture.puzzleIds[])
+ * ========================================================================== */
+function LecturePlayer({
+  lecture,
+  classes,
+  isStaff,
+  uid,
+  onBack,
+  onLectureChanged,
+  onJumpToPool,
+}: {
+  lecture: LectureDoc;
+  classes: ClassDoc[];
+  isStaff: boolean;
+  uid: string;
+  onBack: () => void;
+  onLectureChanged: () => void;
+  onJumpToPool: () => void;
+}) {
+  const { t } = useI18n();
+  const origUploadRef = useRef<HTMLInputElement | null>(null);
+  const [targetClassId, setTargetClassId] = useState<string>(
+    () => classes[0]?.id ?? ''
+  );
+  const [livePoll, setLivePoll] = useState<LivePollDoc | null>(null);
+  const [livePicks, setLivePicks] = useState<LivePickDoc[]>([]);
+  const [showPickNames, setShowPickNames] = useState(true);
+  const [pushingLive, setPushingLive] = useState(false);
+
+  useEffect(() => {
+    if (!targetClassId && classes.length > 0) {
+      setTargetClassId(classes[0].id);
+    }
+  }, [classes, targetClassId]);
+
+  useEffect(() => {
+    if (!isStaff || !targetClassId) {
+      setLivePoll(null);
+      return;
+    }
+    return subscribeToLivePoll(
+      targetClassId,
+      (docData) => setLivePoll(docData),
+      () => {}
+    );
+  }, [isStaff, targetClassId]);
+
+  useEffect(() => {
+    if (!isStaff || !targetClassId || !livePoll?.pollId || !livePoll.active) {
+      setLivePicks([]);
+      return;
+    }
+    return subscribeToLivePicks(
+      targetClassId,
+      livePoll.pollId,
+      (list) => setLivePicks(list),
+      () => {}
+    );
+  }, [isStaff, targetClassId, livePoll?.pollId, livePoll?.active]);
+  const [puzzles, setPuzzles] = useState<PoolPuzzleDoc[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [currentIdx, setCurrentIdx] = useState(0);
+  const [zoomLocal, setZoomLocal] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  // Tree-based playback state for current puzzle in the lecture
+  const [activePath, setActivePath] = useState<number[]>([]);
+  const [freeMoves, setFreeMoves] = useState<GameMove[]>([]);
+
+  // Auto-loaded Original SGF for current puzzle (cached 1 read/game via originalGameService)
+  const [origSgf, setOrigSgf] = useState<{
+    fileName: string;
+    parsed: ParsedSgf;
+    mainLine: BoardNode[];
+  } | null>(null);
+  const [showOrigSgf, setShowOrigSgf] = useState(false);
+  const [origStep, setOrigStep] = useState(0);
+  const [origUploadFeedback, setOrigUploadFeedback] = useState<string | null>(
+    null
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    fetchPuzzlesByIds(lecture.puzzleIds)
+      .then((list) => {
+        if (cancelled) return;
+        setPuzzles(list);
+        setCurrentIdx(0);
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setError(
+          err instanceof Error ? err.message : 'Failed to load lecture puzzles.'
+        );
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lecture.id, lecture.puzzleIds]);
+
+  const currentPuzzle = puzzles[currentIdx] ?? null;
+
+  const moveTree = useMemo(
+    () => (currentPuzzle ? buildUnifiedMoveTree(currentPuzzle) : []),
+    [currentPuzzle]
+  );
+
+  useEffect(() => {
+    setActivePath([]);
+    setFreeMoves([]);
+    setShowOrigSgf(false);
+    setOrigUploadFeedback(null);
+  }, [currentPuzzle?.id]);
+
+  // Auto-fetch original SGF whenever a puzzle has sourceGame
+  useEffect(() => {
+    const sourceGame = currentPuzzle?.sourceGame;
+    if (!sourceGame) {
+      setOrigSgf(null);
+      return;
+    }
+    let cancelled = false;
+    fetchOriginalGame(sourceGame)
+      .then((docData) => {
+        if (cancelled) return;
+        if (!docData?.sgf) {
+          setOrigSgf(null);
+          return;
+        }
+        const parsed = parseSgf(docData.sgf);
+        const mainLine: BoardNode[] = [];
+        let cur: BoardNode | undefined =
+          parsed.tree.nodes[parsed.tree.rootNodeId];
+        while (cur) {
+          mainLine.push(cur);
+          const nextId: string | undefined = cur.children[0];
+          cur = nextId ? parsed.tree.nodes[nextId] : undefined;
+        }
+        setOrigSgf({ fileName: docData.fileName, parsed, mainLine });
+        const maxStep = Math.max(0, mainLine.length - 1);
+        const targetMove = currentPuzzle.moveNumber ?? maxStep;
+        setOrigStep(Math.max(0, Math.min(maxStep, targetMove)));
+      })
+      .catch(() => {
+        if (!cancelled) setOrigSgf(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentPuzzle?.sourceGame, currentPuzzle?.moveNumber]);
+
+  const origBoardSnapshot = useMemo(() => {
+    if (!origSgf || origSgf.mainLine.length === 0) return null;
+    const clamped = Math.max(0, Math.min(origSgf.mainLine.length - 1, origStep));
+    const node = origSgf.mainLine[clamped];
+    const pos = getNodePosition(origSgf.parsed.tree, node.id);
+    const stones: BoardStone[] = [];
+    for (let y = 0; y < pos.boardSize; y += 1) {
+      for (let x = 0; x < pos.boardSize; x += 1) {
+        const c = pos.board[y][x];
+        if (c) stones.push({ x, y, color: c });
+      }
+    }
+    const lastMove: BoardPoint | null =
+      node.move && node.move.type === 'play'
+        ? { x: node.move.x, y: node.move.y }
+        : null;
+    return {
+      boardSize: pos.boardSize,
+      stones,
+      lastMove,
+      step: clamped,
+      maxStep: origSgf.mainLine.length - 1,
+    };
+  }, [origSgf, origStep]);
+
+  const resolvedTree = useMemo(
+    () => resolveTreePath(moveTree, activePath),
+    [moveTree, activePath]
+  );
+
+  const displayedMoves = useMemo(
+    () => [...resolvedTree.moves, ...freeMoves],
+    [resolvedTree.moves, freeMoves]
+  );
+
+  const snapshot = useMemo(() => {
+    if (!currentPuzzle) {
+      return { stones: [], toPlay: 'B' as const, lastMove: null, error: null };
+    }
+    return replayVariationToStep(
+      currentPuzzle.boardSize,
+      currentPuzzle.stones,
+      currentPuzzle.toPlay,
+      displayedMoves,
+      displayedMoves.length
+    );
+  }, [currentPuzzle, displayedMoves]);
+
+  const nextBranchMarkers = useMemo<BoardBranchMarker[]>(() => {
+    if (freeMoves.length > 0) return [];
+    const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    const markers: BoardBranchMarker[] = [];
+    resolvedTree.children.forEach((child, idx) => {
+      if (!child.pass && child.x !== undefined && child.y !== undefined) {
+        markers.push({
+          x: child.x,
+          y: child.y,
+          label: letters[idx] ?? String(idx + 1),
+          outcome: child.outcome,
+        });
+      }
+    });
+    return markers;
+  }, [resolvedTree.children, freeMoves.length]);
+
+  const rightPoints = useMemo<BoardPoint[]>(
+    () =>
+      (currentPuzzle?.rightMoves ?? []).flatMap((m) =>
+        'type' in m ? [] : [{ x: m.x, y: m.y }]
+      ),
+    [currentPuzzle]
+  );
+
+  const cropBounds = useMemo(() => {
+    if (!currentPuzzle || !zoomLocal || currentPuzzle.boardSize <= 9) return null;
+    if (currentPuzzle.focusBox) return currentPuzzle.focusBox;
+    const pts: BoardPoint[] = [
+      ...currentPuzzle.stones.map((s) => ({ x: s.x, y: s.y })),
+      ...rightPoints,
+    ];
+    return computeCropBounds(currentPuzzle.boardSize, pts, 2);
+  }, [currentPuzzle, zoomLocal, rightPoints]);
+
+  const displayedWinrate = useMemo(() => {
+    if (!currentPuzzle) return null;
+    const node = resolvedTree.node;
+    if (node && node.blackWinrate !== undefined) {
+      return {
+        blackWinrate: node.blackWinrate,
+        blackScoreLead: node.blackScoreLead,
+      };
+    }
+    const firstRootWithWr = moveTree.find((n) => n.blackWinrate !== undefined);
+    const fallbackScore = normalizeBlackScoreLead(
+      currentPuzzle.scoreLead,
+      currentPuzzle.toPlay
+    );
+    if (firstRootWithWr?.blackWinrate !== undefined) {
+      return {
+        blackWinrate: firstRootWithWr.blackWinrate,
+        blackScoreLead: firstRootWithWr.blackScoreLead ?? fallbackScore,
+      };
+    }
+    return null;
+  }, [currentPuzzle, resolvedTree.node, moveTree]);
+
+  function handleStepBack() {
+    if (freeMoves.length > 0) {
+      setFreeMoves((prev) => prev.slice(0, -1));
+      return;
+    }
+    if (activePath.length > 0) {
+      setActivePath((prev) => prev.slice(0, -1));
+    }
+  }
+
+  function handleStepForward() {
+    if (freeMoves.length > 0 || resolvedTree.children.length === 0) return;
+    setActivePath((prev) => [...prev, 0]);
+  }
+
+  function handleJumpEnd() {
+    if (freeMoves.length > 0) return;
+    const nextPath = [...activePath];
+    let children = resolvedTree.children;
+    let guard = 0;
+    while (children.length > 0 && guard < 40) {
+      nextPath.push(0);
+      children = children[0].children;
+      guard += 1;
+    }
+    setActivePath(nextPath);
+  }
+
+  function handleBoardClick(x: number, y: number, button: 'left' | 'right') {
+    if (!currentPuzzle) return;
+    if (button === 'right') {
+      handleStepBack();
+      return;
+    }
+
+    // If clicking a known next branch (A/B/C) on the tree, navigate cleanly into that branch!
+    if (freeMoves.length === 0) {
+      const childIdx = resolvedTree.children.findIndex(
+        (c) => !c.pass && c.x === x && c.y === y
+      );
+      if (childIdx >= 0) {
+        setActivePath((prev) => [...prev, childIdx]);
+        return;
+      }
+    }
+
+    // Otherwise allow live free exploration on the teaching board
+    const nextMove: GameMove = { type: 'play', color: snapshot.toPlay, x, y };
+    const candidate = [...displayedMoves, nextMove];
+    const check = replayVariationToStep(
+      currentPuzzle.boardSize,
+      currentPuzzle.stones,
+      currentPuzzle.toPlay,
+      candidate,
+      candidate.length
+    );
+    if (check.error) return;
+    setFreeMoves((prev) => [...prev, nextMove]);
+  }
+
+  async function handleUploadOriginalSgfInLecture(
+    e: ChangeEvent<HTMLInputElement>
+  ) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0 || !uid || !currentPuzzle) return;
+    setOrigUploadFeedback(null);
+    setBusy(true);
+    try {
+      const entries: OriginalGameEntry[] = [];
+      for (const file of files) {
+        const text = (await file.text()).replace(/^\uFEFF/, '');
+        if (file.name.toLowerCase().endsWith('.json')) {
+          entries.push(...parseOriginalGamesBundle(text));
+        } else {
+          const parsed = parseSgf(text);
+          const baseEntry: OriginalGameEntry = {
+            gameKey: toOriginalGameKey(file.name),
+            fileName: file.name,
+            sgf: text,
+            boardSize: parsed.metadata.boardSize,
+            blackName: parsed.metadata.blackName,
+            whiteName: parsed.metadata.whiteName,
+            result: parsed.metadata.result,
+          };
+          entries.push(baseEntry);
+          // If uploading a single SGF directly for this puzzle, also link under currentPuzzle.sourceGame
+          if (
+            files.length === 1 &&
+            currentPuzzle.sourceGame &&
+            toOriginalGameKey(currentPuzzle.sourceGame) !== baseEntry.gameKey
+          ) {
+            entries.push({
+              ...baseEntry,
+              gameKey: toOriginalGameKey(currentPuzzle.sourceGame),
+              fileName: currentPuzzle.sourceGame,
+            });
+          }
+        }
+      }
+
+      await saveOriginalGamesBatch(entries, uid);
+
+      // Immediately open the matching SGF for the current puzzle
+      const targetKey = currentPuzzle.sourceGame
+        ? toOriginalGameKey(currentPuzzle.sourceGame)
+        : entries[0]?.gameKey;
+      const matched =
+        entries.find((item) => item.gameKey === targetKey) ??
+        (files.length === 1 ? entries[0] : undefined);
+      if (matched) {
+        const parsed = parseSgf(matched.sgf);
+        const mainLine: BoardNode[] = [];
+        let cur: BoardNode | undefined =
+          parsed.tree.nodes[parsed.tree.rootNodeId];
+        while (cur) {
+          mainLine.push(cur);
+          const nextId: string | undefined = cur.children[0];
+          cur = nextId ? parsed.tree.nodes[nextId] : undefined;
+        }
+        setOrigSgf({ fileName: matched.fileName, parsed, mainLine });
+        const maxStep = Math.max(0, mainLine.length - 1);
+        setOrigStep(
+          Math.max(0, Math.min(maxStep, currentPuzzle.moveNumber ?? maxStep))
+        );
+        setShowOrigSgf(true);
+      }
+
+      setOrigUploadFeedback(
+        fmt(t.curriculum.lectures.uploadedOriginalSgfMsg, {
+          count: entries.length,
+        })
+      );
+    } catch (err: unknown) {
+      setOrigUploadFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to upload original SGF.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const livePickMarkers = useMemo(
+    () => (livePoll?.active ? aggregatePicksByPoint(livePicks) : []),
+    [livePoll?.active, livePicks]
+  );
+
+  async function handlePushLecturePuzzleToClass() {
+    if (!targetClassId || !uid || !currentPuzzle) return;
+    setPushingLive(true);
+    setOrigUploadFeedback(null);
+    try {
+      await publishLivePoll({
+        classId: targetClassId,
+        actorUid: uid,
+        title: currentPuzzle.title,
+        boardSize: currentPuzzle.boardSize,
+        toPlay: snapshot.toPlay,
+        objective: currentPuzzle.objective,
+        stones: snapshot.stones,
+        lastMove: snapshot.lastMove,
+        rightPoints: displayedMoves.length === 0 ? rightPoints : [],
+        cropBounds,
+      });
+      setOrigUploadFeedback(t.livePick.pushedMsg);
+    } catch (err: unknown) {
+      setOrigUploadFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to push live pick.'}`
+      );
+    } finally {
+      setPushingLive(false);
+    }
+  }
+
+  async function handleReorder(idx: number, dir: -1 | 1) {
+    const target = idx + dir;
+    if (target < 0 || target >= lecture.puzzleIds.length) return;
+    const nextIds = [...lecture.puzzleIds];
+    [nextIds[idx], nextIds[target]] = [nextIds[target], nextIds[idx]];
+    setBusy(true);
+    try {
+      await updateLecture(lecture.id, { puzzleIds: nextIds });
+      setCurrentIdx(target);
+      onLectureChanged();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRemovePuzzle(puzzleId: string) {
+    setBusy(true);
+    try {
+      await removePuzzleFromLecture(lecture.id, puzzleId);
+      onLectureChanged();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTogglePublish() {
+    setBusy(true);
+    try {
+      await updateLecture(lecture.id, { published: !lecture.published });
+      onLectureChanged();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteLecture() {
+    setBusy(true);
+    try {
+      await deleteLecture(lecture.id);
+      onLectureChanged();
+      onBack();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={onBack}
+          className="cursor-pointer text-xs font-semibold text-stone-600 hover:text-stone-900"
+        >
+          {t.curriculum.lectures.backToList}
+        </button>
+
+        {isStaff && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleTogglePublish()}
+              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+            >
+              {lecture.published
+                ? t.curriculum.lectures.unpublishBtn
+                : t.curriculum.lectures.publishBtn}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleDeleteLecture()}
+              className="cursor-pointer rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50"
+            >
+              {t.common.delete}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Lecture Header */}
+      <div className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded bg-indigo-100 px-2 py-0.5 text-xs font-bold text-indigo-900">
+                {t.common.puzzleLevels[lecture.level]}
+              </span>
+              <span className="rounded bg-stone-100 px-2 py-0.5 text-xs font-medium text-stone-700">
+                {lecture.moduleName}
+              </span>
+              {lecture.stage && (
+                <span className="rounded bg-stone-900 px-2 py-0.5 text-xs font-semibold text-white">
+                  {t.author.tagging.stages[lecture.stage]}
+                </span>
+              )}
+            </div>
+            <h1 className="mt-2 text-xl font-bold text-stone-900">
+              {lecture.title}
+            </h1>
+          </div>
+
+          {lecture.igsHomeworkUrl && (
+            <a
+              href={lecture.igsHomeworkUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700"
+            >
+              {t.curriculum.lectures.openIgsLink}
+            </a>
+          )}
+        </div>
+
+        {(lecture.teacherNotes || lecture.igsHomeworkNote) && (
+          <div className="mt-4 grid gap-3 border-t border-stone-100 pt-3 sm:grid-cols-2 text-xs">
+            {lecture.teacherNotes && (
+              <div className="rounded-lg bg-stone-50 p-3">
+                <p className="font-semibold text-stone-700">
+                  {t.curriculum.lectures.teacherNotesHeading}
+                </p>
+                <p className="mt-1 text-stone-600">{lecture.teacherNotes}</p>
+              </div>
+            )}
+            {lecture.igsHomeworkNote && (
+              <div className="rounded-lg bg-amber-50/70 p-3">
+                <p className="font-semibold text-amber-900">
+                  {t.classPage.igsTitle}
+                </p>
+                <p className="mt-1 text-stone-700">{lecture.igsHomeworkNote}</p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {loading ? (
+        <div className="rounded-xl border border-stone-200 bg-white py-12 text-center text-sm text-stone-500">
+          {t.common.loading}
+        </div>
+      ) : error ? (
+        <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-900">
+          {error}
+        </div>
+      ) : puzzles.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center">
+          <p className="text-sm text-stone-600">
+            {t.curriculum.lectures.emptyLecturePuzzles}
+          </p>
+          {isStaff && (
+            <button
+              type="button"
+              onClick={onJumpToPool}
+              className="mt-3 cursor-pointer rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800"
+            >
+              {t.curriculum.lectures.goToPoolToAdd}
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
+          {/* Lecture Puzzle List */}
+          <aside className="rounded-2xl border border-stone-200 bg-white p-3 shadow-xs">
+            <p className="pb-2 text-xs font-bold text-stone-700">
+              {fmt(t.curriculum.lectures.puzzleProgress, {
+                current: currentIdx + 1,
+                total: puzzles.length,
+              })}
+            </p>
+            <ul className="space-y-1">
+              {puzzles.map((p, idx) => (
+                <li
+                  key={p.id}
+                  className={`rounded-lg border p-2 ${
+                    idx === currentIdx
+                      ? 'border-amber-500 bg-amber-50'
+                      : 'border-transparent hover:bg-stone-50'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setCurrentIdx(idx)}
+                    className="w-full cursor-pointer text-left"
+                  >
+                    <p className="truncate text-xs font-semibold text-stone-900">
+                      {idx + 1}. {p.title}
+                    </p>
+                    <p className="truncate text-[11px] text-stone-500">
+                      {p.objective}
+                    </p>
+                  </button>
+                  {isStaff && (
+                    <div className="mt-1.5 flex items-center gap-1 text-[10px]">
+                      <button
+                        type="button"
+                        disabled={busy || idx === 0}
+                        onClick={() => void handleReorder(idx, -1)}
+                        className="cursor-pointer rounded border border-stone-300 px-1.5 py-0.5 text-stone-600 hover:bg-white disabled:opacity-30"
+                      >
+                        {t.curriculum.lectures.moveUp}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || idx === puzzles.length - 1}
+                        onClick={() => void handleReorder(idx, 1)}
+                        className="cursor-pointer rounded border border-stone-300 px-1.5 py-0.5 text-stone-600 hover:bg-white disabled:opacity-30"
+                      >
+                        {t.curriculum.lectures.moveDown}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRemovePuzzle(p.id)}
+                        className="ml-auto cursor-pointer text-red-600 hover:underline"
+                      >
+                        {t.common.remove}
+                      </button>
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </aside>
+
+          {/* Interactive Teaching Board Stage */}
+          {currentPuzzle && (
+            <div className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
+                <div>
+                  <h2 className="text-base font-bold text-stone-900">
+                    {currentIdx + 1}. {currentPuzzle.title}
+                  </h2>
+                  {((currentPuzzle.playerTags &&
+                    currentPuzzle.playerTags.length > 0) ||
+                    currentPuzzle.gameEvent ||
+                    currentPuzzle.gameDate) && (
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {(currentPuzzle.playerTags ?? []).map((player) => (
+                        <span
+                          key={player}
+                          className="rounded-full bg-purple-100 px-2 py-0.5 font-bold text-purple-900"
+                        >
+                          👤 {player}
+                        </span>
+                      ))}
+                      {currentPuzzle.gameEvent && (
+                        <span className="font-semibold text-stone-700">
+                          🏆 {currentPuzzle.gameEvent}
+                        </span>
+                      )}
+                      {currentPuzzle.gameDate && (
+                        <span className="font-mono text-stone-500">
+                          📅 {currentPuzzle.gameDate}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <p className="text-xs text-stone-600">
+                    {currentPuzzle.objective}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {isStaff && classes.length > 0 && (
+                    <div className="flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5">
+                      <select
+                        aria-label={t.livePick.pushSelectClass}
+                        value={targetClassId}
+                        onChange={(e) => setTargetClassId(e.target.value)}
+                        className="rounded border border-emerald-200 bg-white px-1.5 py-0.5 text-[11px]"
+                      >
+                        {classes.map((cls) => (
+                          <option key={cls.id} value={cls.id}>
+                            {cls.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={pushingLive || !targetClassId}
+                        onClick={() => void handlePushLecturePuzzleToClass()}
+                        className="cursor-pointer rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-40"
+                      >
+                        {t.livePick.pushToClassBtn}
+                      </button>
+                    </div>
+                  )}
+                  <input
+                    ref={origUploadRef}
+                    type="file"
+                    accept=".sgf,.json,application/json"
+                    multiple
+                    onChange={(e) => void handleUploadOriginalSgfInLecture(e)}
+                    className="hidden"
+                  />
+                  {origSgf ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowOrigSgf((s) => !s)}
+                      className={`cursor-pointer rounded px-2.5 py-1 text-xs font-bold transition ${
+                        showOrigSgf
+                          ? 'bg-amber-600 text-white'
+                          : 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                      }`}
+                    >
+                      {showOrigSgf
+                        ? t.curriculum.lectures.hideOriginalSgfBtn
+                        : fmt(t.curriculum.lectures.showOriginalSgfBtn, {
+                            num: currentPuzzle.moveNumber ?? origStep,
+                          })}
+                    </button>
+                  ) : (
+                    isStaff && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => origUploadRef.current?.click()}
+                        className="cursor-pointer rounded border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                      >
+                        {t.curriculum.lectures.uploadOriginalSgfBtn}
+                      </button>
+                    )
+                  )}
+                  {currentPuzzle.boardSize > 9 && (
+                    <button
+                      type="button"
+                      onClick={() => setZoomLocal((z) => !z)}
+                      className="cursor-pointer rounded border border-stone-300 px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+                    >
+                      {zoomLocal
+                        ? t.author.tagging.studio.zoomFull
+                        : t.author.tagging.studio.zoomLocal}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={currentIdx === 0}
+                    onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
+                    className="cursor-pointer rounded border border-stone-300 px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                  >
+                    {t.curriculum.lectures.prevPuzzle}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={currentIdx >= puzzles.length - 1}
+                    onClick={() =>
+                      setCurrentIdx((i) => Math.min(puzzles.length - 1, i + 1))
+                    }
+                    className="cursor-pointer rounded border border-stone-300 px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                  >
+                    {t.curriculum.lectures.nextPuzzle}
+                  </button>
+                </div>
+              </div>
+
+              {origUploadFeedback && (
+                <div
+                  className={`mb-3 rounded-lg border px-3 py-1.5 text-xs ${
+                    origUploadFeedback.startsWith('Error:')
+                      ? 'border-red-200 bg-red-50 text-red-900'
+                      : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                  }`}
+                >
+                  {origUploadFeedback}
+                </div>
+              )}
+
+              {displayedWinrate && (
+                <div className="mb-3 rounded-lg border border-stone-200 bg-stone-50 px-3 py-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold">
+                    <span>
+                      {fmt(t.author.tagging.studio.winrateBlack, {
+                        pct: displayedWinrate.blackWinrate.toFixed(1),
+                      })}
+                    </span>
+                    {displayedWinrate.blackScoreLead !== undefined && (
+                      <span className="font-mono text-[10px] text-stone-600">
+                        {displayedWinrate.blackScoreLead >= 0
+                          ? fmt(t.author.tagging.studio.scoreBlackLead, {
+                              pts: displayedWinrate.blackScoreLead.toFixed(1),
+                            })
+                          : fmt(t.author.tagging.studio.scoreWhiteLead, {
+                              pts: Math.abs(
+                                displayedWinrate.blackScoreLead
+                              ).toFixed(1),
+                            })}
+                      </span>
+                    )}
+                    <span>
+                      {fmt(t.author.tagging.studio.winrateWhite, {
+                        pct: (100 - displayedWinrate.blackWinrate).toFixed(1),
+                      })}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex h-2 overflow-hidden rounded-full border border-stone-300 bg-white">
+                    <div
+                      className="h-full bg-stone-900 transition-all"
+                      style={{ width: `${displayedWinrate.blackWinrate}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Clean 2-Column Teaching Stage: Go Board (left) + Interactive Move Tree (right) */}
+              <div className="grid gap-4 xl:grid-cols-[minmax(0,480px)_minmax(0,1fr)]">
+                <div>
+                  <AuthorGoBoard
+                    boardSize={currentPuzzle.boardSize}
+                    stones={snapshot.stones}
+                    lastMove={snapshot.lastMove}
+                    branchMarkers={nextBranchMarkers}
+                    studentPicks={livePickMarkers}
+                    showPickNames={showPickNames}
+                    cropBounds={cropBounds}
+                    interactive
+                    activeTool="play"
+                    playColor={snapshot.toPlay}
+                    onPointAction={handleBoardClick}
+                  />
+
+                  {/* Playback controls */}
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={displayedMoves.length === 0}
+                        onClick={() => {
+                          setActivePath([]);
+                          setFreeMoves([]);
+                        }}
+                        className="cursor-pointer rounded border border-stone-300 px-2 py-0.5 font-mono text-xs hover:bg-stone-100 disabled:opacity-40"
+                      >
+                        |&lt;
+                      </button>
+                      <button
+                        type="button"
+                        disabled={displayedMoves.length === 0}
+                        onClick={handleStepBack}
+                        className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono text-xs font-bold hover:bg-stone-100 disabled:opacity-40"
+                      >
+                        &lt;
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          freeMoves.length > 0 ||
+                          resolvedTree.children.length === 0
+                        }
+                        onClick={handleStepForward}
+                        className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono text-xs font-bold hover:bg-stone-100 disabled:opacity-40"
+                      >
+                        &gt;
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          freeMoves.length > 0 ||
+                          resolvedTree.children.length === 0
+                        }
+                        onClick={handleJumpEnd}
+                        className="cursor-pointer rounded border border-stone-300 px-2 py-0.5 font-mono text-xs hover:bg-stone-100 disabled:opacity-40"
+                      >
+                        &gt;|
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2 text-xs">
+                      {freeMoves.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setFreeMoves([])}
+                          className="cursor-pointer rounded bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 hover:bg-amber-200"
+                        >
+                          {t.author.tagging.studio.resetVariation}
+                        </button>
+                      )}
+                      <span className="font-mono text-stone-600">
+                        #{displayedMoves.length}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Right: Live Picks (if active) + Clean Horizontal Interactive Move Tree + Explanation */}
+                <div className="min-w-0 space-y-3">
+                  {isStaff && livePoll?.active && targetClassId && (
+                    <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="font-extrabold text-emerald-950">
+                          🎯{' '}
+                          {fmt(t.livePick.picksHeading, {
+                            count: livePicks.length,
+                          })}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setShowPickNames((s) => !s)}
+                            className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-stone-700"
+                          >
+                            {showPickNames
+                              ? t.livePick.showNamesBtn
+                              : t.livePick.hideNamesBtn}
+                          </button>
+                          {!livePoll.revealToStudents ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void setLivePollReveal(targetClassId, true)
+                              }
+                              className="cursor-pointer rounded bg-indigo-700 px-2 py-0.5 text-[10px] font-bold text-white"
+                            >
+                              {t.livePick.revealBtn}
+                            </button>
+                          ) : (
+                            <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                              {t.livePick.revealedBadge}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void closeLivePoll(targetClassId)}
+                            className="cursor-pointer rounded border border-red-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-red-700"
+                          >
+                            {t.livePick.closePollBtn}
+                          </button>
+                        </div>
+                      </div>
+                      {livePicks.length === 0 ? (
+                        <p className="text-[11px] text-emerald-900/70">
+                          {t.livePick.noPicksYet}
+                        </p>
+                      ) : (
+                        <ul className="max-h-32 divide-y divide-emerald-100 overflow-y-auto rounded-lg bg-white px-2.5">
+                          {livePicks.map((p) => (
+                            <li
+                              key={p.studentUid}
+                              className="flex items-center justify-between gap-2 py-1"
+                            >
+                              <span className="truncate font-semibold text-stone-900">
+                                {showPickNames ? p.displayName : 'Student'}
+                              </span>
+                              <span className="flex items-center gap-1 font-mono text-[11px] font-bold">
+                                <span>{p.gtp}</span>
+                                {p.isCorrect === true && (
+                                  <span className="text-emerald-700">✓</span>
+                                )}
+                                {p.isCorrect === false && (
+                                  <span className="text-rose-700">✕</span>
+                                )}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
+                  <VariationTreeGraph
+                    roots={moveTree}
+                    boardSize={currentPuzzle.boardSize}
+                    activePath={activePath}
+                    onSelectPath={(path) => {
+                      setActivePath(path);
+                      setFreeMoves([]);
+                    }}
+                  />
+
+                  {(currentPuzzle.explanation || currentPuzzle.aiSummary) && (
+                    <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50/70 p-3 text-xs text-stone-700">
+                      {currentPuzzle.explanation && (
+                        <p className="leading-relaxed">
+                          {currentPuzzle.explanation}
+                        </p>
+                      )}
+                      {currentPuzzle.aiSummary && (
+                        <p className="text-stone-500">
+                          {currentPuzzle.aiSummary}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Auto-loaded Original Game SGF Reference Panel */}
+                  {showOrigSgf && origSgf && origBoardSnapshot && (
+                    <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/40 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                        <span className="font-bold text-stone-900">
+                          📖 {origSgf.parsed.metadata.blackName || 'B'} vs{' '}
+                          {origSgf.parsed.metadata.whiteName || 'W'}
+                          {origSgf.parsed.metadata.result
+                            ? ` · ${origSgf.parsed.metadata.result}`
+                            : ''}
+                        </span>
+                        <span className="font-mono text-[11px] text-stone-600">
+                          #{origBoardSnapshot.step} / {origBoardSnapshot.maxStep}
+                        </span>
+                      </div>
+                      <div className="mx-auto max-w-[360px]">
+                        <AuthorGoBoard
+                          boardSize={origBoardSnapshot.boardSize}
+                          stones={origBoardSnapshot.stones}
+                          lastMove={origBoardSnapshot.lastMove}
+                          ariaLabel={origSgf.fileName}
+                        />
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={origBoardSnapshot.maxStep}
+                        value={origBoardSnapshot.step}
+                        onChange={(e) => setOrigStep(Number(e.target.value))}
+                        className="h-1.5 w-full cursor-pointer accent-stone-900"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setOrigStep(0)}
+                            className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 font-mono text-[11px]"
+                          >
+                            |&lt;
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOrigStep((s) => Math.max(0, s - 5))}
+                            className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 font-mono text-[11px]"
+                          >
+                            -5
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOrigStep((s) => Math.max(0, s - 1))}
+                            className="cursor-pointer rounded border border-stone-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-bold"
+                          >
+                            &lt;
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOrigStep((s) =>
+                                Math.min(origBoardSnapshot.maxStep, s + 1)
+                              )
+                            }
+                            className="cursor-pointer rounded border border-stone-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-bold"
+                          >
+                            &gt;
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOrigStep((s) =>
+                                Math.min(origBoardSnapshot.maxStep, s + 5)
+                              )
+                            }
+                            className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 font-mono text-[11px]"
+                          >
+                            +5
+                          </button>
+                        </div>
+                        {currentPuzzle.moveNumber !== undefined && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOrigStep(
+                                Math.min(
+                                  origBoardSnapshot.maxStep,
+                                  currentPuzzle.moveNumber!
+                                )
+                              )
+                            }
+                            className="cursor-pointer rounded bg-amber-200 px-2 py-0.5 text-[11px] font-semibold text-amber-950"
+                          >
+                            #{currentPuzzle.moveNumber}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/* ============================================================================
+ * TAB 2: PROBLEM POOL (Spark-safe on-demand query + 1-click Add to Lecture)
+ * ========================================================================== */
+function ProblemPoolView({
+  kind,
+  uid,
+  lectures,
+  classes,
+  initialLevelFilter,
+  onRefreshLectures,
+}: {
+  kind: PuzzleKind;
+  uid: string;
+  lectures: LectureDoc[];
+  classes: ClassDoc[];
+  initialLevelFilter: 'all' | PuzzleLevel;
+  onRefreshLectures: () => void;
+}) {
+  const { t } = useI18n();
+  const isStudy = kind === 'study';
+  const studyInputRef = useRef<HTMLInputElement | null>(null);
+  const varInputRef = useRef<HTMLInputElement | null>(null);
+  const [reviewingVariations, setReviewingVariations] = useState<
+    AuthorDraftPuzzle[] | null
+  >(null);
+  const [pool, setPool] = useState<PoolPuzzleDoc[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const [levelFilter, setLevelFilter] = useState<'all' | PuzzleLevel>(
+    initialLevelFilter
+  );
+
+  useEffect(() => {
+    setLevelFilter(initialLevelFilter);
+  }, [initialLevelFilter]);
+  const [sourceFilter, setSourceFilter] = useState<'all' | PuzzleSourceCategory>('all');
+  const [playerFilter, setPlayerFilter] = useState<string>('all');
+  const [assignmentFilter, setAssignmentFilter] = useState<string>('all');
+  const [stageFilter, setStageFilter] = useState<'all' | PuzzleStage>('all');
+  const [topicFilter, setTopicFilter] = useState<string>('all');
+  const [highlightFilter, setHighlightFilter] = useState<'all' | AiHighlight>(
+    'all'
+  );
+  const [search, setSearch] = useState('');
+  const [selectedLectureByPuzzle, setSelectedLectureByPuzzle] = useState<
+    Record<string, string>
+  >({});
+  const [previewPuzzle, setPreviewPuzzle] = useState<PoolPuzzleDoc | null>(null);
+  const [previewPath, setPreviewPath] = useState<number[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  const fetchPool = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const items = await queryProblemPool({
+        kind,
+        level: levelFilter === 'all' ? undefined : levelFilter,
+        stage: stageFilter === 'all' ? undefined : stageFilter,
+      });
+      setPool(items);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to query Problem Pool.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [kind, levelFilter, stageFilter]);
+
+  async function handleImportStudiesJson(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !uid) return;
+    setImporting(true);
+    setFeedback(null);
+    setError(null);
+    try {
+      const rawText = (await file.text()).replace(/^\uFEFF/, '');
+      let puzzles: AuthorDraftPuzzle[];
+      try {
+        puzzles = parsePuzzlePack(rawText).puzzles;
+      } catch {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (Array.isArray(parsed)) {
+          puzzles = parsed as AuthorDraftPuzzle[];
+        } else if (
+          parsed &&
+          typeof parsed === 'object' &&
+          Array.isArray((parsed as { puzzles?: unknown }).puzzles)
+        ) {
+          puzzles = (parsed as { puzzles: AuthorDraftPuzzle[] }).puzzles;
+        } else {
+          throw new Error('Expected a *_joseki.json pack with a puzzles array.');
+        }
+      }
+      if (puzzles.length === 0) {
+        throw new Error('File contains 0 joseki studies.');
+      }
+      const tagged: AuthorDraftPuzzle[] = puzzles.map((item) => ({
+        ...item,
+        kind: 'study',
+        status: 'ready',
+      }));
+      const saved = await saveBatchToPool(tagged, uid);
+      setFeedback(fmt(t.curriculum.studies.importedMsg, { count: saved }));
+      await fetchPool();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to import Joseki JSON.'
+      );
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function handleSelectVariationsFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setFeedback(null);
+    setError(null);
+    try {
+      const rawText = (await file.text()).replace(/^\uFEFF/, '');
+      let puzzles: AuthorDraftPuzzle[];
+      try {
+        puzzles = parsePuzzlePack(rawText).puzzles;
+      } catch {
+        const parsed = JSON.parse(rawText) as unknown;
+        if (Array.isArray(parsed)) {
+          puzzles = parsed as AuthorDraftPuzzle[];
+        } else if (
+          parsed &&
+          typeof parsed === 'object' &&
+          Array.isArray((parsed as { puzzles?: unknown }).puzzles)
+        ) {
+          puzzles = (parsed as { puzzles: AuthorDraftPuzzle[] }).puzzles;
+        } else {
+          throw new Error('Expected a *_solved.json pack with a puzzles array.');
+        }
+      }
+      if (puzzles.length === 0) {
+        throw new Error('File contains 0 puzzles.');
+      }
+      setReviewingVariations(puzzles);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to parse variations JSON.'
+      );
+    }
+  }
+
+  async function handleSyncReviewedVariations(reviewed: AuthorDraftPuzzle[]) {
+    if (!uid) return;
+    setError(null);
+    setFeedback(null);
+    try {
+      const count = await syncVariationsToPool(reviewed, uid);
+      setReviewingVariations(null);
+      setFeedback(fmt(t.curriculum.pool.varModal.syncedMsg, { count }));
+      await fetchPool();
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to sync variations to Pool.'
+      );
+    }
+  }
+
+  useEffect(() => {
+    void fetchPool();
+  }, [fetchPool]);
+
+  const allTopicsInPool = useMemo(() => {
+    const set = new Set<string>(PUZZLE_TOPICS);
+    for (const p of pool) {
+      for (const tag of p.topic ?? []) set.add(tag);
+    }
+    return Array.from(set);
+  }, [pool]);
+
+  const sourceCounts = useMemo(() => {
+    const map: Record<PuzzleSourceCategory, number> = {
+      teacher: 0,
+      pro: 0,
+      student: 0,
+    };
+    for (const p of pool) {
+      if (p.sourceCategory) map[p.sourceCategory] += 1;
+    }
+    return map;
+  }, [pool]);
+
+  const playerCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of pool) {
+      if (sourceFilter !== 'all' && p.sourceCategory !== sourceFilter) continue;
+      for (const name of p.playerTags ?? []) {
+        map.set(name, (map.get(name) ?? 0) + 1);
+      }
+    }
+    return Array.from(map.entries()).sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+    );
+  }, [pool, sourceFilter]);
+
+  useEffect(() => {
+    if (
+      playerFilter !== 'all' &&
+      !playerCounts.some(([name]) => name === playerFilter)
+    ) {
+      setPlayerFilter('all');
+    }
+  }, [playerFilter, playerCounts]);
+
+  // Map each puzzleId -> assigned Lectures & assigned Classes (via classDoc.assignedLectureIds[])
+  const { lecturesByPuzzleId, classesByPuzzleId } = useMemo(() => {
+    const lecMap = new Map<string, LectureDoc[]>();
+    for (const lec of lectures) {
+      for (const pid of lec.puzzleIds) {
+        const list = lecMap.get(pid) ?? [];
+        list.push(lec);
+        lecMap.set(pid, list);
+      }
+    }
+
+    const clsMap = new Map<string, ClassDoc[]>();
+    for (const cls of classes) {
+      const assignedLecSet = new Set(cls.assignedLectureIds);
+      for (const lec of lectures) {
+        if (!assignedLecSet.has(lec.id)) continue;
+        for (const pid of lec.puzzleIds) {
+          const list = clsMap.get(pid) ?? [];
+          if (!list.some((c) => c.id === cls.id)) list.push(cls);
+          clsMap.set(pid, list);
+        }
+      }
+    }
+
+    return { lecturesByPuzzleId: lecMap, classesByPuzzleId: clsMap };
+  }, [lectures, classes]);
+
+  const visiblePool = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return pool.filter((p) => {
+      if (sourceFilter !== 'all' && p.sourceCategory !== sourceFilter) {
+        return false;
+      }
+      if (playerFilter !== 'all' && !(p.playerTags ?? []).includes(playerFilter)) {
+        return false;
+      }
+      if (assignmentFilter === 'unassigned') {
+        const assignedLecs = lecturesByPuzzleId.get(p.id) ?? [];
+        if (assignedLecs.length > 0) return false;
+      } else if (assignmentFilter.startsWith('class:')) {
+        const targetClassId = assignmentFilter.slice('class:'.length);
+        const assignedCls = classesByPuzzleId.get(p.id) ?? [];
+        if (!assignedCls.some((c) => c.id === targetClassId)) return false;
+      } else if (assignmentFilter.startsWith('lecture:')) {
+        const targetLecId = assignmentFilter.slice('lecture:'.length);
+        const assignedLecs = lecturesByPuzzleId.get(p.id) ?? [];
+        if (!assignedLecs.some((l) => l.id === targetLecId)) return false;
+      }
+      if (topicFilter !== 'all' && !(p.topic ?? []).includes(topicFilter)) {
+        return false;
+      }
+      if (
+        highlightFilter !== 'all' &&
+        !(p.aiHighlight ?? []).includes(highlightFilter)
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        p.title.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q) ||
+        (p.playerTags ?? []).some((name) => name.toLowerCase().includes(q)) ||
+        (p.gameEvent ?? '').toLowerCase().includes(q) ||
+        (p.gameDate ?? '').toLowerCase().includes(q) ||
+        (p.topic ?? []).some((tag) => tag.toLowerCase().includes(q))
+      );
+    });
+  }, [
+    pool,
+    sourceFilter,
+    playerFilter,
+    assignmentFilter,
+    lecturesByPuzzleId,
+    classesByPuzzleId,
+    topicFilter,
+    highlightFilter,
+    search,
+  ]);
+
+  async function handleAddToLecture(puzzle: PoolPuzzleDoc) {
+    const lectureId = selectedLectureByPuzzle[puzzle.id];
+    if (!lectureId) return;
+    const targetLecture = lectures.find((l) => l.id === lectureId);
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await addPuzzleToLecture(lectureId, puzzle.id);
+      onRefreshLectures();
+      setFeedback(
+        fmt(t.curriculum.pool.addedToLectureMsg, {
+          puzzle: puzzle.title,
+          lecture: targetLecture?.title ?? lectureId,
+        })
+      );
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to add to lecture.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteFromPool(puzzle: PoolPuzzleDoc) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await deletePuzzleFromPool(puzzle.id);
+      setPool((prev) => prev.filter((item) => item.id !== puzzle.id));
+      setFeedback(
+        fmt(t.curriculum.pool.deletedFromPoolMsg, { puzzle: puzzle.title })
+      );
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to delete puzzle.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const topicLabel = (tag: string) =>
+    isDefaultTopic(tag) ? t.author.tagging.topics[tag] : tag;
+
+  return (
+    <section className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-4 rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
+        <div>
+          <h1 className="text-xl font-bold text-stone-900">
+            {isStudy ? t.curriculum.studies.heading : t.curriculum.pool.heading}
+          </h1>
+          <p className="mt-1 text-sm text-stone-600">
+            {isStudy ? t.curriculum.studies.subtitle : t.curriculum.pool.subtitle}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {isStudy ? (
+            <>
+              <input
+                ref={studyInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleImportStudiesJson}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => studyInputRef.current?.click()}
+                className="cursor-pointer rounded-lg bg-indigo-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-800 disabled:opacity-50"
+              >
+                {importing
+                  ? t.curriculum.studies.importing
+                  : t.curriculum.studies.importBtn}
+              </button>
+            </>
+          ) : (
+            <>
+              <input
+                ref={varInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleSelectVariationsFile}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => varInputRef.current?.click()}
+                className="cursor-pointer rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+              >
+                {t.curriculum.pool.importVarBtn}
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => void fetchPool()}
+            className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-xs font-semibold text-stone-800 hover:bg-stone-100"
+          >
+            {t.curriculum.pool.loadBtn}
+          </button>
+        </div>
+      </div>
+
+      {/* Three-Source Quick Tabs (Teacher / Pro / Student Games) */}
+      {!isStudy && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSourceFilter('all')}
+            className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold transition ${
+              sourceFilter === 'all'
+                ? 'bg-stone-900 text-white'
+                : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            {t.author.tagging.filterAllSources} ({pool.length})
+          </button>
+          {PUZZLE_SOURCE_CATEGORIES.map((src) => {
+            const active = sourceFilter === src;
+            const activeClass =
+              src === 'teacher'
+                ? 'bg-teal-700 text-white'
+                : src === 'pro'
+                  ? 'bg-purple-700 text-white'
+                  : 'bg-sky-700 text-white';
+            return (
+              <button
+                key={src}
+                type="button"
+                onClick={() => setSourceFilter(src)}
+                className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold transition ${
+                  active
+                    ? activeClass
+                    : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                }`}
+              >
+                {t.author.tagging.sourceCategories[src]} ({sourceCounts[src]})
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Player Name Quick Filter Bar (especially for Pro Games) */}
+      {!isStudy && playerCounts.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-purple-200/80 bg-purple-50/40 px-3 py-2">
+          <span className="text-[11px] font-bold text-purple-950">
+            👤 {t.curriculum.pool.filterPlayersLabel}:
+          </span>
+          <button
+            type="button"
+            onClick={() => setPlayerFilter('all')}
+            className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+              playerFilter === 'all'
+                ? 'bg-purple-700 text-white'
+                : 'border border-purple-200 bg-white text-purple-900 hover:bg-purple-100'
+            }`}
+          >
+            {t.curriculum.pool.allPlayers}
+          </button>
+          {playerCounts.slice(0, 14).map(([name, count]) => (
+            <button
+              key={name}
+              type="button"
+              onClick={() =>
+                setPlayerFilter((prev) => (prev === name ? 'all' : name))
+              }
+              className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                playerFilter === name
+                  ? 'bg-purple-700 text-white shadow-xs'
+                  : 'border border-purple-200 bg-white text-purple-900 hover:bg-purple-100'
+              }`}
+            >
+              {name} ({count})
+            </button>
+          ))}
+          {playerCounts.length > 14 && (
+            <select
+              aria-label={t.curriculum.pool.filterPlayersLabel}
+              value={playerFilter}
+              onChange={(e) => setPlayerFilter(e.target.value)}
+              className="rounded-lg border border-purple-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-purple-900"
+            >
+              <option value="all">{t.curriculum.pool.allPlayers}</option>
+              {playerCounts.map(([name, count]) => (
+                <option key={name} value={name}>
+                  {name} ({count})
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      )}
+
+      {/* Filters */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-white p-3 shadow-xs">
+        <select
+          aria-label={t.curriculum.pool.filterAllAssignments}
+          value={assignmentFilter}
+          onChange={(e) => setAssignmentFilter(e.target.value)}
+          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium"
+        >
+          <option value="all">{t.curriculum.pool.filterAllAssignments}</option>
+          <option value="unassigned">{t.curriculum.pool.filterUnassigned}</option>
+          {classes.length > 0 && (
+            <optgroup label={t.curriculum.pool.filterGroupClasses}>
+              {classes.map((cls) => (
+                <option key={cls.id} value={`class:${cls.id}`}>
+                  🏫 {cls.name}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {lectures.length > 0 && (
+            <optgroup label={t.curriculum.pool.filterGroupLectures}>
+              {lectures.map((lec) => (
+                <option key={lec.id} value={`lecture:${lec.id}`}>
+                  📘 [{t.common.puzzleLevels[lec.level]}] {lec.title}
+                </option>
+              ))}
+            </optgroup>
+          )}
+        </select>
+
+        <select
+          aria-label={t.author.tagging.levelLabel}
+          value={levelFilter}
+          onChange={(e) => setLevelFilter(e.target.value as 'all' | PuzzleLevel)}
+          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+        >
+          <option value="all">{t.author.tagging.filterAllLevels}</option>
+          {PUZZLE_LEVELS.map((lvl) => (
+            <option key={lvl} value={lvl}>
+              {t.common.puzzleLevels[lvl]}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label={t.author.tagging.stageLabel}
+          value={stageFilter}
+          onChange={(e) => setStageFilter(e.target.value as 'all' | PuzzleStage)}
+          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+        >
+          <option value="all">{t.author.tagging.filterAllStages}</option>
+          {PUZZLE_STAGES.map((s) => (
+            <option key={s} value={s}>
+              {t.author.tagging.stages[s]}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label={t.author.tagging.topicLabel}
+          value={topicFilter}
+          onChange={(e) => setTopicFilter(e.target.value)}
+          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+        >
+          <option value="all">{t.curriculum.pool.allTopics}</option>
+          {allTopicsInPool.map((tag) => (
+            <option key={tag} value={tag}>
+              {topicLabel(tag)}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label={t.author.tagging.aiHighlightLabel}
+          value={highlightFilter}
+          onChange={(e) =>
+            setHighlightFilter(e.target.value as 'all' | AiHighlight)
+          }
+          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+        >
+          <option value="all">{t.author.tagging.filterAllHighlights}</option>
+          {(['妙手', '恶手', '官子亏目'] as const).map((h) => (
+            <option key={h} value={h}>
+              {t.author.tagging.highlights[h]}
+            </option>
+          ))}
+        </select>
+
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder={t.curriculum.pool.searchPlaceholder}
+          className="min-w-[180px] flex-1 rounded-lg border border-stone-300 px-3 py-1.5 text-xs"
+        />
+
+        <span className="text-xs text-stone-500">
+          {fmt(
+            isStudy
+              ? t.curriculum.studies.showingCount
+              : t.curriculum.pool.showingCount,
+            { count: visiblePool.length }
+          )}
+        </span>
+      </div>
+
+      {feedback && (
+        <div
+          className={`rounded-xl border px-4 py-2.5 text-xs ${
+            feedback.startsWith('Error:')
+              ? 'border-red-200 bg-red-50 text-red-900'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+          }`}
+        >
+          {feedback}
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs text-red-900">
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="rounded-xl border border-stone-200 bg-white py-12 text-center text-sm text-stone-500">
+          {t.common.loading}
+        </div>
+      ) : visiblePool.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center text-xs text-stone-500">
+          {isStudy
+            ? t.curriculum.studies.emptyStudies
+            : t.curriculum.pool.emptyPool}
+        </div>
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
+          {visiblePool.map((p) => {
+            const rightPts: BoardPoint[] = (p.rightMoves ?? []).flatMap((m) =>
+              'type' in m ? [] : [{ x: m.x, y: m.y }]
+            );
+            const wrongPts: BoardPoint[] = (p.wrongMoves ?? []).flatMap((m) =>
+              'type' in m ? [] : [{ x: m.x, y: m.y }]
+            );
+            const focusPts = [...rightPts, ...wrongPts];
+            const branchCount = p.moves
+              ? flattenVariationBranches(p.moves, p.boardSize).length
+              : 0;
+            const assignedLecs = lecturesByPuzzleId.get(p.id) ?? [];
+            const assignedCls = classesByPuzzleId.get(p.id) ?? [];
+            const assignedLecIdSet = new Set(assignedLecs.map((l) => l.id));
+            const cardCrop =
+              p.focusBox
+                ? p.focusBox
+                : p.boardSize > 9
+                  ? computeCropBounds(
+                      p.boardSize,
+                      focusPts.length > 0 ? focusPts : p.stones,
+                      focusPts.length > 0 ? 4 : 2
+                    )
+                  : null;
+            const caption = p.sourceGame
+              ? `${p.sourceGame}${p.moveNumber !== undefined ? ` · #${p.moveNumber}` : ''}`
+              : p.title;
+
+            return (
+              <div
+                key={p.id}
+                className="flex flex-col justify-between rounded-xl border border-stone-200 bg-white p-2.5 shadow-xs transition hover:border-stone-300"
+              >
+                {/* Tags row + side-to-play dot + clear Variation/Joseki pill */}
+                <div className="mb-1.5 flex flex-wrap items-center gap-1">
+                  <span
+                    title={
+                      p.toPlay === 'B'
+                        ? t.author.blackToPlayShort
+                        : t.author.whiteToPlayShort
+                    }
+                    className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full border ${
+                      p.toPlay === 'B'
+                        ? 'border-stone-900 bg-stone-900'
+                        : 'border-stone-400 bg-white'
+                    }`}
+                  />
+                  {p.sourceCategory && (
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                        p.sourceCategory === 'teacher'
+                          ? 'bg-teal-100 text-teal-900'
+                          : p.sourceCategory === 'pro'
+                            ? 'bg-purple-100 text-purple-900'
+                            : 'bg-sky-100 text-sky-900'
+                      }`}
+                    >
+                      {t.author.tagging.sourceCategories[p.sourceCategory]}
+                    </span>
+                  )}
+                  {p.level && (
+                    <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-900">
+                      {t.common.puzzleLevels[p.level]}
+                    </span>
+                  )}
+                  {p.stage && (
+                    <span className="rounded bg-stone-900 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                      {t.author.tagging.stages[p.stage]}
+                    </span>
+                  )}
+                  {(p.aiHighlight ?? []).map((h) => (
+                    <span
+                      key={h}
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        h === '妙手'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : h === '恶手'
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {t.author.tagging.highlights[h]}
+                    </span>
+                  ))}
+                  {branchCount > 0 && (
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                        isStudy
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-emerald-600 text-white'
+                      }`}
+                    >
+                      {fmt(
+                        isStudy
+                          ? t.curriculum.pool.josekiCountBadge
+                          : t.curriculum.pool.variationCountBadge,
+                        { count: branchCount }
+                      )}
+                    </span>
+                  )}
+                  {(p.topic ?? []).slice(0, 2).map((tag) => (
+                    <span
+                      key={tag}
+                      className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900"
+                    >
+                      {topicLabel(tag)}
+                    </span>
+                  ))}
+                </div>
+
+                {/* Compact Go problem board (click to enlarge) */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewPuzzle(p);
+                    setPreviewPath([]);
+                  }}
+                  className="mx-auto block w-full max-w-[210px] cursor-pointer overflow-hidden rounded-lg transition hover:opacity-95"
+                  aria-label={caption}
+                >
+                  <AuthorGoBoard
+                    boardSize={p.boardSize}
+                    stones={p.stones}
+                    rightMoves={rightPts}
+                    wrongMoves={wrongPts}
+                    cropBounds={cardCrop}
+                    ariaLabel={caption}
+                  />
+                </button>
+
+                {/* Small subtle source/filename + Pro Player / Event / Date under the Go board */}
+                {((p.playerTags && p.playerTags.length > 0) ||
+                  p.gameEvent ||
+                  p.gameDate) && (
+                  <div className="mt-1.5 space-y-0.5">
+                    {p.playerTags && p.playerTags.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {p.playerTags.map((player) => (
+                          <button
+                            key={player}
+                            type="button"
+                            onClick={() =>
+                              setPlayerFilter((prev) =>
+                                prev === player ? 'all' : player
+                              )
+                            }
+                            className="cursor-pointer rounded-full bg-purple-100 px-1.5 py-0.5 text-[10px] font-bold text-purple-900 hover:bg-purple-200"
+                          >
+                            👤 {player}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {(p.gameEvent || p.gameDate) && (
+                      <p
+                        title={[p.gameEvent, p.gameDate]
+                          .filter(Boolean)
+                          .join(' · ')}
+                        className="truncate text-[10px] font-medium text-stone-600"
+                      >
+                        {p.gameEvent ? `🏆 ${p.gameEvent}` : ''}
+                        {p.gameEvent && p.gameDate ? ' · ' : ''}
+                        {p.gameDate ? `📅 ${p.gameDate}` : ''}
+                      </p>
+                    )}
+                  </div>
+                )}
+                <p
+                  title={caption}
+                  className="mt-1 truncate text-[10px] text-stone-400"
+                >
+                  {caption}
+                </p>
+
+                {/* Assigned Class & Lecture Membership Badges */}
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                  {assignedCls.map((cls) => (
+                    <span
+                      key={cls.id}
+                      className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-900"
+                    >
+                      🏫 {cls.name}
+                    </span>
+                  ))}
+                  {assignedLecs.map((lec) => (
+                    <span
+                      key={lec.id}
+                      className="max-w-full truncate rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold text-stone-700"
+                      title={lec.title}
+                    >
+                      📘 {lec.title}
+                    </span>
+                  ))}
+                  {assignedLecs.length === 0 && (
+                    <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-400">
+                      {t.curriculum.pool.unassignedBadge}
+                    </span>
+                  )}
+                </div>
+
+                {/* Compact Add-to-Lecture + Delete footer */}
+                <div className="mt-2 flex items-center gap-1 border-t border-stone-100 pt-2">
+                  <select
+                    aria-label={t.curriculum.pool.addToLecturePlaceholder}
+                    value={selectedLectureByPuzzle[p.id] ?? ''}
+                    onChange={(e) =>
+                      setSelectedLectureByPuzzle((prev) => ({
+                        ...prev,
+                        [p.id]: e.target.value,
+                      }))
+                    }
+                    className="min-w-0 flex-1 rounded border border-stone-300 bg-white px-1.5 py-1 text-[11px]"
+                  >
+                    <option value="">
+                      {t.curriculum.pool.addToLecturePlaceholder}
+                    </option>
+                    {lectures.map((lec) => (
+                      <option key={lec.id} value={lec.id}>
+                        {assignedLecIdSet.has(lec.id) ? '✓ ' : ''}[
+                        {t.common.puzzleLevels[lec.level]}] {lec.title}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={busy || !selectedLectureByPuzzle[p.id]}
+                    onClick={() => void handleAddToLecture(p)}
+                    className="cursor-pointer rounded bg-stone-900 px-2 py-1 text-[11px] font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
+                  >
+                    {t.curriculum.pool.addToLectureBtn}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleDeleteFromPool(p)}
+                    title={t.common.delete}
+                    className="cursor-pointer rounded border border-red-200 px-1.5 py-1 text-[11px] font-semibold text-red-600 hover:bg-red-50 disabled:opacity-40"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Enlarged Full-Board Modal (click any pool board to inspect full board) */}
+      {previewPuzzle && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 p-4"
+          onClick={() => setPreviewPuzzle(null)}
+        >
+          <div
+            className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl bg-white p-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1">
+                <span
+                  className={`inline-block h-3 w-3 rounded-full border ${
+                    previewPuzzle.toPlay === 'B'
+                      ? 'border-stone-900 bg-stone-900'
+                      : 'border-stone-400 bg-white'
+                  }`}
+                />
+                {previewPuzzle.sourceCategory && (
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                      previewPuzzle.sourceCategory === 'teacher'
+                        ? 'bg-teal-100 text-teal-900'
+                        : previewPuzzle.sourceCategory === 'pro'
+                          ? 'bg-purple-100 text-purple-900'
+                          : 'bg-sky-100 text-sky-900'
+                    }`}
+                  >
+                    {
+                      t.author.tagging.sourceCategories[
+                        previewPuzzle.sourceCategory
+                      ]
+                    }
+                  </span>
+                )}
+                {previewPuzzle.level && (
+                  <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-900">
+                    {t.common.puzzleLevels[previewPuzzle.level]}
+                  </span>
+                )}
+                {previewPuzzle.stage && (
+                  <span className="rounded bg-stone-900 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                    {t.author.tagging.stages[previewPuzzle.stage]}
+                  </span>
+                )}
+                {(previewPuzzle.aiHighlight ?? []).map((h) => (
+                  <span
+                    key={h}
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                      h === '妙手'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : h === '恶手'
+                          ? 'bg-rose-100 text-rose-800'
+                          : 'bg-amber-100 text-amber-900'
+                    }`}
+                  >
+                    {t.author.tagging.highlights[h]}
+                  </span>
+                ))}
+                {(previewPuzzle.topic ?? []).map((tag) => (
+                  <span
+                    key={tag}
+                    className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900"
+                  >
+                    {topicLabel(tag)}
+                  </span>
+                ))}
+                {(previewPuzzle.playerTags ?? []).map((player) => (
+                  <span
+                    key={player}
+                    className="rounded-full bg-purple-100 px-2 py-0.5 text-[10px] font-bold text-purple-900"
+                  >
+                    👤 {player}
+                  </span>
+                ))}
+                {previewPuzzle.gameEvent && (
+                  <span className="text-[11px] font-semibold text-stone-700">
+                    🏆 {previewPuzzle.gameEvent}
+                  </span>
+                )}
+                {previewPuzzle.gameDate && (
+                  <span className="font-mono text-[11px] text-stone-500">
+                    📅 {previewPuzzle.gameDate}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewPuzzle(null)}
+                className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+              >
+                {t.common.close}
+              </button>
+            </div>
+
+            {(() => {
+              const tree = buildUnifiedMoveTree(previewPuzzle);
+              const resolved = resolveTreePath(tree, previewPath);
+              const snap =
+                resolved.moves.length > 0
+                  ? replayVariationToStep(
+                      previewPuzzle.boardSize,
+                      previewPuzzle.stones,
+                      previewPuzzle.toPlay,
+                      resolved.moves,
+                      resolved.moves.length
+                    )
+                  : null;
+              const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+              const markers: BoardBranchMarker[] = [];
+              resolved.children.forEach((c, idx) => {
+                if (!c.pass && c.x !== undefined && c.y !== undefined) {
+                  markers.push({
+                    x: c.x,
+                    y: c.y,
+                    label: letters[idx] ?? String(idx + 1),
+                    outcome: c.outcome,
+                  });
+                }
+              });
+
+              return (
+                <div className="grid gap-4 md:grid-cols-[minmax(0,440px)_minmax(0,1fr)]">
+                  <div>
+                    <AuthorGoBoard
+                      boardSize={previewPuzzle.boardSize}
+                      stones={snap ? snap.stones : previewPuzzle.stones}
+                      lastMove={snap ? snap.lastMove : null}
+                      branchMarkers={markers}
+                      cropBounds={null}
+                      interactive
+                      activeTool="play"
+                      playColor={snap ? snap.toPlay : previewPuzzle.toPlay}
+                      onPointAction={(x, y, button) => {
+                        if (button === 'right') {
+                          setPreviewPath((prev) => prev.slice(0, -1));
+                          return;
+                        }
+                        const childIdx = resolved.children.findIndex(
+                          (c) => !c.pass && c.x === x && c.y === y
+                        );
+                        if (childIdx >= 0) {
+                          setPreviewPath((prev) => [...prev, childIdx]);
+                        }
+                      }}
+                    />
+
+                    {tree.length > 0 && (
+                      <div className="mt-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={previewPath.length === 0}
+                            onClick={() => setPreviewPath([])}
+                            className="cursor-pointer rounded border border-stone-300 px-2 py-0.5 font-mono hover:bg-stone-100 disabled:opacity-40"
+                          >
+                            |&lt;
+                          </button>
+                          <button
+                            type="button"
+                            disabled={previewPath.length === 0}
+                            onClick={() =>
+                              setPreviewPath((prev) => prev.slice(0, -1))
+                            }
+                            className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono font-bold hover:bg-stone-100 disabled:opacity-40"
+                          >
+                            &lt;
+                          </button>
+                          <button
+                            type="button"
+                            disabled={resolved.children.length === 0}
+                            onClick={() =>
+                              setPreviewPath((prev) => [...prev, 0])
+                            }
+                            className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono font-bold hover:bg-stone-100 disabled:opacity-40"
+                          >
+                            &gt;
+                          </button>
+                        </div>
+                        <span className="font-mono text-stone-600">
+                          #{previewPath.length}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="min-w-0">
+                    <VariationTreeGraph
+                      roots={tree}
+                      boardSize={previewPuzzle.boardSize}
+                      activePath={previewPath}
+                      onSelectPath={setPreviewPath}
+                      compact
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
+            <p className="mt-2 truncate text-[11px] text-stone-400">
+              {previewPuzzle.sourceGame
+                ? `${previewPuzzle.sourceGame}${previewPuzzle.moveNumber !== undefined ? ` · #${previewPuzzle.moveNumber}` : ''}`
+                : previewPuzzle.title}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Dedicated Stage-2 Variation Review Modal (never overwrites /author drafts or existing tags) */}
+      {reviewingVariations && (
+        <VariationReviewModal
+          initialPuzzles={reviewingVariations}
+          onClose={() => setReviewingVariations(null)}
+          onSyncAll={handleSyncReviewedVariations}
+        />
+      )}
+    </section>
+  );
+}
+
+/* ============================================================================
+ * TAB 3: EXISTING 5×5 CURRICULUM MATRIX (Preserved Intact)
+ * ========================================================================== */
+function MatrixView({ isStaff }: { isStaff: boolean }) {
+  const { locale, t } = useI18n();
+  const [baseData, setBaseData] = useState<CurriculumData | null>(null);
+  const [overlay, setOverlay] = useState<CurriculumOverlay | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [levelFilter, setLevelFilter] = useState<CurriculumLevel | 'all'>('all');
+  const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    fetch('/curriculum/curriculum.json', { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(
+            `Failed to load /curriculum/curriculum.json (HTTP ${res.status})`
+          );
+        }
+        return (await res.json()) as CurriculumData;
+      })
+      .then((json) => {
+        setBaseData(json);
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to load curriculum matrix.'
+        );
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (locale === 'zh') {
+      setOverlay(null);
+      return;
+    }
+    const controller = new AbortController();
+    fetch(`/curriculum/curriculum.${locale}.json`, { signal: controller.signal })
+      .then(async (res) =>
+        res.ok ? ((await res.json()) as CurriculumOverlay) : null
+      )
+      .then((json) => setOverlay(json))
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setOverlay(null);
+      });
+    return () => controller.abort();
+  }, [locale]);
+
+  const data = useMemo<CurriculumData | null>(() => {
+    if (!baseData) return null;
+    if (!overlay) return baseData;
+    return {
+      ...baseData,
+      rows: baseData.rows.map((r) => ({
+        ...r,
+        label: overlay.rows?.[r.levelTag] ?? r.label,
+      })),
+      columns: baseData.columns.map((c) => ({
+        ...c,
+        label: overlay.columns?.[c.pillar] ?? c.label,
+      })),
+      units: baseData.units.map((u) => {
+        const translated = overlay.units?.[u.id];
+        if (!translated) return u;
+        return {
+          ...u,
+          title: translated.title ?? u.title,
+          summary: translated.summary ?? u.summary,
+          objectives: translated.objectives ?? u.objectives,
+        };
+      }),
+    };
+  }, [baseData, overlay]);
+
+  const unitMap = useMemo(() => {
+    const map = new Map<string, CurriculumUnit>();
+    if (!data) return map;
+    for (const unit of data.units) map.set(`${unit.row}-${unit.col}`, unit);
+    return map;
+  }, [data]);
+
+  const selectedUnit = useMemo(
+    () =>
+      selectedUnitId && data
+        ? data.units.find((u) => u.id === selectedUnitId) ?? null
+        : null,
+    [selectedUnitId, data]
+  );
+
+  const sortedRows = useMemo(
+    () =>
+      data
+        ? [...data.rows]
+            .sort((a, b) => a.row - b.row)
+            .filter(
+              (r) => levelFilter === 'all' || r.levelTag === levelFilter
+            )
+        : [],
+    [data, levelFilter]
+  );
+
+  const sortedCols = useMemo(
+    () => (data ? [...data.columns].sort((a, b) => a.col - b.col) : []),
+    [data]
+  );
+
+  if (loading) {
+    return (
+      <div className="flex min-h-[30vh] items-center justify-center rounded-xl border border-stone-200 bg-white text-sm text-stone-500">
+        {t.curriculum.loading}
+      </div>
+    );
+  }
+
+  if (error || !data) {
+    return (
+      <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-red-900">
+        <h2 className="text-sm font-semibold">{t.curriculum.failedTitle}</h2>
+        <p className="mt-1 font-mono text-xs">{error}</p>
+      </div>
+    );
+  }
+
+  return (
+    <section className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setLevelFilter('all')}
+          className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
+            levelFilter === 'all'
+              ? 'bg-stone-900 text-white'
+              : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+          }`}
+        >
+          {fmt(t.curriculum.allTiers, { count: data.units.length })}
+        </button>
+        {[...data.rows]
+          .sort((a, b) => a.row - b.row)
+          .map((rowMeta) => (
+            <button
+              key={rowMeta.row}
+              type="button"
+              onClick={() => setLevelFilter(rowMeta.levelTag)}
+              className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
+                levelFilter === rowMeta.levelTag
+                  ? 'bg-stone-900 text-white'
+                  : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              {rowMeta.label}
+            </button>
+          ))}
+      </div>
+
+      <div className="overflow-x-auto rounded-2xl border border-stone-200 bg-white shadow-xs">
+        <div className="min-w-[820px]">
+          <div className="grid grid-cols-[180px_repeat(5,minmax(0,1fr))] border-b border-stone-200 bg-stone-50">
+            <div className="p-3.5 text-xs font-semibold uppercase tracking-wide text-stone-500">
+              {t.curriculum.tierPillarHeader}
+            </div>
+            {sortedCols.map((colMeta) => (
+              <div
+                key={colMeta.col}
+                className="border-l border-stone-200 p-3.5"
+              >
+                <p className="text-sm font-bold text-stone-900">
+                  {colMeta.label}
+                </p>
+                <p className="text-[11px] uppercase tracking-wider text-stone-500">
+                  {colMeta.pillar}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          <div className="divide-y divide-stone-200">
+            {sortedRows.map((rowMeta) => (
+              <div
+                key={rowMeta.row}
+                className="grid grid-cols-[180px_repeat(5,minmax(0,1fr))]"
+              >
+                <div className="flex flex-col justify-center bg-stone-50/60 p-3.5">
+                  <span
+                    className={`inline-block w-fit rounded-md border px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${
+                      LEVEL_BADGE_STYLES[rowMeta.levelTag]
+                    }`}
+                  >
+                    {rowMeta.levelTag}
+                  </span>
+                  <p className="mt-1.5 text-xs font-semibold text-stone-800">
+                    {rowMeta.label}
+                  </p>
+                </div>
+
+                {sortedCols.map((colMeta) => {
+                  const unit = unitMap.get(`${rowMeta.row}-${colMeta.col}`);
+                  if (!unit) {
+                    return (
+                      <div
+                        key={colMeta.col}
+                        className="border-l border-stone-200 p-3 text-xs text-stone-400"
+                      >
+                        —
+                      </div>
+                    );
+                  }
+                  return (
+                    <button
+                      key={unit.id}
+                      type="button"
+                      onClick={() => setSelectedUnitId(unit.id)}
+                      className="flex h-full cursor-pointer flex-col justify-between border-l border-stone-200 bg-white p-3.5 text-left hover:bg-stone-50"
+                    >
+                      <div>
+                        <h2 className="text-sm font-bold leading-snug text-stone-900">
+                          {unit.title}
+                        </h2>
+                        <p className="mt-1 line-clamp-2 text-xs text-stone-600">
+                          {unit.summary}
+                        </p>
+                      </div>
+                      <span className="mt-2 text-[11px] font-medium text-amber-700">
+                        {t.curriculum.detailsCta}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {selectedUnit && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-stone-900/40"
+          onClick={() => setSelectedUnitId(null)}
+        >
+          <div
+            className="flex h-full w-full max-w-md flex-col overflow-y-auto bg-white p-6 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between border-b border-stone-200 pb-4">
+              <h2 className="text-lg font-bold text-stone-900">
+                {selectedUnit.title}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setSelectedUnitId(null)}
+                className="cursor-pointer rounded border border-stone-300 px-2.5 py-1 text-xs font-semibold text-stone-700"
+              >
+                {t.common.close}
+              </button>
+            </div>
+            <p className="mt-4 text-sm text-stone-700">{selectedUnit.summary}</p>
+            <ul className="mt-4 space-y-2">
+              {selectedUnit.objectives.map((obj, idx) => (
+                <li
+                  key={idx}
+                  className="rounded-lg bg-stone-50 px-3 py-2 text-sm text-stone-800"
+                >
+                  {idx + 1}. {obj}
+                </li>
+              ))}
+            </ul>
+            {isStaff && (
+              <Link
+                to="/author"
+                className="mt-6 text-xs font-semibold text-amber-700 hover:underline"
+              >
+                {t.curriculum.draftInAuthor}
+              </Link>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export default CurriculumPage;

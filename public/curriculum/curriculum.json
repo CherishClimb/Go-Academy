@@ -1,0 +1,194 @@
+{
+  "schemaVersion": 1,
+  "rows": [
+    { "row": 1, "levelTag": "beginner", "label": "入门（30k–16k）" },
+    { "row": 2, "levelTag": "15k-9k", "label": "中级（15k–9k）" },
+    { "row": 3, "levelTag": "8k-4k", "label": "高级（8k–4k）" },
+    { "row": 4, "levelTag": "3k-1k", "label": "冲段（3k–1k）" },
+    { "row": 5, "levelTag": "1d-3d", "label": "低段（1d–3d）" }
+  ],
+  "columns": [
+    { "col": 1, "pillar": "opening", "label": "布局" },
+    { "col": 2, "pillar": "middle", "label": "中盘" },
+    { "col": 3, "pillar": "endgame", "label": "官子" },
+    { "col": 4, "pillar": "tsumego", "label": "死活" },
+    { "col": 5, "pillar": "semeai", "label": "对杀" }
+  ],
+  "units": [
+    {
+      "id": "beginner-opening", "row": 1, "col": 1,
+      "title": "从角到边的布局起步", "levelTag": "beginner",
+      "summary": "认识角、边、中央的特点，建立基本布局顺序。",
+      "objectives": ["辨认角、边与中央", "在空棋盘上选择合理的占角点"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "beginner-middle", "row": 1, "col": 2,
+      "title": "连接与切断", "levelTag": "beginner",
+      "summary": "学习保护己方棋子并观察双方的断点。",
+      "objectives": ["识别相连的棋块", "发现并补住直接断点"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "beginner-endgame", "row": 1, "col": 3,
+      "title": "收官与数地入门", "levelTag": "beginner",
+      "summary": "认识边界未定的位置，练习完成简单终局。",
+      "objectives": ["找到尚未封闭的地域边界", "比较简单官子的大小"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "beginner-tsumego", "row": 1, "col": 4,
+      "title": "气、眼与两眼活棋", "levelTag": "beginner",
+      "summary": "从数气开始，认识真眼、假眼和基本活形。",
+      "objectives": ["准确数出一块棋的气", "区分真眼与假眼"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "beginner-semeai", "row": 1, "col": 5,
+      "title": "比气与紧气", "levelTag": "beginner",
+      "summary": "在没有公气的简单局部练习双方比气。",
+      "objectives": ["分别统计双方外气", "选择有效的紧气次序"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "elementary-opening", "row": 2, "col": 1,
+      "title": "守角、挂角与拆边", "levelTag": "15k-9k",
+      "summary": "认识常见布局手段及棋子之间的配合。",
+      "objectives": ["识别守角与挂角的目的", "选择适当的拆边方向"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "elementary-middle", "row": 2, "col": 2,
+      "title": "棋形与基础手筋", "levelTag": "15k-9k",
+      "summary": "通过双打吃、征子与枷认识常见战术。",
+      "objectives": ["发现双打吃机会", "判断简单征子是否成立"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "elementary-endgame", "row": 2, "col": 3,
+      "title": "先手与后手官子", "levelTag": "15k-9k",
+      "summary": "观察应手关系，建立收官顺序意识。",
+      "objectives": ["区分先手与后手官子", "比较边角常见收官选择"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "elementary-tsumego", "row": 2, "col": 4,
+      "title": "基本死活与急所", "levelTag": "15k-9k",
+      "summary": "练习直三、弯三等基础眼形的做活与杀棋。",
+      "objectives": ["识别基础眼形的急所", "读出简单做眼与破眼变化"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "elementary-semeai", "row": 2, "col": 5,
+      "title": "公气与外气", "levelTag": "15k-9k",
+      "summary": "认识公气对无眼对杀次序的影响。",
+      "objectives": ["区分公气与外气", "读出先紧外气的适用局面"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "intermediate-opening", "row": 3, "col": 1,
+      "title": "定式选择与全局方向", "levelTag": "8k-4k",
+      "summary": "结合周围配置选择基础定式和行棋方向。",
+      "objectives": ["比较实地与外势的作用", "依据周围棋子选择定式方向"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "intermediate-middle", "row": 3, "col": 2,
+      "title": "弱棋攻防与腾挪", "levelTag": "8k-4k",
+      "summary": "围绕棋块强弱制定攻击或安定计划。",
+      "objectives": ["找出双方需要照顾的弱棋", "通过接触手段改善局部棋形"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "intermediate-endgame", "row": 3, "col": 3,
+      "title": "官子价值与逆收", "levelTag": "8k-4k",
+      "summary": "练习比较局部出入，认识逆收的价值。",
+      "objectives": ["计算简单后手官子的出入", "判断是否需要逆收对方先手官子"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "intermediate-tsumego", "row": 3, "col": 4,
+      "title": "扩大眼位与缩小眼位", "levelTag": "8k-4k",
+      "summary": "围绕眼位边界练习连续的死活计算。",
+      "objectives": ["寻找扩大己方眼位的关键点", "比较对方最强抵抗下的破眼变化"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "intermediate-semeai", "row": 3, "col": 5,
+      "title": "有眼对杀与延气", "levelTag": "8k-4k",
+      "summary": "把眼内气和延气手段纳入对杀计算。",
+      "objectives": ["分析眼形对气数的影响", "识别能增加己方气数的手筋"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "advanced-opening", "row": 4, "col": 1,
+      "title": "布局效率与打入时机", "levelTag": "3k-1k",
+      "summary": "结合厚薄和发展潜力判断打入与侵消。",
+      "objectives": ["评估模样的边界与薄味", "比较打入和侵消的风险及收益"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "advanced-middle", "row": 4, "col": 2,
+      "title": "弃子与转换", "levelTag": "3k-1k",
+      "summary": "通过局部计算和全局判断选择取舍。",
+      "objectives": ["识别可利用的弃子手段", "比较转换前后的实地与厚薄"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "advanced-endgame", "row": 4, "col": 3,
+      "title": "复合官子与收束次序", "levelTag": "3k-1k",
+      "summary": "处理带有后续手段和先手条件的官子。",
+      "objectives": ["计算官子的后续收益", "安排多个局部的收束顺序"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "advanced-tsumego", "row": 4, "col": 4,
+      "title": "劫活与顽强抵抗", "levelTag": "3k-1k",
+      "summary": "比较净活、劫活与死亡等局部结果。",
+      "objectives": ["读出制造劫争的抵抗手段", "区分净杀与劫杀的变化结果"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "advanced-semeai", "row": 4, "col": 5,
+      "title": "接不归与对杀手筋", "levelTag": "3k-1k",
+      "summary": "结合扑、倒扑与接不归提高紧气效率。",
+      "objectives": ["识别接不归导致的气紧", "计算牺牲棋子后的实际气数"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "dan-opening", "row": 5, "col": 1,
+      "title": "全局构思与布局评估", "levelTag": "1d-3d",
+      "summary": "围绕棋子效率、主动权与后续计划比较布局方案。",
+      "objectives": ["提出相互连贯的全局计划", "解释候选布局方案的优缺点"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "dan-middle", "row": 5, "col": 2,
+      "title": "形势判断与攻防决策", "levelTag": "1d-3d",
+      "summary": "根据形势和棋块负担调整中盘策略。",
+      "objectives": ["结合实地和潜力判断形势", "选择与形势匹配的攻防方案"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "dan-endgame", "row": 5, "col": 3,
+      "title": "精细官子与劫材管理", "levelTag": "1d-3d",
+      "summary": "在接近终局时兼顾目数、先后手与劫争。",
+      "objectives": ["精确比较相近价值的官子", "判断保留劫材对收官次序的影响"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "dan-tsumego", "row": 5, "col": 4,
+      "title": "复杂死活与变化验证", "levelTag": "1d-3d",
+      "summary": "通过完整分支计算验证复杂局部的最佳抵抗。",
+      "objectives": ["系统列出对方的关键抵抗", "比较劫争、双活与净活结果"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    },
+    {
+      "id": "dan-semeai", "row": 5, "col": 5,
+      "title": "复杂对杀与全局取舍", "levelTag": "1d-3d",
+      "summary": "结合多块棋、劫争和转换评估对杀方案。",
+      "objectives": ["计算涉及多块棋的紧气次序", "比较继续对杀与转身取利的结果"],
+      "packId": null, "puzzleIds": [], "status": "draft"
+    }
+  ]
+}

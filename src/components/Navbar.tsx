@@ -1,0 +1,123 @@
+import { Link, NavLink, useNavigate } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
+import { SUPPORTED_LOCALES, useI18n } from '../context/LanguageContext';
+import { signOutUser } from '../services/authService';
+
+function navLinkClass({ isActive }: { isActive: boolean }) {
+  return isActive
+    ? 'rounded-md bg-stone-900 px-3 py-1.5 text-sm font-medium text-white'
+    : 'rounded-md px-3 py-1.5 text-sm font-medium text-stone-700 hover:bg-stone-200/70 hover:text-stone-900';
+}
+
+export function Navbar() {
+  const { firebaseUser, profile } = useAuth();
+  const { locale, setLocale, t, roleLabel, statusLabel } = useI18n();
+  const navigate = useNavigate();
+
+  const isActiveMember = profile?.status === 'active';
+  const isStaff =
+    isActiveMember && (profile?.role === 'teacher' || profile?.role === 'admin');
+  const isAdmin = isActiveMember && profile?.role === 'admin';
+
+  async function handleSignOut() {
+    await signOutUser();
+    navigate('/');
+  }
+
+  return (
+    <header className="border-b border-stone-200 bg-white/95 backdrop-blur">
+      <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+        <div className="flex flex-wrap items-center gap-4 sm:gap-6">
+          <Link to="/" className="flex items-center gap-2.5">
+            <span
+              aria-hidden="true"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-stone-900 text-xs font-bold text-amber-200 shadow-inner"
+            >
+              Go
+            </span>
+            <span className="text-base font-bold tracking-tight text-stone-900">
+              {t.nav.brand}
+            </span>
+          </Link>
+
+          <nav className="flex flex-wrap items-center gap-1" aria-label="Main Navigation">
+            <NavLink to="/" end className={navLinkClass}>
+              {t.nav.home}
+            </NavLink>
+            <NavLink to="/academy" className={navLinkClass}>
+              {t.nav.goCourse}
+            </NavLink>
+            {isActiveMember && (
+              <NavLink to="/curriculum" className={navLinkClass}>
+                {t.nav.curriculum}
+              </NavLink>
+            )}
+            {isStaff && (
+              <NavLink to="/author" className={navLinkClass}>
+                {t.nav.author}
+              </NavLink>
+            )}
+            {isAdmin && (
+              <NavLink to="/admin" className={navLinkClass}>
+                {t.nav.admin}
+              </NavLink>
+            )}
+          </nav>
+        </div>
+
+        <div className="flex items-center gap-2.5 sm:gap-3">
+          {/* Always-available EN / DE / 中文 language switcher */}
+          <div
+            role="group"
+            aria-label={t.nav.languageLabel}
+            className="inline-flex rounded-lg border border-stone-200 bg-stone-100 p-0.5 text-xs font-semibold"
+          >
+            {SUPPORTED_LOCALES.map((item) => (
+              <button
+                key={item.code}
+                type="button"
+                onClick={() => setLocale(item.code)}
+                title={item.nativeLabel}
+                aria-pressed={locale === item.code}
+                className={`cursor-pointer rounded-md px-2 py-1 transition ${
+                  locale === item.code
+                    ? 'bg-white text-stone-900 shadow-xs'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                {item.shortLabel}
+              </button>
+            ))}
+          </div>
+
+          {firebaseUser && profile ? (
+            <>
+              <div className="hidden text-right md:block">
+                <p className="text-xs font-semibold text-stone-900">
+                  {profile.displayName}
+                </p>
+                <p className="text-[11px] uppercase tracking-wide text-stone-500">
+                  {roleLabel(profile.role)} · {statusLabel(profile.status)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="cursor-pointer rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+              >
+                {t.nav.signOut}
+              </button>
+            </>
+          ) : (
+            <Link
+              to="/academy"
+              className="rounded-md bg-amber-600 px-3.5 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-amber-700"
+            >
+              {t.nav.academyLogin}
+            </Link>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}

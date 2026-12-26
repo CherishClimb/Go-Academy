@@ -1,0 +1,380 @@
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { fmt, useI18n } from '../context/LanguageContext';
+import type { BoardSize } from '../lib/goEngine';
+import { defaultKomiFor, type GoRuleset } from '../lib/goScoring';
+import {
+  cancelOpenGame,
+  createOpenGame,
+  joinOpenGame,
+  subscribeToClassGames,
+} from '../services/gameService';
+import type { ClassDoc, UserProfile } from '../types/models';
+import type { GameDoc, TimeControlConfig } from '../types/phase3';
+
+type ClockPreset = 'none' | 'fast' | 'standard' | 'long';
+
+const CLOCK_PRESETS: Record<ClockPreset, TimeControlConfig | null> = {
+  none: null,
+  fast: { mainSec: 600, byoYomiSec: 30, byoYomiPeriods: 3 },
+  standard: { mainSec: 1200, byoYomiSec: 30, byoYomiPeriods: 3 },
+  long: { mainSec: 1800, byoYomiSec: 30, byoYomiPeriods: 5 },
+};
+
+const BOARD_SIZES: readonly BoardSize[] = [9, 13, 19];
+
+function downloadSgfText(sgf: string, fileName: string) {
+  const blob = new Blob([sgf], { type: 'application/x-go-sgf' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export function ClassGamesPanel({
+  classDoc,
+  profile,
+  canManage,
+}: {
+  classDoc: ClassDoc;
+  profile: UserProfile;
+  canManage: boolean;
+}) {
+  const { t } = useI18n();
+  const navigate = useNavigate();
+
+  const [games, setGames] = useState<GameDoc[]>([]);
+  const [showCreate, setShowCreate] = useState(false);
+  const [boardSize, setBoardSize] = useState<BoardSize>(19);
+  const [ruleset, setRuleset] = useState<GoRuleset>('chinese');
+  const [handicap, setHandicap] = useState<number>(0);
+  const [clockPreset, setClockPreset] = useState<ClockPreset>('standard');
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeToClassGames(
+      classDoc.id,
+      (list) => setGames(list.filter((g) => g.status !== 'cancelled')),
+      () => {}
+    );
+  }, [classDoc.id]);
+
+  const maxHandicap = boardSize === 9 ? 5 : 9;
+  const handicapOptions = [0, 2, 3, 4, 5, 6, 7, 8, 9].filter(
+    (h) => h <= maxHandicap
+  );
+
+  useEffect(() => {
+    if (handicap > maxHandicap) setHandicap(0);
+  }, [handicap, maxHandicap]);
+
+  async function handleCreateGame(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const gameId = await createOpenGame({
+        classId: classDoc.id,
+        boardSize,
+        ruleset,
+        handicap,
+        komi: defaultKomiFor(ruleset, handicap),
+        timeControl: CLOCK_PRESETS[clockPreset],
+        creatorUid: profile.uid,
+        creatorName: profile.displayName,
+      });
+      setShowCreate(false);
+      navigate(`/academy/class/${classDoc.id}/game/${gameId}`);
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to create game.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleJoin(game: GameDoc) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await joinOpenGame(game.id, profile.uid, profile.displayName);
+      navigate(`/academy/class/${classDoc.id}/game/${game.id}`);
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to join game.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCancel(gameId: string) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await cancelOpenGame(gameId, profile.uid);
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to cancel game.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="space-y-4 rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold text-stone-900">
+            ⚫⚪ {t.games.sectionTitle}
+          </h2>
+          <p className="mt-0.5 text-xs text-stone-500">{t.games.subtitle}</p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowCreate((prev) => !prev)}
+          className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-stone-800"
+        >
+          {showCreate ? t.common.cancel : t.games.newGameBtn}
+        </button>
+      </div>
+
+      {feedback && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-900">
+          {feedback}
+        </div>
+      )}
+
+      {showCreate && (
+        <form
+          onSubmit={handleCreateGame}
+          className="space-y-3 rounded-xl border border-stone-200 bg-stone-50 p-4"
+        >
+          <h3 className="text-xs font-bold text-stone-900">
+            {t.games.createHeading}
+          </h3>
+
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {/* Board Size: 9 / 13 / 19 */}
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {t.games.boardSizeLabel}
+              </label>
+              <div className="mt-1 grid grid-cols-3 gap-1">
+                {BOARD_SIZES.map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => setBoardSize(sz)}
+                    className={`cursor-pointer rounded-lg py-1.5 text-xs font-bold ${
+                      boardSize === sz
+                        ? 'bg-stone-900 text-white'
+                        : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                    }`}
+                  >
+                    {sz}×{sz}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Ruleset: Chinese vs Japanese/EGF */}
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {t.games.rulesetLabel}
+              </label>
+              <select
+                value={ruleset}
+                onChange={(e) => setRuleset(e.target.value as GoRuleset)}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="chinese">{t.games.rulesets.chinese}</option>
+                <option value="japanese">{t.games.rulesets.japanese}</option>
+              </select>
+            </div>
+
+            {/* Handicap */}
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {t.games.handicapLabel}
+              </label>
+              <select
+                value={handicap}
+                onChange={(e) => setHandicap(Number(e.target.value))}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                {handicapOptions.map((h) => (
+                  <option key={h} value={h}>
+                    {h === 0
+                      ? t.games.handicapEven
+                      : fmt(t.games.handicapN, { n: h })}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Time Control */}
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {t.games.clockLabel}
+              </label>
+              <select
+                value={clockPreset}
+                onChange={(e) => setClockPreset(e.target.value as ClockPreset)}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                {(['none', 'fast', 'standard', 'long'] as const).map((k) => (
+                  <option key={k} value={k}>
+                    {t.games.clocks[k]}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={busy}
+              className="cursor-pointer rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {t.games.createSubmit}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {games.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-stone-200 py-6 text-center text-xs text-stone-500">
+          {t.games.emptyGames}
+        </p>
+      ) : (
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          {games.slice(0, 12).map((g) => {
+            const canJoin = g.status === 'open' && g.blackUid !== profile.uid;
+            const canCancel =
+              g.status === 'open' && (g.blackUid === profile.uid || canManage);
+            const statusBadge =
+              g.status === 'open'
+                ? 'bg-amber-100 text-amber-900'
+                : g.status === 'active'
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : g.status === 'scoring'
+                    ? 'bg-indigo-100 text-indigo-900'
+                    : 'bg-stone-200 text-stone-700';
+            const statusText =
+              g.status === 'open'
+                ? t.games.statusOpen
+                : g.status === 'active'
+                  ? t.games.statusActive
+                  : g.status === 'scoring'
+                    ? t.games.statusScoring
+                    : t.games.statusFinished;
+
+            return (
+              <div
+                key={g.id}
+                className="flex flex-col justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50/50 p-3.5 text-xs"
+              >
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${statusBadge}`}
+                      >
+                        {statusText}
+                      </span>
+                      <span className="rounded bg-stone-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-stone-800">
+                        {g.boardSize}×{g.boardSize}
+                      </span>
+                      <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-600 border border-stone-200">
+                        {(g.ruleset ?? 'chinese') === 'chinese'
+                          ? t.games.rulesetBadgeChinese
+                          : t.games.rulesetBadgeEuropean}{' '}
+                        · K{g.komi}
+                        {g.handicap >= 2 ? ` · H${g.handicap}` : ''}
+                      </span>
+                      {g.status === 'scoring' && g.scoring?.disputeRequested && (
+                        <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
+                          ⚠️ {t.games.disputeBadge}
+                        </span>
+                      )}
+                    </div>
+                    {g.result && (
+                      <span className="font-mono text-xs font-extrabold text-stone-900">
+                        {g.result}
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="mt-2 font-semibold text-stone-900">
+                    ● {g.blackName} vs ○ {g.whiteName ?? t.games.waitingOpponent}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-stone-500">
+                    {fmt(t.games.moveCount, { count: g.moves.length })}
+                    {g.reviewRequested && (
+                      <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.25 text-[10px] font-semibold text-amber-900">
+                        {t.games.reviewRequestedBadge}
+                      </span>
+                    )}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/70 pt-2">
+                  {canJoin && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleJoin(g)}
+                      className="cursor-pointer rounded-md bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      {t.games.joinBtn}
+                    </button>
+                  )}
+                  <Link
+                    to={`/academy/class/${classDoc.id}/game/${g.id}`}
+                    className="rounded-md bg-stone-900 px-3 py-1 text-[11px] font-semibold text-white hover:bg-stone-800"
+                  >
+                    {t.games.enterBtn}
+                  </Link>
+                  {g.sgf && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadSgfText(
+                          g.sgf!,
+                          `${g.blackName}_vs_${g.whiteName ?? 'W'}_${g.boardSize}x${g.boardSize}.sgf`
+                        )
+                      }
+                      className="cursor-pointer rounded-md border border-stone-300 bg-white px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                    >
+                      {t.games.downloadSgfBtn}
+                    </button>
+                  )}
+                  {canCancel && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleCancel(g.id)}
+                      className="ml-auto cursor-pointer text-[11px] font-semibold text-red-600 hover:underline"
+                    >
+                      {t.games.cancelBtn}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

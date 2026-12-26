@@ -1,0 +1,404 @@
+import {
+  doc,
+  getDoc,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+  writeBatch,
+  type Timestamp,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import { db } from '../config/firebase';
+import type {
+  RankedWarmupEntry,
+  WarmupPrizeId,
+  WarmupSessionKind,
+} from '../lib/warmupAdapter';
+
+export interface AwardRecord {
+  id: string;
+  sessionId?: string;
+  classId?: string;
+  title: string;
+  prizes: WarmupPrizeId[];
+  pointsEarned: number;
+  accuracyPct?: number;
+  solvedCount?: number;
+  awardedBy: string;
+  awardedAtMs: number;
+}
+
+export interface AcademyProgressStats {
+  recapsCompleted: number;
+  practiceSolved: number;
+  rushBestScore: number;
+  vaultMasteredCount: number;
+}
+
+export interface AcademyProgressDoc {
+  totalPoints: number;
+  badgeCounts: Partial<Record<WarmupPrizeId, number>>;
+  recentAwards: AwardRecord[];
+  awardedSessionIds: string[];
+  vaultPuzzleIds: string[];
+  masteredPuzzleIds: string[];
+  stats: AcademyProgressStats;
+  updatedAt: Timestamp | null;
+}
+
+const MAX_RECENT_AWARDS = 30;
+const MAX_AWARDED_SESSIONS = 100;
+
+export const PRIZE_POINTS: Record<WarmupPrizeId, number> = {
+  gold: 30,
+  silver: 20,
+  bronze: 15,
+  sharpshooter: 20,
+  on_fire: 10,
+  lightning: 10,
+  term_champion: 60,
+  speed_star: 30,
+  flawless_master: 40,
+  challenge_finisher: 20,
+};
+
+export function emptyProgress(): AcademyProgressDoc {
+  return {
+    totalPoints: 0,
+    badgeCounts: {},
+    recentAwards: [],
+    awardedSessionIds: [],
+    vaultPuzzleIds: [],
+    masteredPuzzleIds: [],
+    stats: {
+      recapsCompleted: 0,
+      practiceSolved: 0,
+      rushBestScore: 0,
+      vaultMasteredCount: 0,
+    },
+    updatedAt: null,
+  };
+}
+
+export function computeRecapPoints(
+  entry: RankedWarmupEntry,
+  sessionKind: WarmupSessionKind = 'recap'
+): number {
+  const multiplier = sessionKind === 'challenge' ? 2 : 1;
+  const base = 10 * multiplier;
+  const solvedBonus = Math.max(0, entry.solvedCount) * 2 * multiplier;
+  const prizeBonus = entry.prizes.reduce(
+    (sum, p) => sum + (PRIZE_POINTS[p] ?? 0),
+    0
+  );
+  return base + solvedBonus + prizeBonus;
+}
+
+function requireDb() {
+  if (!db) {
+    throw new Error(
+      'Firebase is not configured. Copy .env.example to .env.local and add your Firebase keys.'
+    );
+  }
+  return db;
+}
+
+function mapProgressDoc(data?: Record<string, unknown>): AcademyProgressDoc {
+  if (!data) return emptyProgress();
+  const rawStats = (data.stats as Record<string, unknown> | undefined) ?? {};
+  const rawBadges =
+    (data.badgeCounts as Record<string, unknown> | undefined) ?? {};
+  const badgeCounts: Partial<Record<WarmupPrizeId, number>> = {};
+  for (const key of Object.keys(PRIZE_POINTS) as WarmupPrizeId[]) {
+    const val = Number(rawBadges[key]);
+    if (Number.isFinite(val) && val > 0) badgeCounts[key] = Math.floor(val);
+  }
+
+  return {
+    totalPoints: Math.max(0, Math.floor(Number(data.totalPoints) || 0)),
+    badgeCounts,
+    recentAwards: Array.isArray(data.recentAwards)
+      ? (data.recentAwards as AwardRecord[])
+      : [],
+    awardedSessionIds: Array.isArray(data.awardedSessionIds)
+      ? data.awardedSessionIds.filter((v): v is string => typeof v === 'string')
+      : [],
+    vaultPuzzleIds: Array.isArray(data.vaultPuzzleIds)
+      ? data.vaultPuzzleIds.filter((v): v is string => typeof v === 'string')
+      : [],
+    masteredPuzzleIds: Array.isArray(data.masteredPuzzleIds)
+      ? data.masteredPuzzleIds.filter((v): v is string => typeof v === 'string')
+      : [],
+    stats: {
+      recapsCompleted: Math.max(
+        0,
+        Math.floor(Number(rawStats.recapsCompleted) || 0)
+      ),
+      practiceSolved: Math.max(
+        0,
+        Math.floor(Number(rawStats.practiceSolved) || 0)
+      ),
+      rushBestScore: Math.max(
+        0,
+        Math.floor(Number(rawStats.rushBestScore) || 0)
+      ),
+      vaultMasteredCount: Math.max(
+        0,
+        Math.floor(Number(rawStats.vaultMasteredCount) || 0)
+      ),
+    },
+    updatedAt: (data.updatedAt as Timestamp | null) ?? null,
+  };
+}
+
+function progressDocRef(uid: string) {
+  return doc(requireDb(), 'users', uid, 'academyProgress', 'main');
+}
+
+export async function getStudentProgress(
+  uid: string
+): Promise<AcademyProgressDoc> {
+  const snap = await getDoc(progressDocRef(uid));
+  return snap.exists()
+    ? mapProgressDoc(snap.data() as Record<string, unknown>)
+    : emptyProgress();
+}
+
+export function subscribeToStudentProgress(
+  uid: string,
+  onData: (progress: AcademyProgressDoc) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    progressDocRef(uid),
+    (snap) => {
+      onData(
+        snap.exists()
+          ? mapProgressDoc(snap.data() as Record<string, unknown>)
+          : emptyProgress()
+      );
+    },
+    (err) => onError(err)
+  );
+}
+
+/**
+ * Teacher 2-minute Recap action:
+ * Awards points & virtual medals to every participating student in the recap
+ * and automatically adds each student's missed puzzles into their Study Vault.
+ * Idempotent per sessionId so clicking twice never double-awards.
+ */
+export async function awardClassRecapSession(params: {
+  classId: string;
+  sessionId: string;
+  sessionKind?: WarmupSessionKind;
+  title: string;
+  rankedEntries: readonly RankedWarmupEntry[];
+  actorUid: string;
+}): Promise<{ awardedCount: number; skippedCount: number }> {
+  const {
+    classId,
+    sessionId,
+    sessionKind = 'recap',
+    title,
+    rankedEntries,
+    actorUid,
+  } = params;
+  if (rankedEntries.length === 0) {
+    return { awardedCount: 0, skippedCount: 0 };
+  }
+
+  const firestore = requireDb();
+  const snaps = await Promise.all(
+    rankedEntries.map((entry) => getDoc(progressDocRef(entry.studentUid)))
+  );
+
+  const batch = writeBatch(firestore);
+  let awardedCount = 0;
+  let skippedCount = 0;
+  const nowMs = Date.now();
+
+  rankedEntries.forEach((entry, idx) => {
+    const prev = snaps[idx].exists()
+      ? mapProgressDoc(snaps[idx].data() as Record<string, unknown>)
+      : emptyProgress();
+
+    if (prev.awardedSessionIds.includes(sessionId)) {
+      skippedCount += 1;
+      return;
+    }
+
+    const earned = computeRecapPoints(entry, sessionKind);
+    const nextBadges = { ...prev.badgeCounts };
+    for (const prize of entry.prizes) {
+      nextBadges[prize] = (nextBadges[prize] ?? 0) + 1;
+    }
+
+    const vaultSet = new Set(prev.vaultPuzzleIds);
+    const masteredSet = new Set(prev.masteredPuzzleIds);
+    for (const pid of entry.missedPuzzleIds) {
+      vaultSet.add(pid);
+      masteredSet.delete(pid);
+    }
+
+    const awardRecord: AwardRecord = {
+      id: `${sessionId}-${entry.studentUid}`,
+      sessionId,
+      classId,
+      title,
+      prizes: [...entry.prizes],
+      pointsEarned: earned,
+      accuracyPct: entry.accuracyPct,
+      solvedCount: entry.solvedCount,
+      awardedBy: actorUid,
+      awardedAtMs: nowMs,
+    };
+
+    batch.set(progressDocRef(entry.studentUid), {
+      totalPoints: prev.totalPoints + earned,
+      badgeCounts: nextBadges,
+      recentAwards: [awardRecord, ...prev.recentAwards].slice(
+        0,
+        MAX_RECENT_AWARDS
+      ),
+      awardedSessionIds: [sessionId, ...prev.awardedSessionIds].slice(
+        0,
+        MAX_AWARDED_SESSIONS
+      ),
+      vaultPuzzleIds: Array.from(vaultSet),
+      masteredPuzzleIds: Array.from(masteredSet),
+      stats: {
+        ...prev.stats,
+        recapsCompleted: prev.stats.recapsCompleted + 1,
+      },
+      updatedAt: serverTimestamp(),
+    });
+    awardedCount += 1;
+  });
+
+  if (awardedCount > 0) {
+    await batch.commit();
+  }
+  return { awardedCount, skippedCount };
+}
+
+/**
+ * Records a single Practice or Study Vault puzzle outcome for a student.
+ * - Miss -> adds puzzleId to vaultPuzzleIds[]
+ * - Clean solve -> marks mastered; if clearing from Vault, removes from vault & grants +5 pts!
+ */
+export async function recordWorkbookPuzzleOutcome(params: {
+  uid: string;
+  puzzleId: string;
+  solvedClean: boolean;
+  fromVault?: boolean;
+}): Promise<{ pointsAdded: number; clearedFromVault: boolean }> {
+  const { uid, puzzleId, solvedClean, fromVault = false } = params;
+  const prev = await getStudentProgress(uid);
+
+  const vaultSet = new Set(prev.vaultPuzzleIds);
+  const masteredSet = new Set(prev.masteredPuzzleIds);
+  let pointsAdded = 0;
+  let clearedFromVault = false;
+  let nextPracticeSolved = prev.stats.practiceSolved;
+  let nextVaultMastered = prev.stats.vaultMasteredCount;
+
+  if (solvedClean) {
+    nextPracticeSolved += 1;
+    const wasInVault = vaultSet.has(puzzleId);
+    if (wasInVault) {
+      vaultSet.delete(puzzleId);
+      clearedFromVault = true;
+      nextVaultMastered += 1;
+      pointsAdded += 5;
+    } else if (!masteredSet.has(puzzleId)) {
+      pointsAdded += 2;
+    }
+    masteredSet.add(puzzleId);
+  } else {
+    vaultSet.add(puzzleId);
+    masteredSet.delete(puzzleId);
+    void fromVault;
+  }
+
+  await setDoc(progressDocRef(uid), {
+    totalPoints: prev.totalPoints + pointsAdded,
+    badgeCounts: prev.badgeCounts,
+    recentAwards: prev.recentAwards,
+    awardedSessionIds: prev.awardedSessionIds,
+    vaultPuzzleIds: Array.from(vaultSet),
+    masteredPuzzleIds: Array.from(masteredSet),
+    stats: {
+      ...prev.stats,
+      practiceSolved: nextPracticeSolved,
+      vaultMasteredCount: nextVaultMastered,
+    },
+    updatedAt: serverTimestamp(),
+  });
+
+  return { pointsAdded, clearedFromVault };
+}
+
+/**
+ * Records a self-practice Rush session from Student Workbook:
+ * updates rushBestScore, practiceSolved, adds missed puzzles to Study Vault,
+ * and awards light self-practice points (+2 per clean solve).
+ */
+export async function recordWorkbookRushSession(params: {
+  uid: string;
+  solvedCount: number;
+  cleanFirstTryCount: number;
+  missedPuzzleIds: readonly string[];
+}): Promise<{ pointsAdded: number }> {
+  const { uid, solvedCount, cleanFirstTryCount, missedPuzzleIds } = params;
+  const prev = await getStudentProgress(uid);
+
+  const vaultSet = new Set(prev.vaultPuzzleIds);
+  const masteredSet = new Set(prev.masteredPuzzleIds);
+  for (const pid of missedPuzzleIds) {
+    vaultSet.add(pid);
+    masteredSet.delete(pid);
+  }
+
+  const pointsAdded = Math.max(0, cleanFirstTryCount) * 2;
+
+  await setDoc(progressDocRef(uid), {
+    totalPoints: prev.totalPoints + pointsAdded,
+    badgeCounts: prev.badgeCounts,
+    recentAwards: prev.recentAwards,
+    awardedSessionIds: prev.awardedSessionIds,
+    vaultPuzzleIds: Array.from(vaultSet),
+    masteredPuzzleIds: Array.from(masteredSet),
+    stats: {
+      ...prev.stats,
+      practiceSolved: prev.stats.practiceSolved + Math.max(0, solvedCount),
+      rushBestScore: Math.max(prev.stats.rushBestScore, solvedCount),
+    },
+    updatedAt: serverTimestamp(),
+  });
+
+  return { pointsAdded };
+}
+
+/**
+ * Fetches Study Vault miss frequencies across all enrolled students in a class
+ * (1 small read per student) so teachers can auto-build a Term Grand Challenge
+ * prioritized by the class's historically most-missed problems.
+ */
+export async function fetchClassHistoricalVaultCounts(
+  studentUids: readonly string[]
+): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  if (studentUids.length === 0) return counts;
+  const snaps = await Promise.all(
+    studentUids.map((uid) => getDoc(progressDocRef(uid)).catch(() => null))
+  );
+  for (const snap of snaps) {
+    if (!snap || !snap.exists()) continue;
+    const prog = mapProgressDoc(snap.data() as Record<string, unknown>);
+    for (const pid of prog.vaultPuzzleIds) {
+      counts.set(pid, (counts.get(pid) ?? 0) + 1);
+    }
+  }
+  return counts;
+}

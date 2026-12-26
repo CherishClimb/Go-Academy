@@ -1,0 +1,250 @@
+import {
+  addDoc,
+  arrayRemove,
+  arrayUnion,
+  collection,
+  deleteDoc,
+  doc,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+  writeBatch,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import { db } from '../config/firebase';
+import { normalizeTaughtLevel } from '../lib/puzzleTags';
+import type {
+  ClassDoc,
+  CreateClassInput,
+  CurriculumTier,
+  UpdateClassInput,
+  UserProfile,
+} from '../types/models';
+
+function requireDb() {
+  if (!db) {
+    throw new Error(
+      'Firebase is not configured. Copy .env.example to .env.local and add your Firebase keys.'
+    );
+  }
+  return db;
+}
+
+function mapClassDoc(id: string, data: Record<string, unknown>): ClassDoc {
+  const tier: CurriculumTier = normalizeTaughtLevel(data.tier) ?? 'beginner';
+
+  return {
+    id,
+    name: typeof data.name === 'string' ? data.name : 'Untitled Class',
+    teacherId: typeof data.teacherId === 'string' ? data.teacherId : '',
+    tier,
+    studentIds: Array.isArray(data.studentIds)
+      ? data.studentIds.filter((v): v is string => typeof v === 'string')
+      : [],
+    assignedLectureIds: Array.isArray(data.assignedLectureIds)
+      ? data.assignedLectureIds.filter((v): v is string => typeof v === 'string')
+      : [],
+    zoomLink: typeof data.zoomLink === 'string' ? data.zoomLink : '',
+    igsHomeworkNote:
+      typeof data.igsHomeworkNote === 'string' ? data.igsHomeworkNote : '',
+    joinCode: typeof data.joinCode === 'string' && data.joinCode.trim()
+      ? data.joinCode.trim()
+      : undefined,
+    archived: Boolean(data.archived),
+    createdAt: (data.createdAt as ClassDoc['createdAt']) ?? null,
+    updatedAt: (data.updatedAt as ClassDoc['updatedAt']) ?? null,
+  };
+}
+
+/**
+ * Subscribe to classes visible to the current active user:
+ * - admin: all classes
+ * - teacher: classes where teacherId == uid
+ * - student: classes where studentIds array-contains uid (single source of truth)
+ */
+export function subscribeToClassesForUser(
+  profile: UserProfile,
+  onData: (classes: ClassDoc[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const firestore = requireDb();
+  const classesCol = collection(firestore, 'classes');
+
+  let q;
+  if (profile.role === 'admin') {
+    q = classesCol;
+  } else if (profile.role === 'teacher') {
+    q = query(classesCol, where('teacherId', '==', profile.uid));
+  } else {
+    q = query(classesCol, where('studentIds', 'array-contains', profile.uid));
+  }
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapClassDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => {
+          const aMs = a.createdAt?.toMillis() ?? 0;
+          const bMs = b.createdAt?.toMillis() ?? 0;
+          return bMs - aMs;
+        });
+      onData(list);
+    },
+    (error) => onError(error)
+  );
+}
+
+export function subscribeToClass(
+  classId: string,
+  onData: (classDoc: ClassDoc | null) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const firestore = requireDb();
+  return onSnapshot(
+    doc(firestore, 'classes', classId),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData(mapClassDoc(snap.id, snap.data() as Record<string, unknown>));
+    },
+    (error) => onError(error)
+  );
+}
+
+export async function createClass(input: CreateClassInput): Promise<string> {
+  const firestore = requireDb();
+  const payload: Record<string, unknown> = {
+    name: input.name.trim(),
+    teacherId: input.teacherId,
+    tier: input.tier,
+    studentIds: [],
+    assignedLectureIds: [],
+    zoomLink: input.zoomLink?.trim() ?? '',
+    igsHomeworkNote: input.igsHomeworkNote?.trim() ?? '',
+    archived: false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  const cleanJoinCode = input.joinCode?.trim();
+  if (cleanJoinCode) {
+    payload.joinCode = cleanJoinCode.toUpperCase();
+  }
+
+  const ref = await addDoc(collection(firestore, 'classes'), payload);
+  return ref.id;
+}
+
+export async function updateClass(
+  classId: string,
+  input: UpdateClassInput
+): Promise<void> {
+  const firestore = requireDb();
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+
+  if (input.name !== undefined) payload.name = input.name.trim();
+  if (input.teacherId !== undefined) payload.teacherId = input.teacherId;
+  if (input.tier !== undefined) payload.tier = input.tier;
+  if (input.zoomLink !== undefined) payload.zoomLink = input.zoomLink.trim();
+  if (input.igsHomeworkNote !== undefined) {
+    payload.igsHomeworkNote = input.igsHomeworkNote.trim();
+  }
+  if (input.joinCode !== undefined) {
+    payload.joinCode = input.joinCode.trim().toUpperCase();
+  }
+  if (input.assignedLectureIds !== undefined) {
+    payload.assignedLectureIds = input.assignedLectureIds;
+  }
+  if (input.archived !== undefined) payload.archived = input.archived;
+
+  await updateDoc(doc(firestore, 'classes', classId), payload);
+}
+
+export async function addStudentToClass(
+  classId: string,
+  studentUid: string
+): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, 'classes', classId), {
+    studentIds: arrayUnion(studentUid),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function removeStudentFromClass(
+  classId: string,
+  studentUid: string
+): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, 'classes', classId), {
+    studentIds: arrayRemove(studentUid),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function assignLectureToClass(
+  classId: string,
+  lectureId: string
+): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, 'classes', classId), {
+    assignedLectureIds: arrayUnion(lectureId),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function unassignLectureFromClass(
+  classId: string,
+  lectureId: string
+): Promise<void> {
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, 'classes', classId), {
+    assignedLectureIds: arrayRemove(lectureId),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+/**
+ * Atomically transfer a student between two classes using a single Firestore writeBatch.
+ * Single source of truth: updates studentIds[] on the old and new class documents only.
+ */
+export async function transferStudentBetweenClasses(params: {
+  studentUid: string;
+  fromClassId: string;
+  toClassId: string;
+}): Promise<void> {
+  const { studentUid, fromClassId, toClassId } = params;
+  if (fromClassId === toClassId) {
+    throw new Error('Source and destination classes must be different.');
+  }
+
+  const firestore = requireDb();
+  const batch = writeBatch(firestore);
+
+  batch.update(doc(firestore, 'classes', fromClassId), {
+    studentIds: arrayRemove(studentUid),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.update(doc(firestore, 'classes', toClassId), {
+    studentIds: arrayUnion(studentUid),
+    updatedAt: serverTimestamp(),
+  });
+
+  await batch.commit();
+}
+
+/**
+ * Admin-only hard delete for unused or test class documents.
+ */
+export async function deleteClass(classId: string): Promise<void> {
+  const firestore = requireDb();
+  await deleteDoc(doc(firestore, 'classes', classId));
+}

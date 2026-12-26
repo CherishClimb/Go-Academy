@@ -1,0 +1,28 @@
+# Dependencies
+node_modules
+dist
+dist-ssr
+*.local
+
+# Environment files (keep .env.example committed)
+.env
+.env.local
+.env.*.local
+
+# Firebase local emulator & cache
+.firebase/
+firebase-debug.log
+firestore-debug.log
+
+# Logs & OS
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Downloaded local SGF study library (commercial-safe pro & classic games)
+sgf_library_commercial_safe/
+sgf_1000_batches/

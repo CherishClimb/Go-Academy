@@ -1,0 +1,71 @@
+import type { Timestamp } from 'firebase/firestore';
+import type { TaughtLevel } from './puzzle';
+
+export type UserRole = 'student' | 'teacher' | 'admin';
+
+export type AccountStatus = 'pending' | 'active';
+
+export type CurriculumTier = TaughtLevel;
+
+export const TIER_LABELS: Record<CurriculumTier, string> = {
+  beginner: 'Beginner (30k–16k)',
+  '15k-9k': 'Intermediate (15k–9k)',
+  '8k-4k': 'Advanced (8k–4k)',
+  '3k-1k': 'Dan Rush (3k–1k)',
+  '1d-3d': 'Low Dan (1d–3d)',
+};
+
+/**
+ * Firestore document: users/{uid}
+ * NOTE: Class enrollment is NOT stored here — classes/{classId}.studentIds[]
+ * is the single source of truth so class transfers stay atomic.
+ */
+export interface UserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  status: AccountStatus;
+  rank: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+/**
+ * Firestore document: classes/{classId}
+ */
+export interface ClassDoc {
+  id: string;
+  name: string;
+  teacherId: string;
+  tier: CurriculumTier;
+  studentIds: string[];
+  /** Lectures taught in this class; automatically populate enrolled students' Practice Workbook. */
+  assignedLectureIds: string[];
+  zoomLink: string;
+  igsHomeworkNote: string;
+  joinCode?: string;
+  archived: boolean;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface CreateClassInput {
+  name: string;
+  teacherId: string;
+  tier: CurriculumTier;
+  zoomLink?: string;
+  igsHomeworkNote?: string;
+  joinCode?: string;
+}
+
+export interface UpdateClassInput {
+  name?: string;
+  teacherId?: string;
+  tier?: CurriculumTier;
+  zoomLink?: string;
+  igsHomeworkNote?: string;
+  joinCode?: string;
+  assignedLectureIds?: string[];
+  archived?: boolean;
+}

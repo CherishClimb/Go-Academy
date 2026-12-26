@@ -1,0 +1,689 @@
+import { useId, useMemo, useState, type MouseEvent } from 'react';
+import type { StoneColor } from '../types/curriculum';
+import type { FocusBox } from '../types/puzzle';
+
+const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
+
+export type BoardTool = 'B' | 'W' | 'erase' | 'right' | 'wrong' | 'play' | 'box';
+
+export interface BoardStone {
+  x: number;
+  y: number;
+  color: StoneColor;
+}
+
+export interface BoardPoint {
+  x: number;
+  y: number;
+}
+
+export interface BoardBranchMarker {
+  x: number;
+  y: number;
+  label: string;
+  outcome?: 'right' | 'wrong' | 'unknown';
+}
+
+export interface BoardStudentPick {
+  x: number;
+  y: number;
+  count: number;
+  names: string[];
+  isCorrect: boolean | null;
+}
+
+export interface ViewportBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+export function computeCropBounds(
+  boardSize: number,
+  points: readonly BoardPoint[],
+  padding = 2
+): ViewportBounds {
+  if (boardSize <= 9 || points.length === 0) {
+    return { minX: 0, maxX: boardSize - 1, minY: 0, maxY: boardSize - 1 };
+  }
+
+  let minX = boardSize - 1;
+  let maxX = 0;
+  let minY = boardSize - 1;
+  let maxY = 0;
+
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+
+  minX = Math.max(0, minX - padding);
+  maxX = Math.min(boardSize - 1, maxX + padding);
+  minY = Math.max(0, minY - padding);
+  maxY = Math.min(boardSize - 1, maxY + padding);
+
+  if (minX <= 2) minX = 0;
+  if (maxX >= boardSize - 3) maxX = boardSize - 1;
+  if (minY <= 2) minY = 0;
+  if (maxY >= boardSize - 3) maxY = boardSize - 1;
+
+  const minSpan = Math.min(boardSize - 1, 7);
+  while (maxX - minX < minSpan) {
+    if (minX > 0) minX -= 1;
+    else if (maxX < boardSize - 1) maxX += 1;
+    else break;
+  }
+  while (maxY - minY < minSpan) {
+    if (minY > 0) minY -= 1;
+    else if (maxY < boardSize - 1) maxY += 1;
+    else break;
+  }
+
+  return { minX, maxX, minY, maxY };
+}
+
+export function toGtpCoord(x: number, y: number, boardSize: number): string {
+  const col = GTP_COLS[x] ?? '?';
+  const row = boardSize - y;
+  return `${col}${row}`;
+}
+
+function getStarPoints(size: number): Set<string> {
+  const pts = new Set<string>();
+  if (size === 9) {
+    for (const [x, y] of [
+      [2, 2],
+      [6, 2],
+      [4, 4],
+      [2, 6],
+      [6, 6],
+    ]) {
+      pts.add(`${x},${y}`);
+    }
+  } else if (size === 13) {
+    for (const [x, y] of [
+      [3, 3],
+      [9, 3],
+      [6, 6],
+      [3, 9],
+      [9, 9],
+    ]) {
+      pts.add(`${x},${y}`);
+    }
+  } else if (size === 19) {
+    for (const x of [3, 9, 15]) {
+      for (const y of [3, 9, 15]) {
+        pts.add(`${x},${y}`);
+      }
+    }
+  }
+  return pts;
+}
+
+interface AuthorGoBoardProps {
+  boardSize: number;
+  stones: readonly BoardStone[];
+  rightMoves?: readonly BoardPoint[];
+  wrongMoves?: readonly BoardPoint[];
+  /** Next-move branch letters (A, B, C...) rendered on empty intersections. */
+  branchMarkers?: readonly BoardBranchMarker[];
+  /** Classic single last-move indicator (hollow circle on the latest stone played). */
+  lastMove?: BoardPoint | null;
+  cropBounds?: ViewportBounds | null;
+  /** Optional teacher-selected local AI search box rendered as a dashed overlay. */
+  focusBox?: FocusBox | null;
+  /** First corner clicked while selecting a focusBox (renders live hover preview). */
+  focusAnchor?: BoardPoint | null;
+  /** Optional per-intersection territory owner overlay ('B' | 'W' | null) for scoring / estimate. */
+  territoryMap?: readonly (readonly (StoneColor | null)[])[] | null;
+  /** Optional dead stone keys ("x,y") dimmed with an × marker during scoring. */
+  deadStones?: readonly string[];
+  /** Optional live classroom student pick badges rendered on empty intersections. */
+  studentPicks?: readonly BoardStudentPick[];
+  /** Whether to show student initial/name on single-student pick bubbles (default true). */
+  showPickNames?: boolean;
+  interactive?: boolean;
+  activeTool?: BoardTool;
+  /** Used for hover ghost preview color when activeTool === 'play'. */
+  playColor?: StoneColor;
+  onPointAction?: (x: number, y: number, button: 'left' | 'right') => void;
+  ariaLabel?: string;
+}
+
+export function AuthorGoBoard({
+  boardSize,
+  stones,
+  rightMoves = [],
+  wrongMoves = [],
+  branchMarkers = [],
+  lastMove = null,
+  cropBounds = null,
+  focusBox = null,
+  focusAnchor = null,
+  territoryMap = null,
+  deadStones = [],
+  studentPicks = [],
+  showPickNames = true,
+  interactive = false,
+  activeTool = 'B',
+  playColor = 'B',
+  onPointAction,
+  ariaLabel,
+}: AuthorGoBoardProps) {
+  const gradId = useId();
+  const blackGradId = `${gradId}-b`;
+  const whiteGradId = `${gradId}-w`;
+  const [hoverPoint, setHoverPoint] = useState<BoardPoint | null>(null);
+
+  const bounds = useMemo<ViewportBounds>(() => {
+    if (!cropBounds) {
+      return { minX: 0, maxX: boardSize - 1, minY: 0, maxY: boardSize - 1 };
+    }
+    return {
+      minX: Math.max(0, Math.min(boardSize - 1, cropBounds.minX)),
+      maxX: Math.max(0, Math.min(boardSize - 1, cropBounds.maxX)),
+      minY: Math.max(0, Math.min(boardSize - 1, cropBounds.minY)),
+      maxY: Math.max(0, Math.min(boardSize - 1, cropBounds.maxY)),
+    };
+  }, [boardSize, cropBounds]);
+
+  const stoneMap = useMemo(() => {
+    const map = new Map<string, StoneColor>();
+    for (const s of stones) map.set(`${s.x},${s.y}`, s.color);
+    return map;
+  }, [stones]);
+
+  const rightSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of rightMoves) set.add(`${m.x},${m.y}`);
+    return set;
+  }, [rightMoves]);
+
+  const wrongSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of wrongMoves) set.add(`${m.x},${m.y}`);
+    return set;
+  }, [wrongMoves]);
+
+  const branchMarkerMap = useMemo(() => {
+    const map = new Map<string, BoardBranchMarker>();
+    for (const m of branchMarkers) map.set(`${m.x},${m.y}`, m);
+    return map;
+  }, [branchMarkers]);
+
+  const deadSet = useMemo(() => new Set(deadStones), [deadStones]);
+
+  const studentPickMap = useMemo(() => {
+    const map = new Map<string, BoardStudentPick>();
+    for (const p of studentPicks) map.set(`${p.x},${p.y}`, p);
+    return map;
+  }, [studentPicks]);
+
+  const starPoints = useMemo(() => getStarPoints(boardSize), [boardSize]);
+
+  const cols = bounds.maxX - bounds.minX + 1;
+  const rows = bounds.maxY - bounds.minY + 1;
+  const cell = 30;
+  const coordPad = 24;
+  const edgePad = 14;
+  const width = coordPad + edgePad + (cols - 1) * cell + edgePad;
+  const height = coordPad + edgePad + (rows - 1) * cell + edgePad;
+
+  const toSvgX = (x: number) => coordPad + edgePad + (x - bounds.minX) * cell;
+  const toSvgY = (y: number) => coordPad + edgePad + (y - bounds.minY) * cell;
+
+  const leftLineEnd =
+    bounds.minX === 0 ? toSvgX(0) : toSvgX(bounds.minX) - cell * 0.45;
+  const rightLineEnd =
+    bounds.maxX === boardSize - 1
+      ? toSvgX(bounds.maxX)
+      : toSvgX(bounds.maxX) + cell * 0.45;
+  const topLineEnd =
+    bounds.minY === 0 ? toSvgY(0) : toSvgY(bounds.minY) - cell * 0.45;
+  const bottomLineEnd =
+    bounds.maxY === boardSize - 1
+      ? toSvgY(bounds.maxY)
+      : toSvgY(bounds.maxY) + cell * 0.45;
+
+  function handleContextMenu(e: MouseEvent, x: number, y: number) {
+    if (!interactive || !onPointAction) return;
+    e.preventDefault();
+    onPointAction(x, y, 'right');
+  }
+
+  const ghostColor: StoneColor | null =
+    activeTool === 'B'
+      ? 'B'
+      : activeTool === 'W'
+        ? 'W'
+        : activeTool === 'play'
+          ? playColor
+          : null;
+
+  return (
+    <svg
+      viewBox={`0 0 ${width} ${height}`}
+      className="h-auto w-full select-none rounded-lg shadow-inner"
+      role="img"
+      aria-label={ariaLabel ?? `${boardSize}×${boardSize} Go board`}
+      onMouseLeave={() => setHoverPoint(null)}
+    >
+      <defs>
+        <radialGradient id={blackGradId} cx="35%" cy="30%" r="70%">
+          <stop offset="0%" stopColor="#525252" />
+          <stop offset="45%" stopColor="#1c1917" />
+          <stop offset="100%" stopColor="#09090b" />
+        </radialGradient>
+        <radialGradient id={whiteGradId} cx="35%" cy="30%" r="70%">
+          <stop offset="0%" stopColor="#ffffff" />
+          <stop offset="75%" stopColor="#f5f5f4" />
+          <stop offset="100%" stopColor="#d6d3d1" />
+        </radialGradient>
+      </defs>
+
+      <rect x={0} y={0} width={width} height={height} rx={8} fill="#e2be7d" />
+
+      {/* Column coordinates */}
+      {Array.from({ length: cols }, (_, idx) => {
+        const x = bounds.minX + idx;
+        return (
+          <text
+            key={`col-${x}`}
+            x={toSvgX(x)}
+            y={15}
+            textAnchor="middle"
+            fontSize={10}
+            fontWeight={600}
+            fill="#5c472f"
+          >
+            {GTP_COLS[x] ?? ''}
+          </text>
+        );
+      })}
+
+      {/* Row coordinates */}
+      {Array.from({ length: rows }, (_, idx) => {
+        const y = bounds.minY + idx;
+        return (
+          <text
+            key={`row-${y}`}
+            x={13}
+            y={toSvgY(y) + 3.5}
+            textAnchor="middle"
+            fontSize={10}
+            fontWeight={600}
+            fill="#5c472f"
+          >
+            {boardSize - y}
+          </text>
+        );
+      })}
+
+      {/* Grid lines */}
+      <g stroke="#4a3824" strokeWidth={1}>
+        {Array.from({ length: rows }, (_, idx) => {
+          const y = bounds.minY + idx;
+          const sy = toSvgY(y);
+          return (
+            <line
+              key={`h-${y}`}
+              x1={leftLineEnd}
+              y1={sy}
+              x2={rightLineEnd}
+              y2={sy}
+              strokeWidth={y === 0 || y === boardSize - 1 ? 1.5 : 0.95}
+            />
+          );
+        })}
+        {Array.from({ length: cols }, (_, idx) => {
+          const x = bounds.minX + idx;
+          const sx = toSvgX(x);
+          return (
+            <line
+              key={`v-${x}`}
+              x1={sx}
+              y1={topLineEnd}
+              x2={sx}
+              y2={bottomLineEnd}
+              strokeWidth={x === 0 || x === boardSize - 1 ? 1.5 : 0.95}
+            />
+          );
+        })}
+      </g>
+
+      {/* Star points */}
+      {Array.from(starPoints).map((pt) => {
+        const [sx, sy] = pt.split(',').map(Number);
+        if (
+          sx < bounds.minX ||
+          sx > bounds.maxX ||
+          sy < bounds.minY ||
+          sy > bounds.maxY
+        ) {
+          return null;
+        }
+        return (
+          <circle
+            key={pt}
+            cx={toSvgX(sx)}
+            cy={toSvgY(sy)}
+            r={3.2}
+            fill="#4a3824"
+          />
+        );
+      })}
+
+      {/* Intersections, stones, last-move circle, and answer hints */}
+      {Array.from({ length: rows }, (_, rIdx) => {
+        const y = bounds.minY + rIdx;
+        return Array.from({ length: cols }, (_, cIdx) => {
+          const x = bounds.minX + cIdx;
+          const cx = toSvgX(x);
+          const cy = toSvgY(y);
+          const key = `${x},${y}`;
+          const stoneColor = stoneMap.get(key);
+          const isDeadStone = Boolean(stoneColor) && deadSet.has(key);
+          const territoryOwner = territoryMap?.[y]?.[x] ?? null;
+          const isRight = rightSet.has(key);
+          const isWrong = wrongSet.has(key);
+          const branchMarker = branchMarkerMap.get(key);
+          const studentPick = studentPickMap.get(key);
+          const isLastMove =
+            lastMove !== null && lastMove.x === x && lastMove.y === y;
+          const isHover =
+            interactive &&
+            hoverPoint !== null &&
+            hoverPoint.x === x &&
+            hoverPoint.y === y;
+
+          return (
+            <g
+              key={key}
+              onClick={
+                interactive && onPointAction
+                  ? () => onPointAction(x, y, 'left')
+                  : undefined
+              }
+              onContextMenu={(e) => handleContextMenu(e, x, y)}
+              onMouseEnter={
+                interactive ? () => setHoverPoint({ x, y }) : undefined
+              }
+              className={interactive ? 'cursor-pointer' : undefined}
+            >
+              <rect
+                x={cx - cell / 2}
+                y={cy - cell / 2}
+                width={cell}
+                height={cell}
+                fill="transparent"
+              />
+
+              {/* Hover ghost preview */}
+              {isHover && !stoneColor && ghostColor && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={cell * 0.45}
+                  fill={ghostColor === 'B' ? '#1c1917' : '#ffffff'}
+                  opacity={0.42}
+                  stroke="#1c1917"
+                  strokeWidth={0.8}
+                />
+              )}
+              {isHover &&
+                !stoneColor &&
+                (activeTool === 'right' || activeTool === 'wrong') && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={cell * 0.36}
+                    fill={
+                      activeTool === 'right'
+                        ? 'rgba(5,150,105,0.22)'
+                        : 'rgba(225,29,72,0.2)'
+                    }
+                    stroke={activeTool === 'right' ? '#059669' : '#e11d48'}
+                    strokeWidth={1.6}
+                    strokeDasharray="3 2"
+                  />
+                )}
+
+              {/* Placed stone */}
+              {stoneColor && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={cell * 0.46}
+                  fill={
+                    stoneColor === 'B'
+                      ? `url(#${blackGradId})`
+                      : `url(#${whiteGradId})`
+                  }
+                  opacity={isDeadStone ? 0.38 : 1}
+                  stroke={stoneColor === 'B' ? '#09090b' : '#78716c'}
+                  strokeWidth={0.9}
+                />
+              )}
+
+              {/* Dead stone cross marker */}
+              {isDeadStone && (
+                <g stroke="#dc2626" strokeWidth={2.2} strokeLinecap="round">
+                  <line x1={cx - 5} y1={cy - 5} x2={cx + 5} y2={cy + 5} />
+                  <line x1={cx + 5} y1={cy - 5} x2={cx - 5} y2={cy + 5} />
+                </g>
+              )}
+
+              {/* Territory ownership shading square (scoring / live estimate) */}
+              {territoryOwner && (!stoneColor || isDeadStone) && (
+                <rect
+                  x={cx - 5.5}
+                  y={cy - 5.5}
+                  width={11}
+                  height={11}
+                  rx={1.5}
+                  fill={territoryOwner === 'B' ? '#1c1917' : '#ffffff'}
+                  stroke={territoryOwner === 'B' ? '#09090b' : '#57534e'}
+                  strokeWidth={1.1}
+                  opacity={0.85}
+                />
+              )}
+
+              {/* Classic single last-move indicator (clean hollow circle, no 1-2-3-4 clutter) */}
+              {isLastMove && stoneColor && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={cell * 0.24}
+                  fill="none"
+                  stroke={stoneColor === 'B' ? '#f5f5f4' : '#1c1917'}
+                  strokeWidth={2}
+                />
+              )}
+
+              {/* Right / Wrong candidate move markers (shown at initial position) */}
+              {!stoneColor && isRight && (
+                <g>
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={cell * 0.38}
+                    fill="rgba(16, 185, 129, 0.24)"
+                    stroke="#059669"
+                    strokeWidth={2}
+                  />
+                  <text
+                    x={cx}
+                    y={cy + 4}
+                    textAnchor="middle"
+                    fontSize={12}
+                    fontWeight={800}
+                    fill="#065f46"
+                  >
+                    ✓
+                  </text>
+                </g>
+              )}
+
+              {!stoneColor && isWrong && (
+                <g>
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={cell * 0.38}
+                    fill="rgba(225, 29, 72, 0.2)"
+                    stroke="#e11d48"
+                    strokeWidth={2}
+                  />
+                  <text
+                    x={cx}
+                    y={cy + 4}
+                    textAnchor="middle"
+                    fontSize={11.5}
+                    fontWeight={800}
+                    fill="#9f1239"
+                  >
+                    ✕
+                  </text>
+                </g>
+              )}
+
+              {/* Next-move variation branch letters (A, B, C...) */}
+              {!stoneColor && !isRight && !isWrong && branchMarker && (
+                <g pointerEvents="none">
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={cell * 0.37}
+                    fill="#e2be7d"
+                    stroke={
+                      branchMarker.outcome === 'right'
+                        ? '#059669'
+                        : branchMarker.outcome === 'wrong'
+                          ? '#e11d48'
+                          : '#57534e'
+                    }
+                    strokeWidth={1.8}
+                  />
+                  <text
+                    x={cx}
+                    y={cy + 4}
+                    textAnchor="middle"
+                    fontSize={11.5}
+                    fontWeight={800}
+                    fill={
+                      branchMarker.outcome === 'right'
+                        ? '#065f46'
+                        : branchMarker.outcome === 'wrong'
+                          ? '#9f1239'
+                          : '#1c1917'
+                    }
+                  >
+                    {branchMarker.label}
+                  </text>
+                </g>
+              )}
+
+              {/* Live classroom student pick badge (count or student short name + ✓/✕ color) */}
+              {!stoneColor && studentPick && (
+                <g>
+                  <title>
+                    {studentPick.names.join(', ')}
+                    {studentPick.isCorrect === true
+                      ? ' ✓'
+                      : studentPick.isCorrect === false
+                        ? ' ✕'
+                        : ''}
+                  </title>
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={cell * 0.43}
+                    fill={
+                      studentPick.isCorrect === true
+                        ? '#059669'
+                        : studentPick.isCorrect === false
+                          ? '#e11d48'
+                          : '#4f46e5'
+                    }
+                    stroke="#ffffff"
+                    strokeWidth={1.8}
+                  />
+                  <text
+                    x={cx}
+                    y={cy + 3.5}
+                    textAnchor="middle"
+                    fontSize={
+                      studentPick.count > 1 || !showPickNames
+                        ? 11
+                        : (studentPick.names[0]?.length ?? 0) > 2
+                          ? 8.5
+                          : 10
+                    }
+                    fontWeight={800}
+                    fill="#ffffff"
+                  >
+                    {studentPick.count > 1 || !showPickNames
+                      ? String(studentPick.count)
+                      : (studentPick.names[0] ?? '1').slice(0, 2)}
+                  </text>
+                </g>
+              )}
+
+              {isHover && stoneColor && activeTool === 'erase' && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={cell * 0.48}
+                  fill="none"
+                  stroke="#ef4444"
+                  strokeWidth={2}
+                />
+              )}
+            </g>
+          );
+        });
+      })}
+
+      {/* Teacher-selected AI Focus Box (or live 2-click preview) */}
+      {(() => {
+        const activeBox: FocusBox | null =
+          activeTool === 'box' && focusAnchor && hoverPoint
+            ? {
+                minX: Math.min(focusAnchor.x, hoverPoint.x),
+                maxX: Math.max(focusAnchor.x, hoverPoint.x),
+                minY: Math.min(focusAnchor.y, hoverPoint.y),
+                maxY: Math.max(focusAnchor.y, hoverPoint.y),
+              }
+            : focusBox;
+        if (!activeBox) return null;
+        const clampedMinX = Math.max(bounds.minX, activeBox.minX);
+        const clampedMaxX = Math.min(bounds.maxX, activeBox.maxX);
+        const clampedMinY = Math.max(bounds.minY, activeBox.minY);
+        const clampedMaxY = Math.min(bounds.maxY, activeBox.maxY);
+        if (clampedMinX > clampedMaxX || clampedMinY > clampedMaxY) return null;
+        const rx = toSvgX(clampedMinX) - cell * 0.48;
+        const ry = toSvgY(clampedMinY) - cell * 0.48;
+        const rw = (clampedMaxX - clampedMinX) * cell + cell * 0.96;
+        const rh = (clampedMaxY - clampedMinY) * cell + cell * 0.96;
+        return (
+          <g pointerEvents="none">
+            <rect
+              x={rx}
+              y={ry}
+              width={rw}
+              height={rh}
+              rx={5}
+              fill="rgba(79, 70, 229, 0.08)"
+              stroke="#4f46e5"
+              strokeWidth={2}
+              strokeDasharray="6 4"
+            />
+          </g>
+        );
+      })()}
+    </svg>
+  );
+}

@@ -1,0 +1,219 @@
+{
+  "locale": "de",
+  "rows": {
+    "beginner": "Anfänger (30k–16k)",
+    "15k-9k": "Mittelstufe (15k–9k)",
+    "8k-4k": "Fortgeschritten (8k–4k)",
+    "3k-1k": "Dan-Sprint (3k–1k)",
+    "1d-3d": "Niedriger Dan (1d–3d)"
+  },
+  "columns": {
+    "opening": "Eröffnung",
+    "middle": "Mittelspiel",
+    "endgame": "Endspiel",
+    "tsumego": "Tsumego",
+    "semeai": "Semeai"
+  },
+  "units": {
+    "beginner-opening": {
+      "title": "Eröffnungsstart: Von der Ecke zur Seite",
+      "summary": "Ecken, Seiten und Zentrum kennenlernen und eine sinnvolle Eröffnungsreihenfolge aufbauen.",
+      "objectives": [
+        "Ecken, Seiten und Zentrum sicher unterscheiden",
+        "Auf dem leeren Brett sinnvolle Eckpunkte wählen"
+      ]
+    },
+    "beginner-middle": {
+      "title": "Verbinden und Schneiden",
+      "summary": "Eigene Steine schützen und Schnittpunkte beider Seiten erkennen lernen.",
+      "objectives": [
+        "Verbundene Steingruppen sicher erkennen",
+        "Direkte Schnittpunkte finden und verteidigen"
+      ]
+    },
+    "beginner-endgame": {
+      "title": "Einstieg in Endspiel & Zählen",
+      "summary": "Offene Gebietsgrenzen erkennen und einfache Partien sauber zu Ende spielen.",
+      "objectives": [
+        "Noch ungeschlossene Gebietsgrenzen finden",
+        "Die Größe einfacher Endspielzüge vergleichen"
+      ]
+    },
+    "beginner-tsumego": {
+      "title": "Freiheiten, Augen & Leben mit zwei Augen",
+      "summary": "Vom Freiheiten-Zählen zu echten Augen, falschen Augen und grundlegenden lebenden Formen.",
+      "objectives": [
+        "Die Freiheiten einer Gruppe genau abzählen",
+        "Echte und falsche Augen sicher unterscheiden"
+      ]
+    },
+    "beginner-semeai": {
+      "title": "Freiheitsrennen & Freiheiten nehmen",
+      "summary": "Einfache Freiheitsrennen ohne gemeinsame Freiheiten (Dame) üben.",
+      "objectives": [
+        "Außenfreiheiten beider Seiten getrennt zählen",
+        "Eine wirksame Reihenfolge zum Freiheiten-Nehmen wählen"
+      ]
+    },
+    "elementary-opening": {
+      "title": "Eckabschluss, Annäherung & Ausdehnung",
+      "summary": "Gängige Eröffnungszüge und das Zusammenspiel von Steinen an Ecke und Seite verstehen.",
+      "objectives": [
+        "Zweck von Eckabschluss (Shimari) und Annäherung (Kakari) erkennen",
+        "Die passende Richtung für Seitenausdehnungen wählen"
+      ]
+    },
+    "elementary-middle": {
+      "title": "Gute Form & Grund-Tesuji",
+      "summary": "Grundlegende Taktiken wie Doppel-Atari, Treppe (Shicho) und Netz (Geta) anwenden.",
+      "objectives": [
+        "Doppel-Atari-Möglichkeiten rechtzeitig sehen",
+        "Beurteilen, ob eine einfache Treppe funktioniert"
+      ]
+    },
+    "elementary-endgame": {
+      "title": "Sente- und Gote-Endspiel",
+      "summary": "Antwortzwänge erkennen und ein Gefühl für die richtige Endspielreihenfolge entwickeln.",
+      "objectives": [
+        "Sente- und Gote-Züge im Endspiel unterscheiden",
+        "Typische Endspielzüge an Ecke und Seite vergleichen"
+      ]
+    },
+    "elementary-tsumego": {
+      "title": "Grund-Tsumego & Vitalpunkte",
+      "summary": "Leben und Tod in Grundformen wie gerader Dreier und gewinkelter Dreier trainieren.",
+      "objectives": [
+        "Vitalpunkte klassischer Augenformen erkennen",
+        "Einfache Varianten zum Augenbauen und Augenzerstören auslesen"
+      ]
+    },
+    "elementary-semeai": {
+      "title": "Gemeinsame vs. Außenfreiheiten",
+      "summary": "Verstehen, wie gemeinsame Freiheiten die Zugfolge im augenlosen Semeai beeinflussen.",
+      "objectives": [
+        "Gemeinsame Freiheiten von Außenfreiheiten unterscheiden",
+        "Erkennen, wann Außenfreiheiten zuerst genommen werden müssen"
+      ]
+    },
+    "intermediate-opening": {
+      "title": "Joseki-Wahl & Spielrichtung",
+      "summary": "Passende Grund-Joseki und die globale Spielrichtung anhand der Umgebung bestimmen.",
+      "objectives": [
+        "Gebiet und äußeren Einfluss gegeneinander abwägen",
+        "Die Joseki-Richtung an den umliegenden Steinen ausrichten"
+      ]
+    },
+    "intermediate-middle": {
+      "title": "Schwache Gruppen, Angriff & Sabaki",
+      "summary": "Angriffs- oder Stabilisierungspläne rund um starke und schwache Gruppen entwickeln.",
+      "objectives": [
+        "Schwache Gruppen auf beiden Seiten identifizieren",
+        "Durch Kontaktzüge leichte Form (Sabaki) schaffen"
+      ]
+    },
+    "intermediate-endgame": {
+      "title": "Endspielwert & Umgekehrtes Sente",
+      "summary": "Lokale Punktwerte berechnen und den Wert von umgekehrtem Sente einschätzen.",
+      "objectives": [
+        "Den Wert einfacher Gote-Endspielzüge berechnen",
+        "Entscheiden, wann ein gegnerisches Sente vorweggenommen werden sollte"
+      ]
+    },
+    "intermediate-tsumego": {
+      "title": "Augenraum erweitern & verkleinern",
+      "summary": "Mehrstufige Leben-und-Tod-Berechnung entlang der Augenraumgrenze üben.",
+      "objectives": [
+        "Schlüsselpunkte zur Erweiterung des eigenen Augenraums finden",
+        "Angriffsvarianten gegen stärkste Gegenwehr auslesen"
+      ]
+    },
+    "intermediate-semeai": {
+      "title": "Semeai mit Auge & Freiheitsverlängerung",
+      "summary": "Augenfreiheiten und freiheitsverlängernde Tesuji in die Semeai-Rechnung einbeziehen.",
+      "objectives": [
+        "Den Einfluss eines Auges auf die Freiheitszahl berechnen",
+        "Tesuji erkennen, die die eigenen Freiheiten erhöhen"
+      ]
+    },
+    "advanced-opening": {
+      "title": "Eröffnungseffizienz & Invasionszeitpunkt",
+      "summary": "Anhand von Dicke, Aji und Moyo-Potenzial zwischen Invasion und Reduktion abwägen.",
+      "objectives": [
+        "Moyo-Grenzen und Schwachstellen bewerten",
+        "Risiko und Ertrag von Invasion vs. Reduktion vergleichen"
+      ]
+    },
+    "advanced-middle": {
+      "title": "Opfersteine und Tausch (Furikawari)",
+      "summary": "Mit lokaler Berechnung und globalem Urteil strategische Tauschgeschäfte wählen.",
+      "objectives": [
+        "Nützliche Opfer- und Quetsch-Tesuji erkennen",
+        "Gebiet und Dicke vor und nach einem Tausch vergleichen"
+      ]
+    },
+    "advanced-endgame": {
+      "title": "Zusammengesetztes Endspiel & Zugfolge",
+      "summary": "Endspielzüge mit Folge-Aji und bedingtem Sente sauber abwickeln.",
+      "objectives": [
+        "Folgegewinne in zusammengesetzten Endspielstellungen berechnen",
+        "Mehrere lokale Endspielbereiche korrekt ordnen"
+      ]
+    },
+    "advanced-tsumego": {
+      "title": "Ko-Leben & zähe Verteidigung",
+      "summary": "Reines Leben, Ko-Ergebnisse und reinen Tod sauber voneinander abgrenzen.",
+      "objectives": [
+        "Verteidigungszüge auslesen, die ein Ko erzwingen",
+        "Reine Tötung von Ko-Varianten unterscheiden"
+      ]
+    },
+    "advanced-semeai": {
+      "title": "Freiheitsmangel & Semeai-Tesuji",
+      "summary": "Einwurf, Snapback und Freiheitsmangel (Damezumari) für maximale Effizienz kombinieren.",
+      "objectives": [
+        "Freiheitsmangel durch Selbst-Atari / fehlende Verbindung erkennen",
+        "Die tatsächlichen Freiheiten nach einem Opfer-Einwurf berechnen"
+      ]
+    },
+    "dan-opening": {
+      "title": "Gesamtbrett-Konzept & Eröffnungsbewertung",
+      "summary": "Eröffnungspläne nach Effizienz, Initiative und Folgeplänen systematisch vergleichen.",
+      "objectives": [
+        "Einen stimmigen Gesamtbrett-Plan entwickeln",
+        "Vor- und Nachteile von Kandidatenzügen fundiert erklären"
+      ]
+    },
+    "dan-middle": {
+      "title": "Stellungsbewertung & Angriffs-/Verteidigungswahl",
+      "summary": "Die Mittelspielstrategie an Punktestand und Gruppenbelastung anpassen.",
+      "objectives": [
+        "Die Stellung aus sicherem Gebiet und Potenzial einschätzen",
+        "Zum Spielstand passende Angriffs- oder Verteidigungspläne wählen"
+      ]
+    },
+    "dan-endgame": {
+      "title": "Präzisions-Endspiel & Ko-Drohungen",
+      "summary": "In der Schlussphase genaue Punkte, Sente/Gote und Ko-Drohungen im Gleichgewicht halten.",
+      "objectives": [
+        "Ähnlich große Endspielzüge präzise vergleichen",
+        "Einschätzen, wie der Erhalt von Ko-Drohungen die Zugfolge beeinflusst"
+      ]
+    },
+    "dan-tsumego": {
+      "title": "Komplexes Tsumego & Variantenprüfung",
+      "summary": "Vollständige Variantenbäume gegen stärkste lokale Gegenwehr prüfen.",
+      "objectives": [
+        "Alle wichtigen Verteidigungsversuche systematisch erfassen",
+        "Ko, Seki und reines Leben exakt vergleichen"
+      ]
+    },
+    "dan-semeai": {
+      "title": "Komplexes Semeai & globale Abwägung",
+      "summary": "Mehrere Gruppen, Ko und Tauschoptionen im komplexen Semeai ganzheitlich bewerten.",
+      "objectives": [
+        "Die richtige Zugfolge über mehrere beteiligte Gruppen berechnen",
+        "Weiterführen des Semeai gegen einen Wechsel an anderer Brettstelle abwägen"
+      ]
+    }
+  }
+}

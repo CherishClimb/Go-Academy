@@ -1,0 +1,888 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import {
+  AuthorGoBoard,
+  type BoardPoint,
+  type BoardStone,
+} from '../components/AuthorGoBoard';
+import { useAuth } from '../context/AuthContext';
+import { fmt, useI18n } from '../context/LanguageContext';
+import {
+  estimateUnfinishedBoard,
+  getConnectedGroupKeys,
+  replayPositionWithCaptures,
+  scoreGoPosition,
+  type ScoreResult,
+} from '../lib/goScoring';
+import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
+import { subscribeToClass } from '../services/classService';
+import {
+  agreeToScoring,
+  claimTimeoutWin,
+  computeRemainingClock,
+  joinOpenGame,
+  requestScoringDispute,
+  resignGame,
+  resumeGameFromScoring,
+  setGameReviewRequested,
+  setScoringEstimateMode,
+  submitGameMove,
+  subscribeToGame,
+  teacherAdjudicateScore,
+  teacherEnterScoring,
+  teacherManualVerdict,
+  toggleScoringDeadGroup,
+} from '../services/gameService';
+import type { ClassDoc } from '../types/models';
+import type { GameDoc } from '../types/phase3';
+
+function formatClockText(
+  mainSec: number,
+  periods: number,
+  byoYomiLeftSec: number,
+  hasByoYomi: boolean
+): string {
+  if (mainSec > 0) {
+    const m = Math.floor(mainSec / 60);
+    const s = mainSec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+  if (hasByoYomi && periods > 0) {
+    return `${byoYomiLeftSec}s (${periods}×)`;
+  }
+  return '0:00';
+}
+
+function downloadSgf(sgf: string, fileName: string) {
+  const blob = new Blob([sgf], { type: 'application/x-go-sgf' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export function GameRoomPage() {
+  const { classId, gameId } = useParams<{ classId: string; gameId: string }>();
+  const { profile } = useAuth();
+  const { t } = useI18n();
+
+  const [classDoc, setClassDoc] = useState<ClassDoc | null>(null);
+  const [game, setGame] = useState<GameDoc | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [showLiveEstimate, setShowLiveEstimate] = useState(false);
+  const [manualMargin, setManualMargin] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!classId) return;
+    return subscribeToClass(
+      classId,
+      (docData) => setClassDoc(docData),
+      () => {}
+    );
+  }, [classId]);
+
+  useEffect(() => {
+    if (!gameId) return;
+    setLoading(true);
+    setError(null);
+    return subscribeToGame(
+      gameId,
+      (docData) => {
+        setGame(docData);
+        setLoading(false);
+      },
+      (err) => {
+        setError(err.message);
+        setLoading(false);
+      }
+    );
+  }, [gameId]);
+
+  // 1-second local UI clock tick (zero Firestore writes!)
+  useEffect(() => {
+    if (!game || game.status !== 'active' || !game.clock || !game.timeControl) {
+      return;
+    }
+    const tid = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(tid);
+  }, [game]);
+
+  const canManage =
+    profile !== null &&
+    classDoc !== null &&
+    (profile.role === 'admin' ||
+      (profile.role === 'teacher' && classDoc.teacherId === profile.uid));
+
+  const replayed = useMemo(() => {
+    if (!game) return null;
+    return replayPositionWithCaptures(game.boardSize, game.moves, game.handicap);
+  }, [game]);
+
+  const boardStones = useMemo<BoardStone[]>(() => {
+    if (!replayed) return [];
+    const list: BoardStone[] = [];
+    for (let y = 0; y < replayed.board.length; y += 1) {
+      for (let x = 0; x < replayed.board[y].length; x += 1) {
+        const c = replayed.board[y][x];
+        if (c) list.push({ x, y, color: c });
+      }
+    }
+    return list;
+  }, [replayed]);
+
+  const lastMove = useMemo<BoardPoint | null>(() => {
+    if (!game || game.moves.length === 0) return null;
+    const last = game.moves[game.moves.length - 1];
+    return last.type === 'play' ? { x: last.x, y: last.y } : null;
+  }, [game]);
+
+  // Compute live Scoring Phase OR optional mid-game Estimate overlay
+  const activeScore = useMemo<ScoreResult | null>(() => {
+    if (!game || !replayed) return null;
+    if (game.status === 'scoring' && game.scoring) {
+      return scoreGoPosition({
+        board: replayed.board,
+        toPlay: replayed.toPlay,
+        ruleset: game.ruleset ?? 'chinese',
+        komi: game.komi,
+        deadStones: game.scoring.deadStones,
+        capturedByBlack: replayed.blackCaptures,
+        capturedByWhite: replayed.whiteCaptures,
+        useEstimate: game.scoring.useEstimate,
+      });
+    }
+    if (showLiveEstimate) {
+      const est = estimateUnfinishedBoard(replayed.board, replayed.toPlay);
+      return scoreGoPosition({
+        board: replayed.board,
+        toPlay: replayed.toPlay,
+        ruleset: game.ruleset ?? 'chinese',
+        komi: game.komi,
+        deadStones: est.suggestedDeadStones,
+        capturedByBlack: replayed.blackCaptures,
+        capturedByWhite: replayed.whiteCaptures,
+        useEstimate: true,
+        precomputedEstimate: est,
+      });
+    }
+    return null;
+  }, [game, replayed, showLiveEstimate]);
+
+  // Live clock display calculations
+  const clockDisplay = useMemo(() => {
+    if (!game?.clock || !game?.timeControl) return null;
+    const tc = game.timeControl;
+    const hasByo = tc.byoYomiSec > 0 && tc.byoYomiPeriods > 0;
+    const blackLive =
+      game.status === 'active' && game.toPlay === 'B'
+        ? computeRemainingClock(game.clock, tc, 'B', nowMs)
+        : {
+            mainSec: game.clock.blackMainSec,
+            periods: game.clock.blackPeriods,
+            byoYomiLeftSec: tc.byoYomiSec,
+            expired: false,
+          };
+    const whiteLive =
+      game.status === 'active' && game.toPlay === 'W'
+        ? computeRemainingClock(game.clock, tc, 'W', nowMs)
+        : {
+            mainSec: game.clock.whiteMainSec,
+            periods: game.clock.whitePeriods,
+            byoYomiLeftSec: tc.byoYomiSec,
+            expired: false,
+          };
+    return {
+      blackText: formatClockText(
+        blackLive.mainSec,
+        blackLive.periods,
+        blackLive.byoYomiLeftSec,
+        hasByo
+      ),
+      whiteText: formatClockText(
+        whiteLive.mainSec,
+        whiteLive.periods,
+        whiteLive.byoYomiLeftSec,
+        hasByo
+      ),
+      blackLow:
+        blackLive.mainSec === 0 && blackLive.byoYomiLeftSec <= 10,
+      whiteLow:
+        whiteLive.mainSec === 0 && whiteLive.byoYomiLeftSec <= 10,
+      activeExpired:
+        (game.toPlay === 'B' && blackLive.expired) ||
+        (game.toPlay === 'W' && whiteLive.expired),
+    };
+  }, [game, nowMs]);
+
+  if (!classId || !gameId || !profile) return null;
+
+  if (loading) {
+    return (
+      <main className="flex min-h-[45vh] items-center justify-center text-sm text-stone-500">
+        {t.common.loading}
+      </main>
+    );
+  }
+
+  if (error || !game || !replayed) {
+    return (
+      <main className="mx-auto max-w-2xl px-4 py-12">
+        <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-xs text-red-900">
+          {error || 'Game not found.'}
+        </div>
+      </main>
+    );
+  }
+
+  const isBlack = profile.uid === game.blackUid;
+  const isWhite = profile.uid === game.whiteUid;
+  const isParticipant = isBlack || isWhite;
+  const isMyTurn =
+    game.status === 'active' &&
+    ((game.toPlay === 'B' && isBlack) || (game.toPlay === 'W' && isWhite));
+  const canEditScoring = game.status === 'scoring' && (isParticipant || canManage);
+  const ruleset = game.ruleset ?? 'chinese';
+
+  async function runAction(fn: () => Promise<void>) {
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      await fn();
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Action failed.');
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  function handleBoardClick(x: number, y: number, button: 'left' | 'right') {
+    if (button === 'right' || actionBusy || !game || !replayed || !profile) {
+      return;
+    }
+
+    if (game.status === 'scoring' && canEditScoring) {
+      const group = getConnectedGroupKeys(replayed.board, x, y);
+      if (group.length === 0) return;
+      void runAction(() => toggleScoringDeadGroup(game.id, profile.uid, group));
+      return;
+    }
+
+    if (isMyTurn) {
+      void runAction(async () => {
+        playStoneClick();
+        await submitGameMove(game.id, profile.uid, {
+          type: 'play',
+          color: game.toPlay,
+          x,
+          y,
+        });
+      });
+    }
+  }
+
+  return (
+    <main className="mx-auto max-w-6xl space-y-4 px-4 py-6 sm:px-6">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Link
+          to={`/academy/class/${classId}`}
+          className="text-xs font-semibold text-stone-500 hover:text-stone-900"
+        >
+          {t.games.backToClass}
+        </Link>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="rounded bg-stone-900 px-2 py-0.5 font-mono font-bold text-white">
+            {game.boardSize}×{game.boardSize}
+          </span>
+          <span className="rounded bg-stone-100 px-2 py-0.5 font-semibold text-stone-700">
+            {ruleset === 'chinese'
+              ? t.games.rulesets.chinese
+              : t.games.rulesets.japanese}
+          </span>
+          {game.handicap >= 2 && (
+            <span className="rounded bg-amber-100 px-2 py-0.5 font-semibold text-amber-900">
+              {fmt(t.games.handicapN, { n: game.handicap })}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {actionError && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-xs text-red-900">
+          {actionError}
+        </div>
+      )}
+
+      {/* Finished Banner */}
+      {game.status === 'finished' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-3.5">
+          <div>
+            <h1 className="text-base font-extrabold text-emerald-950">
+              🏆 {fmt(t.games.finishedHeading, { result: game.result ?? '' })}
+            </h1>
+            <p className="text-xs text-emerald-800">
+              ● {game.blackName} vs ○ {game.whiteName ?? 'White'} ·{' '}
+              {fmt(t.games.moveCount, { count: game.moves.length })}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {game.sgf && (
+              <button
+                type="button"
+                onClick={() =>
+                  downloadSgf(
+                    game.sgf!,
+                    `${game.blackName}_vs_${game.whiteName ?? 'W'}.sgf`
+                  )
+                }
+                className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-stone-800"
+              >
+                {t.games.downloadSgfBtn}
+              </button>
+            )}
+            {isParticipant && !game.reviewRequested && (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() =>
+                  void runAction(() => setGameReviewRequested(game.id, true))
+                }
+                className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100"
+              >
+                {t.games.requestReviewBtn}
+              </button>
+            )}
+            {game.reviewRequested && (
+              <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-900">
+                ✓ {t.games.reviewRequestedBadge}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Open Game Join Banner */}
+      {game.status === 'open' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/70 px-5 py-3.5">
+          <p className="text-xs font-semibold text-amber-950">
+            ● {game.blackName} — {t.games.waitingOpponent}
+          </p>
+          {!isBlack && (
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() =>
+                void runAction(() =>
+                  joinOpenGame(game.id, profile.uid, profile.displayName)
+                )
+              }
+              className="cursor-pointer rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+            >
+              {t.games.joinBtn}
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,620px)_minmax(0,1fr)]">
+        {/* LEFT: Go Board */}
+        <section className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
+          {game.status === 'active' && game.consecutivePasses === 1 && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
+              {t.games.passNotice}
+            </div>
+          )}
+
+          <AuthorGoBoard
+            boardSize={game.boardSize}
+            stones={boardStones}
+            lastMove={lastMove}
+            territoryMap={activeScore?.territoryMap ?? null}
+            deadStones={activeScore?.deadStones ?? []}
+            interactive={isMyTurn || canEditScoring}
+            activeTool="play"
+            playColor={game.toPlay}
+            onPointAction={handleBoardClick}
+            ariaLabel={`${game.blackName} vs ${game.whiteName ?? 'White'}`}
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-mono font-semibold text-stone-600">
+              {fmt(t.games.moveCount, { count: game.moves.length })}
+            </span>
+
+            {game.status === 'active' && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowLiveEstimate((s) => !s)}
+                  className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                    showLiveEstimate
+                      ? 'border-indigo-600 bg-indigo-600 text-white'
+                      : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  {showLiveEstimate
+                    ? t.games.hideEstimateBtn
+                    : t.games.estimateBtn}
+                </button>
+                {isMyTurn && (
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() =>
+                      void runAction(() =>
+                        submitGameMove(game.id, profile.uid, {
+                          type: 'pass',
+                          color: game.toPlay,
+                        })
+                      )
+                    }
+                    className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40"
+                  >
+                    {t.games.passBtn}
+                  </button>
+                )}
+                {isParticipant && (
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      if (!window.confirm(t.games.resignConfirm)) return;
+                      void runAction(() => resignGame(game.id, profile.uid));
+                    }}
+                    className="cursor-pointer rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-40"
+                  >
+                    {t.games.resignBtn}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* RIGHT: Player Clocks + Live Estimate / Scoring Phase Panel */}
+        <aside className="space-y-4">
+          {/* Player Cards + Clocks */}
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-1">
+            {/* Black Card */}
+            <div
+              className={`rounded-2xl border p-4 shadow-xs transition ${
+                game.status === 'active' && game.toPlay === 'B'
+                  ? 'border-stone-900 bg-stone-900 text-white'
+                  : 'border-stone-200 bg-white text-stone-900'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold opacity-75">
+                    ● {t.games.blackPlayer}
+                    {game.status === 'active' && game.toPlay === 'B' && isBlack
+                      ? ` · ${t.games.yourTurn}`
+                      : ''}
+                  </p>
+                  <p className="truncate text-base font-bold">{game.blackName}</p>
+                </div>
+                {clockDisplay && (
+                  <span
+                    className={`rounded-lg px-2.5 py-1 font-mono text-sm font-extrabold ${
+                      clockDisplay.blackLow
+                        ? 'bg-rose-600 text-white'
+                        : game.toPlay === 'B' && game.status === 'active'
+                          ? 'bg-white/15 text-white'
+                          : 'bg-stone-100 text-stone-800'
+                    }`}
+                  >
+                    ⏱ {clockDisplay.blackText}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-[11px] opacity-75">
+                Captures: {replayed.blackCaptures}
+              </p>
+            </div>
+
+            {/* White Card */}
+            <div
+              className={`rounded-2xl border p-4 shadow-xs transition ${
+                game.status === 'active' && game.toPlay === 'W'
+                  ? 'border-amber-500 bg-amber-50 text-stone-900 ring-2 ring-amber-300'
+                  : 'border-stone-200 bg-white text-stone-900'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold text-stone-500">
+                    ○ {t.games.whitePlayer} ({fmt(t.games.komiLabel, { komi: game.komi })})
+                    {game.status === 'active' && game.toPlay === 'W' && isWhite
+                      ? ` · ${t.games.yourTurn}`
+                      : ''}
+                  </p>
+                  <p className="truncate text-base font-bold">
+                    {game.whiteName ?? t.games.waitingOpponent}
+                  </p>
+                </div>
+                {clockDisplay && (
+                  <span
+                    className={`rounded-lg px-2.5 py-1 font-mono text-sm font-extrabold ${
+                      clockDisplay.whiteLow
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-stone-100 text-stone-800'
+                    }`}
+                  >
+                    ⏱ {clockDisplay.whiteText}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-[11px] text-stone-500">
+                Captures: {replayed.whiteCaptures}
+              </p>
+            </div>
+          </div>
+
+          {/* Timeout Claim Button if active player's clock hit 0 */}
+          {game.status === 'active' &&
+            clockDisplay?.activeExpired &&
+            (isParticipant || canManage) && (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() =>
+                  void runAction(() => claimTimeoutWin(game.id, profile.uid))
+                }
+                className="w-full cursor-pointer rounded-xl bg-rose-600 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-rose-700"
+              >
+                {t.games.claimTimeoutBtn}
+              </button>
+            )}
+
+          {/* SCORING PHASE / LIVE ESTIMATE PANEL */}
+          {activeScore && (
+            <div className="space-y-3 rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-extrabold text-indigo-950">
+                  {game.status === 'scoring'
+                    ? `🧮 ${t.games.scoringTitle}`
+                    : t.games.estimateBtn}
+                </h2>
+                <span className="rounded-lg bg-stone-900 px-2.5 py-1 font-mono text-sm font-extrabold text-amber-200">
+                  {activeScore.resultText}
+                </span>
+              </div>
+
+              {game.status === 'scoring' && (
+                <p className="text-xs text-stone-600">{t.games.scoringHint}</p>
+              )}
+
+              {/* Score Breakdown (Chinese Area OR Japanese/EGF Territory) */}
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-xl border border-stone-200 bg-white p-3">
+                  <p className="font-bold text-stone-900">
+                    ● {t.games.blackPlayer}: {activeScore.blackTotal}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-stone-500">
+                    {ruleset === 'chinese'
+                      ? fmt(t.games.scoreBreakdownChinese, {
+                          stones: activeScore.blackStones,
+                          territory: activeScore.blackTerritory,
+                        })
+                      : fmt(t.games.scoreBreakdownJapanese, {
+                          territory: activeScore.blackTerritory,
+                          captures: activeScore.blackCaptures,
+                        })}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-stone-200 bg-white p-3">
+                  <p className="font-bold text-stone-900">
+                    ○ {t.games.whitePlayer}: {activeScore.whiteTotal}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-stone-500">
+                    {ruleset === 'chinese'
+                      ? fmt(t.games.scoreBreakdownChinese, {
+                          stones: activeScore.whiteStones,
+                          territory: activeScore.whiteTerritory,
+                        })
+                      : fmt(t.games.scoreBreakdownJapanese, {
+                          territory: activeScore.whiteTerritory,
+                          captures: activeScore.whiteCaptures,
+                        })}{' '}
+                    · {fmt(t.games.komiLabel, { komi: activeScore.komi })}
+                  </p>
+                </div>
+              </div>
+
+              {/* Scoring Phase Controls */}
+              {game.status === 'scoring' && game.scoring && (
+                <div className="space-y-2.5 border-t border-indigo-200/70 pt-3">
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-indigo-200 bg-white p-2.5 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={game.scoring.useEstimate}
+                      disabled={!canEditScoring || actionBusy}
+                      onChange={(e) =>
+                        void runAction(() =>
+                          setScoringEstimateMode(
+                            game.id,
+                            profile.uid,
+                            e.target.checked
+                          )
+                        )
+                      }
+                      className="mt-0.5 h-4 w-4 rounded accent-indigo-700"
+                    />
+                    <span>
+                      <strong className="block text-stone-900">
+                        {t.games.smartEstimateToggle}
+                      </strong>
+                      <span className="text-[11px] text-stone-500">
+                        {t.games.smartEstimateHint}
+                      </span>
+                    </span>
+                  </label>
+
+                  {!game.scoring.useEstimate && activeScore.openBorderCount > 0 && (
+                    <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-950">
+                      ⚠️{' '}
+                      {fmt(t.games.openBordersWarn, {
+                        count: activeScore.openBorderCount,
+                      })}
+                    </p>
+                  )}
+
+                  {/* Agreement Status Pills */}
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span
+                      className={`rounded-full px-2.5 py-1 font-semibold ${
+                        game.scoring.blackAgreed
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-stone-200 text-stone-600'
+                      }`}
+                    >
+                      ● {game.blackName}:{' '}
+                      {game.scoring.blackAgreed
+                        ? t.games.agreedBadge
+                        : t.games.waitingAgreeBadge}
+                    </span>
+                    <span
+                      className={`rounded-full px-2.5 py-1 font-semibold ${
+                        game.scoring.whiteAgreed
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-stone-200 text-stone-600'
+                      }`}
+                    >
+                      ○ {game.whiteName}:{' '}
+                      {game.scoring.whiteAgreed
+                        ? t.games.agreedBadge
+                        : t.games.waitingAgreeBadge}
+                    </span>
+                  </div>
+
+                  {game.scoring.disputeRequested && (
+                    <div className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-900">
+                      ⚠️ {t.games.disputeBanner}
+                    </div>
+                  )}
+
+                  {/* Action Buttons */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isParticipant && (
+                      <button
+                        type="button"
+                        disabled={
+                          actionBusy ||
+                          (isBlack && game.scoring.blackAgreed) ||
+                          (isWhite && game.scoring.whiteAgreed)
+                        }
+                        onClick={() =>
+                          void runAction(async () => {
+                            playCorrectChime();
+                            await agreeToScoring(game.id, profile.uid);
+                          })
+                        }
+                        className="flex-1 cursor-pointer rounded-lg bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-45"
+                      >
+                        {t.games.agreeBtn}
+                      </button>
+                    )}
+                    {canEditScoring && (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() =>
+                          void runAction(() =>
+                            resumeGameFromScoring(game.id, profile.uid)
+                          )
+                        }
+                        className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-45"
+                      >
+                        {t.games.resumeBtn}
+                      </button>
+                    )}
+                  </div>
+
+                  {isParticipant && !game.scoring.disputeRequested && (
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() =>
+                        void runAction(() =>
+                          requestScoringDispute(game.id, profile.uid)
+                        )
+                      }
+                      className="w-full cursor-pointer rounded-lg border border-amber-300 bg-amber-50 py-1.5 text-xs font-semibold text-amber-950 hover:bg-amber-100 disabled:opacity-45"
+                    >
+                      {t.games.disputeBtn}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TEACHER ADJUDICATION PANEL (Active or Scoring — 2 clear modes!) */}
+          {canManage &&
+            (game.status === 'active' || game.status === 'scoring') && (
+              <div className="space-y-3 rounded-2xl border border-amber-200 bg-amber-50/50 p-4 shadow-xs">
+                <h2 className="text-xs font-extrabold text-amber-950">
+                  👨‍🏫 {t.games.teacherPanelTitle}
+                </h2>
+
+                {/* Mode A: Mark dead stones -> let program confirm score */}
+                <div className="space-y-2 rounded-xl border border-amber-200/80 bg-white p-3">
+                  <p className="text-[11px] font-bold text-stone-800">
+                    {t.games.teacherModeProgramLabel}
+                  </p>
+                  {game.status === 'active' ? (
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() =>
+                        void runAction(() =>
+                          teacherEnterScoring(game.id, profile.uid)
+                        )
+                      }
+                      className="w-full cursor-pointer rounded-lg bg-indigo-700 py-2 text-xs font-bold text-white hover:bg-indigo-800 disabled:opacity-45"
+                    >
+                      {t.games.teacherEnterScoringBtn}
+                    </button>
+                  ) : (
+                    <>
+                      <p className="text-[11px] text-stone-500">
+                        {t.games.teacherMarkDeadHint}
+                      </p>
+                      <button
+                        type="button"
+                        disabled={actionBusy || !activeScore}
+                        onClick={() => {
+                          if (!activeScore) return;
+                          if (
+                            !window.confirm(
+                              fmt(t.games.teacherVerdictConfirm, {
+                                result: activeScore.resultText,
+                              })
+                            )
+                          ) {
+                            return;
+                          }
+                          void runAction(async () => {
+                            playCorrectChime();
+                            await teacherAdjudicateScore(game.id, profile.uid);
+                          });
+                        }}
+                        className="w-full cursor-pointer rounded-lg bg-indigo-700 py-2 text-xs font-bold text-white hover:bg-indigo-800 disabled:opacity-45"
+                      >
+                        {fmt(t.games.teacherAdjudicateBtn, {
+                          result: activeScore?.resultText ?? '',
+                        })}
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {/* Mode B: Teacher direct manual verdict */}
+                <div className="space-y-2 rounded-xl border border-amber-200/80 bg-white p-3">
+                  <p className="text-[11px] font-bold text-stone-800">
+                    {t.games.teacherModeManualLabel}
+                  </p>
+                  <input
+                    type="text"
+                    value={manualMargin}
+                    onChange={(e) => setManualMargin(e.target.value)}
+                    placeholder={t.games.teacherManualMarginPlaceholder}
+                    className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs focus:border-stone-900 focus:outline-none"
+                  />
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        {
+                          side: 'B' as const,
+                          label: t.games.teacherVerdictBlackBtn,
+                          cls: 'bg-stone-900 text-white hover:bg-stone-800',
+                        },
+                        {
+                          side: 'W' as const,
+                          label: t.games.teacherVerdictWhiteBtn,
+                          cls: 'border border-stone-300 bg-white text-stone-900 hover:bg-stone-100',
+                        },
+                        {
+                          side: 'Draw' as const,
+                          label: t.games.teacherVerdictDrawBtn,
+                          cls: 'border border-stone-300 bg-stone-100 text-stone-700 hover:bg-stone-200',
+                        },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.side}
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => {
+                          const cleanedMargin = manualMargin
+                            .trim()
+                            .replace(/^[+-]/, '');
+                          const resultText =
+                            opt.side === 'Draw'
+                              ? 'Draw'
+                              : cleanedMargin
+                                ? `${opt.side}+${cleanedMargin}`
+                                : `${opt.side}+Adj`;
+                          if (
+                            !window.confirm(
+                              fmt(t.games.teacherVerdictConfirm, {
+                                result: resultText,
+                              })
+                            )
+                          ) {
+                            return;
+                          }
+                          void runAction(async () => {
+                            playCorrectChime();
+                            await teacherManualVerdict(
+                              game.id,
+                              profile.uid,
+                              resultText
+                            );
+                          });
+                        }}
+                        className={`cursor-pointer rounded-lg py-2 text-xs font-bold disabled:opacity-45 ${opt.cls}`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+        </aside>
+      </div>
+    </main>
+  );
+}
+
+export default GameRoomPage;
