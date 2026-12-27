@@ -20,7 +20,13 @@ export interface TeachingBoardDoc {
   updatedAt: Timestamp | null;
 }
 
-export type GameStatus = 'open' | 'active' | 'scoring' | 'finished' | 'cancelled';
+export type GameStatus =
+  | 'scheduled'
+  | 'open'
+  | 'active'
+  | 'scoring'
+  | 'finished'
+  | 'cancelled';
 
 export interface TimeControlConfig {
   mainSec: number;
@@ -61,6 +67,10 @@ export interface GameDoc {
   clock?: GameClockState | null;
   scoring?: GameScoringState | null;
   status: GameStatus;
+  /** Agreed/routine match time label (e.g. "Sat 15:00" or "2026-05-09 15:00"), editable by players or teacher. */
+  scheduledTime?: string | null;
+  /** True when created by a teacher as an official class pairing. */
+  pairedByTeacher?: boolean;
   blackUid: string;
   blackName: string;
   whiteUid: string | null;

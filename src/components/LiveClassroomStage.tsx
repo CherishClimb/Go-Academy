@@ -1,0 +1,2052 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AuthorGoBoard,
+  computeCropBounds,
+  toGtpCoord,
+  type BoardPoint,
+  type BoardStone,
+} from './AuthorGoBoard';
+import { VariationTreeGraph } from './VariationTreeGraph';
+import { WarmupLeaderboard } from './WarmupLeaderboard';
+import { WarmupRunner } from './WarmupRunner';
+import { fmt, useI18n } from '../context/LanguageContext';
+import { replayVariationToStep } from '../lib/authorPlayback';
+import { replayPositionWithCaptures } from '../lib/goScoring';
+import { parseSgf } from '../lib/sgf';
+import { playStoneClick } from '../lib/stoneSound';
+import { buildUnifiedMoveTree, resolveTreePath } from '../lib/variationTree';
+import {
+  aggregateTopMissed,
+  fromAcademyPuzzle,
+  rankWarmupResults,
+  type WarmupDurationSec,
+  type WarmupMode,
+  type WarmupMoveDepth,
+  type WarmupPuzzle,
+  type WarmupResultEntry,
+} from '../lib/warmupAdapter';
+import {
+  announceClassroomStar,
+  appendTrialMove,
+  computeBoardWithTrialMoves,
+  grantStudentTrial,
+  publishClassroomBoard,
+  resetTrialMoves,
+  revokeStudentTrial,
+  setClassroomMode,
+  subscribeToLiveClassroom,
+  toggleHandRaise,
+  undoTrialMove,
+  type LiveClassroomDoc,
+} from '../services/classroomService';
+import { assignLectureToClass } from '../services/classService';
+import type { LectureDoc } from '../services/lectureService';
+import {
+  aggregatePicksByPoint,
+  closeLivePoll,
+  publishLivePoll,
+  setLivePollReveal,
+  submitLivePick,
+  subscribeToLivePicks,
+  subscribeToLivePoll,
+  type LivePickDoc,
+  type LivePollDoc,
+} from '../services/livePollService';
+import { fetchPuzzlesByIds, type PoolPuzzleDoc } from '../services/poolService';
+import {
+  awardClassRecapSession,
+  awardClassroomStar,
+} from '../services/progressService';
+import {
+  markWarmupAwardsSaved,
+  startClassWarmup,
+  stopClassWarmup,
+  submitWarmupResult,
+  subscribeToActiveWarmup,
+  subscribeToWarmupResults,
+  type ActiveWarmupDoc,
+  type WarmupResultDoc,
+} from '../services/warmupService';
+import type { StoneColor } from '../types/curriculum';
+import type { ClassDoc, UserProfile } from '../types/models';
+import type { GameMove } from '../lib/goEngine';
+
+interface IncomingSgfPayload {
+  id: string;
+  title: string;
+  sgf: string;
+}
+
+interface LiveClassroomStageProps {
+  classDoc: ClassDoc;
+  profile: UserProfile;
+  isTeacherView: boolean;
+  lectures: readonly LectureDoc[];
+  enrolledStudents: readonly UserProfile[];
+  /** Optional SGF game pushed directly from the Class Games tab for live review. */
+  incomingSgf?: IncomingSgfPayload | null;
+  onClearIncomingSgf?: () => void;
+}
+
+interface LoadedSgfState {
+  title: string;
+  boardSize: number;
+  handicap: number;
+  moves: GameMove[];
+  moveIndex: number;
+}
+
+function extractMainLineMoves(sgfText: string): {
+  boardSize: number;
+  handicap: number;
+  moves: GameMove[];
+  blackName: string;
+  whiteName: string;
+  result: string;
+} {
+  const parsed = parseSgf(sgfText);
+  const { tree, metadata } = parsed;
+  const moves: GameMove[] = [];
+  let cursor = tree.nodes[tree.rootNodeId];
+  let guard = 0;
+  while (cursor && cursor.children.length > 0 && guard < 1600) {
+    guard += 1;
+    const nextId = cursor.children[0];
+    const nextNode = tree.nodes[nextId];
+    if (!nextNode) break;
+    if (nextNode.move) moves.push(nextNode.move);
+    cursor = nextNode;
+  }
+  return {
+    boardSize: metadata.boardSize,
+    handicap: metadata.handicap,
+    moves,
+    blackName: metadata.blackName,
+    whiteName: metadata.whiteName,
+    result: metadata.result,
+  };
+}
+
+function sgfBoardAtMove(
+  sgf: LoadedSgfState,
+  index: number
+): { stones: BoardStone[]; toPlay: StoneColor; lastMove: BoardPoint | null } {
+  const clamped = Math.max(0, Math.min(index, sgf.moves.length));
+  const slice = sgf.moves.slice(0, clamped);
+  const replayed = replayPositionWithCaptures(
+    sgf.boardSize as 9 | 13 | 19,
+    slice,
+    sgf.handicap
+  );
+  const stones: BoardStone[] = [];
+  for (let y = 0; y < sgf.boardSize; y += 1) {
+    for (let x = 0; x < sgf.boardSize; x += 1) {
+      const c = replayed.board[y]?.[x];
+      if (c === 'B' || c === 'W') {
+        stones.push({ x, y, color: c });
+      }
+    }
+  }
+  const latest = slice[slice.length - 1];
+  const lastMove =
+    latest && latest.type === 'play' ? { x: latest.x, y: latest.y } : null;
+  return { stones, toPlay: replayed.toPlay, lastMove };
+}
+
+export function LiveClassroomStage({
+  classDoc,
+  profile,
+  isTeacherView,
+  lectures,
+  enrolledStudents,
+  incomingSgf,
+  onClearIncomingSgf,
+}: LiveClassroomStageProps) {
+  const { t } = useI18n();
+  const ls = t.classPage.liveStage;
+
+  // Real-time Firestore state
+  const [classroom, setClassroom] = useState<LiveClassroomDoc | null>(null);
+  const [livePoll, setLivePoll] = useState<LivePollDoc | null>(null);
+  const [livePicks, setLivePicks] = useState<LivePickDoc[]>([]);
+  const [activeWarmup, setActiveWarmup] = useState<ActiveWarmupDoc | null>(null);
+  const [warmupResults, setWarmupResults] = useState<WarmupResultDoc[]>([]);
+  const [warmupPuzzles, setWarmupPuzzles] = useState<WarmupPuzzle[]>([]);
+  const [loadingWarmupPuzzles, setLoadingWarmupPuzzles] = useState(false);
+
+  // Teacher local lecture & variation tree state (NEVER visible to students)
+  const [selectedLectureId, setSelectedLectureId] = useState<string>('');
+  const [lecturePuzzles, setLecturePuzzles] = useState<PoolPuzzleDoc[]>([]);
+  const [loadingLecture, setLoadingLecture] = useState(false);
+  const [puzzleIdx, setPuzzleIdx] = useState(0);
+  const [showVariationTree, setShowVariationTree] = useState(false);
+  const [activeTreePath, setActiveTreePath] = useState<number[]>([]);
+  const [zoomLocal, setZoomLocal] = useState(true);
+  const [teacherStoneMode, setTeacherStoneMode] = useState<'auto' | 'B' | 'W'>(
+    'auto'
+  );
+  const [loadedSgf, setLoadedSgf] = useState<LoadedSgfState | null>(null);
+
+  // Teacher console controls
+  const [consoleTab, setConsoleTab] = useState<'poll' | 'trial' | 'recap'>(
+    'poll'
+  );
+  const [showPickNames, setShowPickNames] = useState(true);
+  const [selectedTrialStudentUid, setSelectedTrialStudentUid] = useState('');
+  const [recapDuration, setRecapDuration] = useState<WarmupDurationSec>(180);
+  const [recapMode, setRecapMode] = useState<WarmupMode>('set');
+  const [recapDepth, setRecapDepth] = useState<WarmupMoveDepth>(0);
+  const [starAwardedMap, setStarAwardedMap] = useState<Record<string, boolean>>(
+    {}
+  );
+
+  // Student local controls
+  const [studentStoneColor, setStudentStoneColor] = useState<StoneColor>('B');
+  const [dismissedStarId, setDismissedStarId] = useState<string | null>(null);
+
+  // Shared UI status
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const sgfFileRef = useRef<HTMLInputElement | null>(null);
+
+  // Subscribe to classroom/live, livePolls/active, and warmups/active
+  useEffect(() => {
+    const unsub1 = subscribeToLiveClassroom(
+      classDoc.id,
+      setClassroom,
+      (err) => setError(err.message)
+    );
+    const unsub2 = subscribeToLivePoll(
+      classDoc.id,
+      setLivePoll,
+      (err) => setError(err.message)
+    );
+    const unsub3 = subscribeToActiveWarmup(
+      classDoc.id,
+      setActiveWarmup,
+      (err) => setError(err.message)
+    );
+    return () => {
+      unsub1();
+      unsub2();
+      unsub3();
+    };
+  }, [classDoc.id]);
+
+  // Subscribe to picks for active poll
+  useEffect(() => {
+    if (!livePoll?.pollId) {
+      setLivePicks([]);
+      return;
+    }
+    setStarAwardedMap({});
+    return subscribeToLivePicks(
+      classDoc.id,
+      livePoll.pollId,
+      setLivePicks,
+      (err) => setError(err.message)
+    );
+  }, [classDoc.id, livePoll?.pollId]);
+
+  // Subscribe to warmup results
+  useEffect(() => {
+    if (!activeWarmup?.sessionId) {
+      setWarmupResults([]);
+      return;
+    }
+    return subscribeToWarmupResults(
+      classDoc.id,
+      activeWarmup.sessionId,
+      setWarmupResults,
+      (err) => setError(err.message)
+    );
+  }, [classDoc.id, activeWarmup?.sessionId]);
+
+  // Load puzzles for active warmup whenever needed (students auto-play, teacher mistake review)
+  useEffect(() => {
+    if (!activeWarmup) {
+      setWarmupPuzzles([]);
+      return;
+    }
+    if (activeWarmup.inlinePuzzles.length > 0) {
+      setWarmupPuzzles(activeWarmup.inlinePuzzles);
+      return;
+    }
+    if (activeWarmup.puzzleIds.length === 0) {
+      setWarmupPuzzles([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingWarmupPuzzles(true);
+    fetchPuzzlesByIds(activeWarmup.puzzleIds)
+      .then((docs) => {
+        if (!cancelled) {
+          setWarmupPuzzles(docs.map(fromAcademyPuzzle));
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingWarmupPuzzles(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWarmup]);
+
+  // Order lectures: assigned to this class first, then other lectures
+  const orderedLectures = useMemo(() => {
+    const assignedSet = new Set(classDoc.assignedLectureIds);
+    const assigned = lectures.filter((l) => assignedSet.has(l.id));
+    const others = lectures.filter((l) => !assignedSet.has(l.id));
+    return { assigned, others, all: [...assigned, ...others] };
+  }, [lectures, classDoc.assignedLectureIds]);
+
+  // Default teacher lecture selection to classroom's current lectureId or first assigned lecture
+  useEffect(() => {
+    if (!isTeacherView || selectedLectureId) return;
+    if (
+      classroom?.lectureId &&
+      orderedLectures.all.some((l) => l.id === classroom.lectureId)
+    ) {
+      setSelectedLectureId(classroom.lectureId);
+      setPuzzleIdx(classroom.puzzleIndex ?? 0);
+    } else if (orderedLectures.assigned[0]) {
+      setSelectedLectureId(orderedLectures.assigned[0].id);
+    }
+  }, [isTeacherView, selectedLectureId, classroom?.lectureId, classroom?.puzzleIndex, orderedLectures]);
+
+  const selectedLecture = useMemo(
+    () => orderedLectures.all.find((l) => l.id === selectedLectureId) ?? null,
+    [orderedLectures.all, selectedLectureId]
+  );
+
+  // Fetch puzzles when teacher picks a lecture
+  useEffect(() => {
+    if (!isTeacherView || !selectedLecture) {
+      setLecturePuzzles([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingLecture(true);
+    fetchPuzzlesByIds(selectedLecture.puzzleIds)
+      .then((docs) => {
+        if (!cancelled) {
+          setLecturePuzzles(docs);
+          setPuzzleIdx((prev) =>
+            prev >= 0 && prev < docs.length ? prev : 0
+          );
+          setActiveTreePath([]);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingLecture(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isTeacherView, selectedLecture]);
+
+  const currentPuzzle: PoolPuzzleDoc | null =
+    !loadedSgf && lecturePuzzles[puzzleIdx] ? lecturePuzzles[puzzleIdx] : null;
+
+  const currentVariationRoots = useMemo(
+    () => (currentPuzzle ? buildUnifiedMoveTree(currentPuzzle) : []),
+    [currentPuzzle]
+  );
+
+  const computePuzzleCrop = useCallback((puzzle: PoolPuzzleDoc) => {
+    if (puzzle.boardSize <= 9) return null;
+    const pts: BoardPoint[] = puzzle.stones.map((s) => ({ x: s.x, y: s.y }));
+    for (const r of puzzle.rightMoves ?? []) {
+      if ('x' in r && 'y' in r) pts.push({ x: r.x, y: r.y });
+    }
+    if (pts.length === 0) return null;
+    return computeCropBounds(puzzle.boardSize, pts, 3);
+  }, []);
+
+  // Broadcast a specific lecture puzzle to classroom/live
+  const broadcastPuzzle = useCallback(
+    async (
+      puzzle: PoolPuzzleDoc,
+      index: number,
+      lectureId: string | null,
+      overrideStones?: BoardStone[],
+      overrideLastMove?: BoardPoint | null,
+      overrideToPlay?: StoneColor
+    ) => {
+      setError(null);
+      try {
+        const crop = zoomLocal ? computePuzzleCrop(puzzle) : null;
+        await publishClassroomBoard({
+          classId: classDoc.id,
+          actorUid: profile.uid,
+          mode: 'lecture',
+          lectureId,
+          puzzleId: puzzle.id,
+          puzzleIndex: index,
+          title: puzzle.title,
+          objective: puzzle.objective,
+          boardSize: puzzle.boardSize,
+          toPlay: overrideToPlay ?? puzzle.toPlay,
+          baseStones: overrideStones ?? puzzle.stones,
+          baseLastMove: overrideLastMove ?? null,
+          cropBounds: crop,
+          preserveHandRaises: classroom?.handRaises ?? [],
+          preserveLastStar: classroom?.lastStarAward ?? null,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [
+      classDoc.id,
+      profile.uid,
+      zoomLocal,
+      computePuzzleCrop,
+      classroom?.handRaises,
+      classroom?.lastStarAward,
+    ]
+  );
+
+  // Broadcast SGF board at moveIndex
+  const broadcastSgfState = useCallback(
+    async (sgfState: LoadedSgfState, moveIndex: number) => {
+      const snap = sgfBoardAtMove(sgfState, moveIndex);
+      setError(null);
+      try {
+        await publishClassroomBoard({
+          classId: classDoc.id,
+          actorUid: profile.uid,
+          mode: 'lecture',
+          lectureId: null,
+          puzzleId: null,
+          puzzleIndex: moveIndex,
+          title: `${sgfState.title} (#${moveIndex}/${sgfState.moves.length})`,
+          objective: '',
+          boardSize: sgfState.boardSize,
+          toPlay: snap.toPlay,
+          baseStones: snap.stones,
+          baseLastMove: snap.lastMove,
+          cropBounds: null,
+          preserveHandRaises: classroom?.handRaises ?? [],
+          preserveLastStar: classroom?.lastStarAward ?? null,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [classDoc.id, profile.uid, classroom?.handRaises, classroom?.lastStarAward]
+  );
+
+  // Handle incoming SGF pushed from Class Games tab (Tab 3 -> Tab 1 review)
+  const lastIncomingIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isTeacherView || !incomingSgf) return;
+    if (lastIncomingIdRef.current === incomingSgf.id) return;
+    lastIncomingIdRef.current = incomingSgf.id;
+    try {
+      const extracted = extractMainLineMoves(incomingSgf.sgf);
+      const nextSgf: LoadedSgfState = {
+        title:
+          incomingSgf.title ||
+          `${extracted.blackName || 'Black'} vs ${extracted.whiteName || 'White'}`,
+        boardSize: extracted.boardSize,
+        handicap: extracted.handicap,
+        moves: extracted.moves,
+        moveIndex: extracted.moves.length,
+      };
+      setLoadedSgf(nextSgf);
+      setActiveTreePath([]);
+      void broadcastSgfState(nextSgf, nextSgf.moveIndex);
+      onClearIncomingSgf?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [isTeacherView, incomingSgf, broadcastSgfState, onClearIncomingSgf]);
+
+  // Teacher selects a lecture from dropdown and pushes puzzle #1 immediately
+  const handleSelectLecture = async (lectureId: string) => {
+    setLoadedSgf(null);
+    setSelectedLectureId(lectureId);
+    setPuzzleIdx(0);
+    setActiveTreePath([]);
+    const lec = orderedLectures.all.find((l) => l.id === lectureId);
+    if (!lec || lec.puzzleIds.length === 0) return;
+    setLoadingLecture(true);
+    try {
+      const docs = await fetchPuzzlesByIds(lec.puzzleIds);
+      setLecturePuzzles(docs);
+      if (docs[0]) {
+        await broadcastPuzzle(docs[0], 0, lec.id);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingLecture(false);
+    }
+  };
+
+  const handleSelectPuzzleIdx = async (nextIdx: number) => {
+    const target = lecturePuzzles[nextIdx];
+    if (!target) return;
+    setLoadedSgf(null);
+    setPuzzleIdx(nextIdx);
+    setActiveTreePath([]);
+    await broadcastPuzzle(target, nextIdx, selectedLectureId || null);
+  };
+
+  // Teacher selects a node in the teacher-only VariationTreeGraph below the board
+  const handleSelectVariationPath = async (path: number[]) => {
+    setActiveTreePath(path);
+    if (!currentPuzzle) return;
+    if (path.length === 0) {
+      await broadcastPuzzle(currentPuzzle, puzzleIdx, selectedLectureId || null);
+      return;
+    }
+    const resolved = resolveTreePath(currentVariationRoots, path);
+    const snap = replayVariationToStep(
+      currentPuzzle.boardSize,
+      currentPuzzle.stones,
+      currentPuzzle.toPlay,
+      resolved.moves,
+      resolved.moves.length
+    );
+    await broadcastPuzzle(
+      currentPuzzle,
+      puzzleIdx,
+      selectedLectureId || null,
+      snap.stones,
+      snap.lastMove,
+      snap.toPlay
+    );
+  };
+
+  // Teacher uploads a local .sgf file directly into classroom
+  const handleSgfUpload = async (file: File) => {
+    try {
+      const text = await file.text();
+      const extracted = extractMainLineMoves(text);
+      const label =
+        extracted.blackName || extracted.whiteName
+          ? `${extracted.blackName || 'Black'} vs ${extracted.whiteName || 'White'}${extracted.result ? ` (${extracted.result})` : ''}`
+          : file.name.replace(/\.sgf$/i, '');
+      const nextSgf: LoadedSgfState = {
+        title: label,
+        boardSize: extracted.boardSize,
+        handicap: extracted.handicap,
+        moves: extracted.moves,
+        moveIndex: 0,
+      };
+      setLoadedSgf(nextSgf);
+      setActiveTreePath([]);
+      await broadcastSgfState(nextSgf, 0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSgfStep = async (nextIndex: number) => {
+    if (!loadedSgf) return;
+    const clamped = Math.max(0, Math.min(nextIndex, loadedSgf.moves.length));
+    const nextState = { ...loadedSgf, moveIndex: clamped };
+    setLoadedSgf(nextState);
+    await broadcastSgfState(nextState, clamped);
+  };
+
+  // Add current lecture to Class Workbook (1-click)
+  const isLectureAssigned = Boolean(
+    selectedLectureId && classDoc.assignedLectureIds.includes(selectedLectureId)
+  );
+  const handleAssignLectureToWorkbook = async () => {
+    if (!selectedLectureId || isLectureAssigned) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await assignLectureToClass(classDoc.id, selectedLectureId);
+      setNotice(ls.addedToWorkbookNotice);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Compute live rendered board (baseStones + trialMoves)
+  const computedLiveBoard = useMemo(() => {
+    if (!classroom) {
+      return {
+        stones: [] as BoardStone[],
+        lastMove: null as BoardPoint | null,
+      };
+    }
+    const res = computeBoardWithTrialMoves(
+      classroom.boardSize,
+      classroom.baseStones,
+      classroom.trialMoves
+    );
+    return {
+      stones: res.stones,
+      lastMove: res.lastMove ?? classroom.baseLastMove,
+    };
+  }, [classroom]);
+
+  // Next auto-alternating color for teacher trial moves
+  const nextAutoColor: StoneColor = useMemo(() => {
+    if (!classroom) return 'B';
+    if (classroom.trialMoves.length === 0) return classroom.toPlay;
+    const last = classroom.trialMoves[classroom.trialMoves.length - 1];
+    return last.color === 'B' ? 'W' : 'B';
+  }, [classroom]);
+
+  const effectiveTeacherPlayColor: StoneColor =
+    teacherStoneMode === 'auto' ? nextAutoColor : teacherStoneMode;
+
+  // Poll state & student picks aggregation
+  const isPollActive = Boolean(livePoll?.active);
+  const myPollPick = useMemo(
+    () => livePicks.find((p) => p.studentUid === profile.uid) ?? null,
+    [livePicks, profile.uid]
+  );
+
+  const visibleBoardPicks = useMemo(() => {
+    if (!livePoll) return [];
+    if (isTeacherView) {
+      if (!isPollActive && livePicks.length === 0) return [];
+      return aggregatePicksByPoint(livePicks);
+    }
+    // Student only sees own pick before reveal, or all picks once teacher reveals
+    if (!isPollActive && !livePoll.revealToStudents) return [];
+    if (livePoll.revealToStudents) {
+      return aggregatePicksByPoint(livePicks);
+    }
+    return myPollPick ? aggregatePicksByPoint([myPollPick]) : [];
+  }, [livePoll, isTeacherView, isPollActive, livePicks, myPollPick]);
+
+  // Board click handler (unified for teacher and student!)
+  const isMyTrialTurn = Boolean(
+    !isTeacherView &&
+      classroom &&
+      classroom.trialAllowedUid === profile.uid &&
+      !isPollActive
+  );
+
+  const handleBoardPointAction = async (x: number, y: number) => {
+    if (!classroom) return;
+    setError(null);
+
+    // 1) Student clicking during an active 1-move poll
+    if (!isTeacherView && isPollActive && livePoll) {
+      if (computedLiveBoard.stones.some((s) => s.x === x && s.y === y)) return;
+      try {
+        playStoneClick();
+        await submitLivePick({
+          classId: classDoc.id,
+          poll: livePoll,
+          studentUid: profile.uid,
+          displayName: profile.displayName,
+          x,
+          y,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
+    // 2) Student placing B or W stone while teacher granted trial sandbox permission
+    if (isMyTrialTurn) {
+      if (computedLiveBoard.stones.some((s) => s.x === x && s.y === y)) return;
+      try {
+        playStoneClick();
+        await appendTrialMove(classDoc.id, profile.uid, profile.displayName, {
+          x,
+          y,
+          color: studentStoneColor,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
+    // 3) Teacher placing stones live on the board (teaching demo or replying to student variation)
+    if (isTeacherView && !isPollActive) {
+      if (computedLiveBoard.stones.some((s) => s.x === x && s.y === y)) return;
+      try {
+        playStoneClick();
+        await appendTrialMove(classDoc.id, profile.uid, profile.displayName, {
+          x,
+          y,
+          color: effectiveTeacherPlayColor,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  // Teacher launches 1-Move Poll from current classroom board
+  const handleStartPoll = async () => {
+    if (!classroom) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const rightPoints: BoardPoint[] = [];
+      if (currentPuzzle && classroom.puzzleId === currentPuzzle.id) {
+        for (const rm of currentPuzzle.rightMoves ?? []) {
+          if ('x' in rm && 'y' in rm) rightPoints.push({ x: rm.x, y: rm.y });
+        }
+        if (rightPoints.length === 0) {
+          for (const node of currentPuzzle.moves ?? []) {
+            if (
+              node.outcome === 'right' &&
+              node.x !== undefined &&
+              node.y !== undefined
+            ) {
+              rightPoints.push({ x: node.x, y: node.y });
+            }
+          }
+        }
+      }
+      await publishLivePoll({
+        classId: classDoc.id,
+        actorUid: profile.uid,
+        title: classroom.title || ls.pollDefaultTitle,
+        boardSize: classroom.boardSize,
+        toPlay: classroom.toPlay,
+        objective: classroom.objective,
+        stones: computedLiveBoard.stones,
+        lastMove: computedLiveBoard.lastMove,
+        rightPoints,
+        cropBounds: classroom.cropBounds,
+      });
+      await setClassroomMode(classDoc.id, profile.uid, 'poll');
+      setConsoleTab('poll');
+      setNotice(ls.pollStartedNotice);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClosePoll = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await closeLivePoll(classDoc.id);
+      if (classroom) {
+        await setClassroomMode(classDoc.id, profile.uid, 'lecture');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Teacher awards a live Classroom Star (+1 star, +5 pts, live toast to student)
+  const handleAwardStar = async (studentUid: string, studentName: string) => {
+    setError(null);
+    try {
+      await awardClassroomStar({
+        studentUid,
+        classId: classDoc.id,
+        title: classroom?.title || ls.starReasonDefault,
+        actorUid: profile.uid,
+      });
+      if (classroom) {
+        await announceClassroomStar(
+          classDoc.id,
+          profile.uid,
+          studentUid,
+          studentName,
+          classroom.title || ls.starReasonDefault
+        );
+      }
+      setStarAwardedMap((prev) => ({ ...prev, [studentUid]: true }));
+      setNotice(fmt(ls.starAwardedNotice, { name: studentName }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Teacher starts Class Recap (students enter automatically with ZERO clicks!)
+  const handleStartRecap = async () => {
+    if (lecturePuzzles.length === 0) {
+      setError(ls.recapNeedLecture);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await startClassWarmup({
+        classId: classDoc.id,
+        actorUid: profile.uid,
+        sessionKind: 'recap',
+        title: selectedLecture?.title || ls.recapDefaultTitle,
+        mode: recapMode,
+        durationSec: recapDuration,
+        maxPlayerMoves: recapDepth,
+        sourceType: 'lecture',
+        sourceLabel: selectedLecture?.title || '',
+        puzzleIds: lecturePuzzles.map((p) => p.id),
+      });
+      if (classroom) {
+        await setClassroomMode(classDoc.id, profile.uid, 'recap');
+      }
+      setConsoleTab('recap');
+      setNotice(ls.recapStartedNotice);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStopRecap = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await stopClassWarmup(classDoc.id);
+      if (classroom) {
+        await setClassroomMode(classDoc.id, profile.uid, 'lecture');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveRecapAwards = async () => {
+    if (!activeWarmup || warmupResults.length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const ranked = rankWarmupResults(
+        warmupResults,
+        activeWarmup.durationSec,
+        activeWarmup.sessionKind
+      );
+      const { awardedCount } = await awardClassRecapSession({
+        classId: classDoc.id,
+        sessionId: activeWarmup.sessionId,
+        sessionKind: activeWarmup.sessionKind,
+        title: activeWarmup.title,
+        rankedEntries: ranked,
+        actorUid: profile.uid,
+      });
+      await markWarmupAwardsSaved(classDoc.id);
+      setNotice(fmt(ls.recapAwardsSavedNotice, { count: awardedCount }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // High-frequency mistakes from the current/latest Class Recap
+  const topMissedPuzzles = useMemo(() => {
+    const counts = aggregateTopMissed(warmupResults);
+    const byId = new Map<string, PoolPuzzleDoc>();
+    for (const p of lecturePuzzles) byId.set(p.id, p);
+    const warmupById = new Map<string, WarmupPuzzle>();
+    for (const wp of warmupPuzzles) warmupById.set(wp.id, wp);
+    return counts.map((item) => ({
+      ...item,
+      poolDoc: byId.get(item.puzzleId) ?? null,
+      warmupDoc: warmupById.get(item.puzzleId) ?? null,
+    }));
+  }, [warmupResults, lecturePuzzles, warmupPuzzles]);
+
+  // Push any missed puzzle directly onto the big live board for walkthrough
+  const handlePushMissedToBoard = async (puzzleId: string) => {
+    setError(null);
+    const idxInLecture = lecturePuzzles.findIndex((p) => p.id === puzzleId);
+    if (idxInLecture >= 0) {
+      setLoadedSgf(null);
+      setPuzzleIdx(idxInLecture);
+      setActiveTreePath([]);
+      await broadcastPuzzle(
+        lecturePuzzles[idxInLecture],
+        idxInLecture,
+        selectedLectureId || null
+      );
+      setNotice(ls.pushedMistakeNotice);
+      return;
+    }
+    const fetched = await fetchPuzzlesByIds([puzzleId]);
+    if (fetched[0]) {
+      setLoadedSgf(null);
+      setActiveTreePath([]);
+      await broadcastPuzzle(fetched[0], 0, selectedLectureId || null);
+      setNotice(ls.pushedMistakeNotice);
+    }
+  };
+
+  // Student submits Class Recap result
+  const myWarmupResult = useMemo(
+    () => warmupResults.find((r) => r.studentUid === profile.uid) ?? null,
+    [warmupResults, profile.uid]
+  );
+
+  const handleStudentRecapComplete = async (result: WarmupResultEntry) => {
+    if (!activeWarmup) return;
+    try {
+      await submitWarmupResult({
+        classId: classDoc.id,
+        sessionId: activeWarmup.sessionId,
+        result,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Student hand-raise state
+  const isMyHandRaised = Boolean(
+    classroom?.handRaises.some((h) => h.uid === profile.uid)
+  );
+  const handleToggleHandRaise = async () => {
+    if (!classroom) return;
+    setError(null);
+    try {
+      await toggleHandRaise(
+        classDoc.id,
+        profile.uid,
+        profile.displayName,
+        !isMyHandRaised
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Star toast visible to student if awarded recently (< 90s)
+  const myStarToast = useMemo(() => {
+    if (isTeacherView || !classroom?.lastStarAward) return null;
+    if (classroom.lastStarAward.studentUid !== profile.uid) return null;
+    if (classroom.lastStarAward.id === dismissedStarId) return null;
+    if (Date.now() - classroom.lastStarAward.atMs > 120_000) return null;
+    return classroom.lastStarAward;
+  }, [isTeacherView, classroom?.lastStarAward, profile.uid, dismissedStarId]);
+
+  // =========================================================================
+  // STUDENT VIEW — Ultra-clean, zero clutter, automatic Class Recap takeover!
+  // =========================================================================
+  if (!isTeacherView) {
+    // Auto-enter Class Recap quiz with ZERO clicks when teacher launches it
+    if (activeWarmup?.active) {
+      return (
+        <div className="space-y-4">
+          {error && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
+              {error}
+            </div>
+          )}
+
+          {myWarmupResult ? (
+            <div className="space-y-4 rounded-2xl border border-emerald-200 bg-white p-5 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="inline-flex rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                    ✓ {ls.recapSubmittedBadge}
+                  </span>
+                  <h2 className="mt-1 text-lg font-bold text-stone-900">
+                    {activeWarmup.title}
+                  </h2>
+                </div>
+                <div className="text-right">
+                  <p className="text-2xl font-extrabold text-emerald-700">
+                    {myWarmupResult.accuracyPct}%
+                  </p>
+                  <p className="text-xs text-stone-500">
+                    {myWarmupResult.solvedCount} / {myWarmupResult.totalPuzzles}
+                  </p>
+                </div>
+              </div>
+              <WarmupLeaderboard
+                results={warmupResults}
+                durationSec={activeWarmup.durationSec}
+                sessionKind={activeWarmup.sessionKind}
+                currentUid={profile.uid}
+              />
+            </div>
+          ) : loadingWarmupPuzzles ? (
+            <div className="rounded-2xl border border-stone-200 bg-white p-10 text-center text-sm text-stone-500">
+              {t.common.loading}
+            </div>
+          ) : warmupPuzzles.length > 0 ? (
+            <div className="rounded-2xl border border-amber-200 bg-white p-4 shadow-xs sm:p-6">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 pb-3">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-900">
+                  ⏱ {ls.recapLiveBanner}
+                </span>
+                <span className="text-xs text-stone-500">
+                  {activeWarmup.title}
+                </span>
+              </div>
+              <WarmupRunner
+                key={activeWarmup.sessionId}
+                title={activeWarmup.title}
+                puzzles={warmupPuzzles}
+                mode={activeWarmup.mode}
+                durationSec={activeWarmup.durationSec}
+                maxPlayerMoves={activeWarmup.maxPlayerMoves}
+                autoStart
+                studentUid={profile.uid}
+                displayName={profile.displayName}
+                onComplete={(res) => void handleStudentRecapComplete(res)}
+              />
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    // Normal Live Classroom Student View (Clean big board ONLY, variation tree NEVER rendered!)
+    return (
+      <div className="mx-auto max-w-3xl space-y-4">
+        {error && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
+            {error}
+          </div>
+        )}
+
+        {myStarToast && (
+          <div className="flex items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-gradient-to-r from-amber-50 to-yellow-50 px-4 py-3 shadow-xs">
+            <div className="flex items-center gap-2.5">
+              <span className="text-2xl">⭐</span>
+              <div>
+                <p className="text-sm font-bold text-amber-950">
+                  {ls.studentStarToastTitle}
+                </p>
+                <p className="text-xs text-amber-800">{myStarToast.reason}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDismissedStarId(myStarToast.id)}
+              className="rounded-lg px-2 py-1 text-xs font-semibold text-amber-700 hover:bg-amber-100"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {!classroom ? (
+          <div className="rounded-2xl border border-dashed border-stone-300 bg-white px-6 py-16 text-center shadow-xs">
+            <p className="text-3xl">📺</p>
+            <p className="mt-3 text-base font-bold text-stone-900">
+              {ls.waitingForTeacherTitle}
+            </p>
+            <p className="mt-1 text-sm text-stone-500">
+              {ls.waitingForTeacherDesc}
+            </p>
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-xs sm:p-5">
+            {/* Minimal top status bar */}
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="truncate text-base font-bold text-stone-900">
+                  {classroom.title || classDoc.name}
+                </h2>
+                {classroom.objective && (
+                  <p className="text-xs text-stone-500">{classroom.objective}</p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2.5 py-1 text-xs font-semibold text-stone-700">
+                  {classroom.toPlay === 'B' ? '●' : '○'}{' '}
+                  {classroom.toPlay === 'B'
+                    ? ls.blackToPlay
+                    : ls.whiteToPlay}
+                </span>
+                {isPollActive ? (
+                  <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-bold text-amber-900">
+                    🎯 {ls.studentPollBadge}
+                  </span>
+                ) : isMyTrialTurn ? (
+                  <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-bold text-emerald-900">
+                    ✨ {ls.studentTrialActiveBadge}
+                  </span>
+                ) : classroom.trialAllowedName ? (
+                  <span className="rounded-full bg-sky-100 px-2.5 py-1 text-xs font-semibold text-sky-900">
+                    👀{' '}
+                    {fmt(ls.otherStudentTrialBadge, {
+                      name: classroom.trialAllowedName,
+                    })}
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-stone-100 px-2.5 py-1 text-xs font-medium text-stone-600">
+                    📺 {ls.studentWatchingBadge}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Active instruction banner when poll or trial is active */}
+            {isPollActive && (
+              <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-950">
+                {myPollPick ? (
+                  <span>
+                    ✓ {fmt(ls.studentPickedAt, { coord: myPollPick.gtp })}
+                    {livePoll?.revealToStudents &&
+                      myPollPick.isCorrect !== null && (
+                        <strong className="ml-2">
+                          {myPollPick.isCorrect
+                            ? `· ✓ ${ls.correctLabel}`
+                            : `· ${ls.keepThinkingLabel}`}
+                        </strong>
+                      )}
+                  </span>
+                ) : (
+                  <span>{ls.studentPollPrompt}</span>
+                )}
+              </div>
+            )}
+
+            {isMyTrialTurn && (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5">
+                <span className="text-xs font-semibold text-emerald-900">
+                  {ls.studentTrialPrompt}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setStudentStoneColor('B')}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                      studentStoneColor === 'B'
+                        ? 'bg-stone-900 text-white shadow-xs'
+                        : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
+                    }`}
+                  >
+                    ● {ls.playBlack}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStudentStoneColor('W')}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                      studentStoneColor === 'W'
+                        ? 'bg-stone-900 text-white shadow-xs'
+                        : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
+                    }`}
+                  >
+                    ○ {ls.playWhite}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={classroom.trialMoves.length === 0}
+                    onClick={() => void undoTrialMove(classDoc.id, profile.uid)}
+                    className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+                  >
+                    ↩ {ls.undoMove}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Clean Large Board */}
+            <div className="mx-auto max-w-[600px]">
+              <AuthorGoBoard
+                boardSize={classroom.boardSize}
+                stones={computedLiveBoard.stones}
+                lastMove={computedLiveBoard.lastMove}
+                cropBounds={classroom.cropBounds}
+                rightMoves={
+                  livePoll?.revealToStudents ? livePoll.rightPoints : []
+                }
+                studentPicks={visibleBoardPicks}
+                showPickNames={Boolean(livePoll?.revealToStudents)}
+                interactive={isPollActive || isMyTrialTurn}
+                activeTool="play"
+                playColor={
+                  isPollActive ? classroom.toPlay : studentStoneColor
+                }
+                onPointAction={(x, y) => void handleBoardPointAction(x, y)}
+                ariaLabel={classroom.title || 'Live Go Board'}
+              />
+            </div>
+
+            {/* Minimal Bottom Action Bar for Student */}
+            {!isPollActive && !isMyTrialTurn && (
+              <div className="mt-4 flex items-center justify-center">
+                <button
+                  type="button"
+                  onClick={() => void handleToggleHandRaise()}
+                  className={`inline-flex items-center gap-2 rounded-full px-5 py-2 text-sm font-semibold transition ${
+                    isMyHandRaised
+                      ? 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                      : 'bg-stone-900 text-white hover:bg-stone-800'
+                  }`}
+                >
+                  ✋{' '}
+                  {isMyHandRaised ? ls.cancelHandRaise : ls.requestTrialBtn}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // TEACHER VIEW — Big Synced Board + Collapsible Bottom Tree + Action Console
+  // =========================================================================
+  return (
+    <div className="space-y-4">
+      {/* Top Compact Lecture & SGF Loader Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-stone-200 bg-white px-4 py-3 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="text-xs font-semibold text-stone-600">
+            {ls.lecturePickerLabel}
+          </label>
+          <select
+            value={selectedLectureId}
+            onChange={(e) => void handleSelectLecture(e.target.value)}
+            className="max-w-[260px] rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
+          >
+            <option value="">{ls.selectLecturePlaceholder}</option>
+            {orderedLectures.assigned.length > 0 && (
+              <optgroup label={ls.assignedLecturesGroup}>
+                {orderedLectures.assigned.map((lec) => (
+                  <option key={lec.id} value={lec.id}>
+                    ★ {lec.title} ({lec.puzzleIds.length})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {orderedLectures.others.length > 0 && (
+              <optgroup label={ls.allLecturesGroup}>
+                {orderedLectures.others.map((lec) => (
+                  <option key={lec.id} value={lec.id}>
+                    {lec.title} ({lec.puzzleIds.length})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+
+          {!loadedSgf && lecturePuzzles.length > 0 && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={puzzleIdx <= 0}
+                onClick={() => void handleSelectPuzzleIdx(puzzleIdx - 1)}
+                className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+              >
+                ◀
+              </button>
+              <span className="px-1.5 text-xs font-semibold text-stone-700">
+                {puzzleIdx + 1} / {lecturePuzzles.length}
+              </span>
+              <button
+                type="button"
+                disabled={puzzleIdx >= lecturePuzzles.length - 1}
+                onClick={() => void handleSelectPuzzleIdx(puzzleIdx + 1)}
+                className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+              >
+                ▶
+              </button>
+            </div>
+          )}
+
+          {selectedLectureId && (
+            <button
+              type="button"
+              disabled={busy || isLectureAssigned}
+              onClick={() => void handleAssignLectureToWorkbook()}
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                isLectureAssigned
+                  ? 'border border-emerald-200 bg-emerald-50 text-emerald-700'
+                  : 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+              }`}
+            >
+              {isLectureAssigned
+                ? `✓ ${ls.inWorkbookLabel}`
+                : `+ ${ls.addToWorkbookBtn}`}
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            ref={sgfFileRef}
+            type="file"
+            accept=".sgf"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void handleSgfUpload(file);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => sgfFileRef.current?.click()}
+            className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+          >
+            📂 {ls.loadSgfBtn}
+          </button>
+          {currentPuzzle && (
+            <button
+              type="button"
+              onClick={() => {
+                const nextZoom = !zoomLocal;
+                setZoomLocal(nextZoom);
+                if (classroom) {
+                  void publishClassroomBoard({
+                    classId: classDoc.id,
+                    actorUid: profile.uid,
+                    mode: classroom.mode,
+                    lectureId: classroom.lectureId,
+                    puzzleId: classroom.puzzleId,
+                    puzzleIndex: classroom.puzzleIndex,
+                    title: classroom.title,
+                    objective: classroom.objective,
+                    boardSize: classroom.boardSize,
+                    toPlay: classroom.toPlay,
+                    baseStones: classroom.baseStones,
+                    baseLastMove: classroom.baseLastMove,
+                    cropBounds: nextZoom
+                      ? computePuzzleCrop(currentPuzzle)
+                      : null,
+                    preserveHandRaises: classroom.handRaises,
+                    preserveLastStar: classroom.lastStarAward,
+                  });
+                }
+              }}
+              className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+            >
+              {zoomLocal ? ls.fullBoardBtn : ls.localZoomBtn}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-xs font-semibold text-emerald-700 hover:underline"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Main 2-Column Teaching Stage */}
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_350px] lg:items-start">
+        {/* LEFT COLUMN: Big Synced Board + Compact Teacher-Only Variation Tree Below */}
+        <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
+          {/* Board Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h2 className="truncate text-base font-bold text-stone-900">
+                {classroom?.title ||
+                  (loadingLecture ? t.common.loading : ls.noBoardLoadedTitle)}
+              </h2>
+              {classroom?.objective && (
+                <p className="text-xs text-stone-500">{classroom.objective}</p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {classroom && (
+                <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-xs font-semibold text-stone-700">
+                  {classroom.toPlay === 'B'
+                    ? `● ${ls.blackToPlay}`
+                    : `○ ${ls.whiteToPlay}`}
+                </span>
+              )}
+              {classroom?.trialAllowedName && (
+                <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-bold text-emerald-800">
+                  ✋ {fmt(ls.studentTryingNow, { name: classroom.trialAllowedName })}
+                </span>
+              )}
+              {isPollActive && (
+                <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-900">
+                  🎯 {ls.pollActiveBadge} ({livePicks.length})
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* SGF Stepper Bar (when viewing an SGF game) */}
+          {loadedSgf && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2">
+              <button
+                type="button"
+                onClick={() => void handleSgfStep(0)}
+                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+              >
+                |◀
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSgfStep(loadedSgf.moveIndex - 5)}
+                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+              >
+                -5
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSgfStep(loadedSgf.moveIndex - 1)}
+                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+              >
+                ◀
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={loadedSgf.moves.length}
+                value={loadedSgf.moveIndex}
+                onChange={(e) => void handleSgfStep(Number(e.target.value))}
+                className="min-w-[120px] flex-1 accent-stone-900"
+              />
+              <button
+                type="button"
+                onClick={() => void handleSgfStep(loadedSgf.moveIndex + 1)}
+                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+              >
+                ▶
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSgfStep(loadedSgf.moveIndex + 5)}
+                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+              >
+                +5
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSgfStep(loadedSgf.moves.length)}
+                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+              >
+                ▶|
+              </button>
+              <span className="text-xs font-semibold text-stone-600">
+                #{loadedSgf.moveIndex}/{loadedSgf.moves.length}
+              </span>
+            </div>
+          )}
+
+          {/* Large Main Teaching Board */}
+          {!classroom ? (
+            <div className="rounded-xl border border-dashed border-stone-300 bg-stone-50 px-6 py-16 text-center">
+              <p className="text-sm font-semibold text-stone-700">
+                {ls.teacherEmptyHint}
+              </p>
+              {orderedLectures.all[0] && (
+                <button
+                  type="button"
+                  onClick={() => void handleSelectLecture(orderedLectures.all[0].id)}
+                  className="mt-3 rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800"
+                >
+                  {ls.openFirstLectureBtn}: {orderedLectures.all[0].title}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="mx-auto max-w-[620px]">
+              <AuthorGoBoard
+                boardSize={classroom.boardSize}
+                stones={computedLiveBoard.stones}
+                lastMove={computedLiveBoard.lastMove}
+                cropBounds={classroom.cropBounds}
+                rightMoves={
+                  livePoll?.revealToStudents ? livePoll.rightPoints : []
+                }
+                studentPicks={visibleBoardPicks}
+                showPickNames={showPickNames}
+                interactive={!isPollActive}
+                activeTool="play"
+                playColor={effectiveTeacherPlayColor}
+                onPointAction={(x, y) => void handleBoardPointAction(x, y)}
+                ariaLabel={classroom.title || 'Teaching Board'}
+              />
+            </div>
+          )}
+
+          {/* Teacher Trial Controls + 1-Click Reset Bar */}
+          {classroom && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-stone-500">
+                  {ls.teacherStoneToolLabel}:
+                </span>
+                {(['auto', 'B', 'W'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setTeacherStoneMode(mode)}
+                    className={`rounded-md px-2 py-1 text-xs font-semibold ${
+                      teacherStoneMode === mode
+                        ? 'bg-stone-900 text-white'
+                        : 'border border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+                    }`}
+                  >
+                    {mode === 'auto'
+                      ? ls.stoneModeAuto
+                      : mode === 'B'
+                        ? `● ${ls.playBlack}`
+                        : `○ ${ls.playWhite}`}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  disabled={classroom.trialMoves.length === 0}
+                  onClick={() => void undoTrialMove(classDoc.id, profile.uid)}
+                  className="rounded-md border border-stone-200 bg-white px-2 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+                >
+                  ↩ {ls.undoMove}
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    classroom.trialMoves.length === 0 &&
+                    !classroom.trialAllowedUid
+                  }
+                  onClick={() =>
+                    void (classroom.trialAllowedUid
+                      ? revokeStudentTrial(classDoc.id, profile.uid, true)
+                      : resetTrialMoves(classDoc.id, profile.uid))
+                  }
+                  className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
+                >
+                  ↺ {ls.resetBoardBtn}
+                </button>
+              </div>
+
+              {/* Teacher-only toggle for compact variation tree below board */}
+              {currentPuzzle && currentVariationRoots.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowVariationTree((v) => !v)}
+                  className="rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                >
+                  {showVariationTree
+                    ? `🙈 ${ls.hideVariationsBtn}`
+                    : `👁️ ${ls.showVariationsBtn}`}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Compact Collapsible Variation Tree BELOW the Board (TEACHER ONLY) */}
+          {showVariationTree &&
+            currentPuzzle &&
+            currentVariationRoots.length > 0 && (
+              <div className="max-h-[210px] overflow-auto rounded-xl border border-stone-200 bg-stone-50/70 p-2">
+                <div className="mb-1 flex items-center justify-between px-1">
+                  <span className="text-[11px] font-semibold text-stone-500">
+                    🔒 {ls.teacherOnlyVariationsHint}
+                  </span>
+                  {activeTreePath.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectVariationPath([])}
+                      className="text-[11px] font-semibold text-amber-700 hover:underline"
+                    >
+                      ↺ {ls.backToStartPos}
+                    </button>
+                  )}
+                </div>
+                <VariationTreeGraph
+                  roots={currentVariationRoots}
+                  boardSize={currentPuzzle.boardSize}
+                  activePath={activeTreePath}
+                  onSelectPath={(path) => void handleSelectVariationPath(path)}
+                  compact
+                />
+              </div>
+            )}
+        </div>
+
+        {/* RIGHT COLUMN: Streamlined Teacher Classroom Action Console */}
+        <div className="rounded-2xl border border-stone-200 bg-white shadow-xs">
+          {/* 3 Clean Action Mode Tabs */}
+          <div className="grid grid-cols-3 border-b border-stone-200 text-xs font-bold">
+            <button
+              type="button"
+              onClick={() => setConsoleTab('poll')}
+              className={`relative px-2 py-3 text-center transition ${
+                consoleTab === 'poll'
+                  ? 'border-b-2 border-stone-900 text-stone-900'
+                  : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              🎯 {ls.tabPoll}
+              {isPollActive && (
+                <span className="ml-1 inline-block h-2 w-2 rounded-full bg-amber-500" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConsoleTab('trial')}
+              className={`relative px-2 py-3 text-center transition ${
+                consoleTab === 'trial'
+                  ? 'border-b-2 border-stone-900 text-stone-900'
+                  : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              ✋ {ls.tabTrial}
+              {(classroom?.handRaises.length ?? 0) > 0 && (
+                <span className="ml-1 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] text-white">
+                  {classroom?.handRaises.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConsoleTab('recap')}
+              className={`relative px-2 py-3 text-center transition ${
+                consoleTab === 'recap'
+                  ? 'border-b-2 border-stone-900 text-stone-900'
+                  : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              ⏱ {ls.tabRecap}
+              {activeWarmup?.active && (
+                <span className="ml-1 inline-block h-2 w-2 rounded-full bg-emerald-500" />
+              )}
+            </button>
+          </div>
+
+          <div className="p-4">
+            {/* CONSOLE TAB 1: One-Move Poll + Live ⭐ Star Reward */}
+            {consoleTab === 'poll' && (
+              <div className="space-y-3">
+                <p className="text-xs text-stone-500">{ls.pollDesc}</p>
+                <div className="flex flex-wrap gap-2">
+                  {!isPollActive ? (
+                    <button
+                      type="button"
+                      disabled={busy || !classroom}
+                      onClick={() => void handleStartPoll()}
+                      className="w-full rounded-xl bg-stone-900 px-4 py-2.5 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40"
+                    >
+                      🎯 {ls.startPollBtn}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void setLivePollReveal(
+                            classDoc.id,
+                            !livePoll?.revealToStudents
+                          )
+                        }
+                        className="flex-1 rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-800 hover:bg-stone-50"
+                      >
+                        {livePoll?.revealToStudents
+                          ? ls.hideAnswerBtn
+                          : ls.revealAnswerBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleClosePoll()}
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                      >
+                        {ls.stopPollBtn}
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {livePoll && (
+                  <div className="space-y-2 border-t border-stone-100 pt-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-stone-700">
+                        {ls.studentPicksTitle} ({livePicks.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowPickNames((v) => !v)}
+                        className="text-[11px] font-semibold text-stone-500 hover:text-stone-800"
+                      >
+                        {showPickNames ? ls.hideNamesBtn : ls.showNamesBtn}
+                      </button>
+                    </div>
+                    {livePicks.length === 0 ? (
+                      <p className="rounded-lg border border-dashed border-stone-200 py-4 text-center text-xs text-stone-400">
+                        {ls.waitingForPicks}
+                      </p>
+                    ) : (
+                      <ul className="max-h-72 space-y-1.5 overflow-y-auto">
+                        {livePicks.map((pick) => {
+                          const awarded = Boolean(
+                            starAwardedMap[pick.studentUid]
+                          );
+                          return (
+                            <li
+                              key={pick.studentUid}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-stone-200 bg-stone-50/70 px-2.5 py-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-semibold text-stone-900">
+                                  {pick.displayName}
+                                </span>
+                                <span className="ml-1.5 font-mono text-[11px] text-stone-500">
+                                  {pick.gtp ||
+                                    toGtpCoord(
+                                      pick.x,
+                                      pick.y,
+                                      livePoll.boardSize
+                                    )}
+                                </span>
+                                {pick.isCorrect === true && (
+                                  <span className="ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                                    ✓
+                                  </span>
+                                )}
+                                {pick.isCorrect === false && (
+                                  <span className="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
+                                    ✗
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleAwardStar(
+                                    pick.studentUid,
+                                    pick.displayName
+                                  )
+                                }
+                                className={`shrink-0 rounded-md px-2 py-1 text-[11px] font-bold transition ${
+                                  awarded
+                                    ? 'border border-amber-300 bg-amber-100 text-amber-900'
+                                    : 'bg-amber-500 text-white hover:bg-amber-600'
+                                }`}
+                              >
+                                ⭐ {awarded ? ls.starGivenBtn : ls.giveStarBtn}
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* CONSOLE TAB 2: Hand Raises & Student B/W Trial Control */}
+            {consoleTab === 'trial' && (
+              <div className="space-y-3">
+                <p className="text-xs text-stone-500">{ls.trialDesc}</p>
+
+                {classroom?.trialAllowedUid ? (
+                  <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3">
+                    <p className="text-xs font-bold text-emerald-950">
+                      ✨{' '}
+                      {fmt(ls.studentTryingNow, {
+                        name: classroom.trialAllowedName || '',
+                      })}
+                    </p>
+                    <p className="text-[11px] text-emerald-800">
+                      {fmt(ls.trialMovesCount, {
+                        count: classroom.trialMoves.length,
+                      })}
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void revokeStudentTrial(classDoc.id, profile.uid, true)
+                        }
+                        className="flex-1 rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
+                      >
+                        ↺ {ls.endTrialAndResetBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleAwardStar(
+                            classroom.trialAllowedUid!,
+                            classroom.trialAllowedName || 'Student'
+                          )
+                        }
+                        className="rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-amber-600"
+                      >
+                        ⭐
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Raised Hands Queue */}
+                <div className="space-y-1.5">
+                  <p className="text-xs font-semibold text-stone-700">
+                    ✋ {ls.raisedHandsTitle} ({classroom?.handRaises.length ?? 0})
+                  </p>
+                  {!classroom || classroom.handRaises.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-stone-200 py-3 text-center text-xs text-stone-400">
+                      {ls.noRaisedHands}
+                    </p>
+                  ) : (
+                    <ul className="space-y-1.5">
+                      {classroom.handRaises.map((hand) => (
+                        <li
+                          key={hand.uid}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs"
+                        >
+                          <span className="font-semibold text-stone-900">
+                            {hand.displayName}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void grantStudentTrial(
+                                classDoc.id,
+                                profile.uid,
+                                hand.uid,
+                                hand.displayName
+                              )
+                            }
+                            className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700"
+                          >
+                            {ls.allowTrialBtn}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                {/* Pick any enrolled student directly */}
+                {classroom && enrolledStudents.length > 0 && (
+                  <div className="space-y-1.5 border-t border-stone-100 pt-3">
+                    <label className="block text-xs font-semibold text-stone-700">
+                      {ls.pickStudentTrialLabel}
+                    </label>
+                    <div className="flex gap-2">
+                      <select
+                        value={selectedTrialStudentUid}
+                        onChange={(e) =>
+                          setSelectedTrialStudentUid(e.target.value)
+                        }
+                        className="min-w-0 flex-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-800"
+                      >
+                        <option value="">{ls.selectStudentPlaceholder}</option>
+                        {enrolledStudents.map((s) => (
+                          <option key={s.uid} value={s.uid}>
+                            {s.displayName}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!selectedTrialStudentUid}
+                        onClick={() => {
+                          const target = enrolledStudents.find(
+                            (s) => s.uid === selectedTrialStudentUid
+                          );
+                          if (target) {
+                            void grantStudentTrial(
+                              classDoc.id,
+                              profile.uid,
+                              target.uid,
+                              target.displayName
+                            );
+                          }
+                        }}
+                        className="rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
+                      >
+                        {ls.allowTrialBtn}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* CONSOLE TAB 3: Class Recap Launcher + High-Frequency Mistakes */}
+            {consoleTab === 'recap' && (
+              <div className="space-y-3">
+                <p className="text-xs text-stone-500">{ls.recapDesc}</p>
+
+                {!activeWarmup?.active ? (
+                  <div className="space-y-2.5 rounded-xl border border-stone-200 bg-stone-50 p-3">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-stone-600">
+                          {ls.recapDurationLabel}
+                        </label>
+                        <select
+                          value={recapDuration}
+                          onChange={(e) =>
+                            setRecapDuration(
+                              Number(e.target.value) as WarmupDurationSec
+                            )
+                          }
+                          className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-xs"
+                        >
+                          <option value={60}>1 min</option>
+                          <option value={180}>3 min</option>
+                          <option value={300}>5 min</option>
+                          <option value={600}>10 min</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-stone-600">
+                          {ls.recapModeLabel}
+                        </label>
+                        <select
+                          value={recapMode}
+                          onChange={(e) =>
+                            setRecapMode(e.target.value as WarmupMode)
+                          }
+                          className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-xs"
+                        >
+                          <option value="set">{ls.recapModeSet}</option>
+                          <option value="rush">{ls.recapModeRush}</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-stone-600">
+                        {ls.recapDepthLabel}
+                      </label>
+                      <select
+                        value={recapDepth}
+                        onChange={(e) =>
+                          setRecapDepth(
+                            Number(e.target.value) as WarmupMoveDepth
+                          )
+                        }
+                        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-xs"
+                      >
+                        <option value={0}>{ls.depthFull}</option>
+                        <option value={1}>{ls.depthOneMove}</option>
+                        <option value={2}>{ls.depthTwoMoves}</option>
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy || lecturePuzzles.length === 0}
+                      onClick={() => void handleStartRecap()}
+                      className="w-full rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-bold text-white hover:bg-amber-600 disabled:opacity-40"
+                    >
+                      ⏱ {ls.launchRecapBtn} ({lecturePuzzles.length})
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-emerald-900">
+                        🟢 {ls.recapRunningLabel}
+                      </span>
+                      <span className="text-xs font-semibold text-emerald-800">
+                        {warmupResults.length} / {enrolledStudents.length}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleStopRecap()}
+                      className="w-full rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-50"
+                    >
+                      ⏹ {ls.stopRecapBtn}
+                    </button>
+                  </div>
+                )}
+
+                {/* Results & Award Save */}
+                {activeWarmup && warmupResults.length > 0 && (
+                  <div className="space-y-2.5 border-t border-stone-100 pt-3">
+                    {!activeWarmup.awardsSaved ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleSaveRecapAwards()}
+                        className="w-full rounded-lg bg-stone-900 px-3 py-2 text-xs font-bold text-white hover:bg-stone-800"
+                      >
+                        🏆 {ls.saveRecapAwardsBtn}
+                      </button>
+                    ) : (
+                      <p className="rounded-lg bg-emerald-50 px-3 py-1.5 text-center text-xs font-semibold text-emerald-800">
+                        ✓ {ls.awardsAlreadySaved}
+                      </p>
+                    )}
+
+                    {/* High-Frequency Mistakes Walkthrough List */}
+                    {topMissedPuzzles.length > 0 && (
+                      <div className="space-y-1.5">
+                        <p className="text-xs font-bold text-rose-800">
+                          🔥 {ls.topMistakesTitle}
+                        </p>
+                        <ul className="space-y-1.5">
+                          {topMissedPuzzles.slice(0, 6).map((item) => (
+                            <li
+                              key={item.puzzleId}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50/50 px-2.5 py-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-semibold text-stone-900">
+                                  {item.poolDoc?.title ||
+                                    item.warmupDoc?.title ||
+                                    item.puzzleId}
+                                </p>
+                                <p className="text-[11px] text-rose-700">
+                                  {fmt(ls.missedByCount, {
+                                    count: item.missCount,
+                                  })}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handlePushMissedToBoard(item.puzzleId)
+                                }
+                                className="shrink-0 rounded-md bg-stone-900 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-stone-800"
+                              >
+                                📺 {ls.pushToBoardBtn}
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {/* Compact Live Leaderboard */}
+                    <div className="max-h-56 overflow-y-auto pt-1">
+                      <WarmupLeaderboard
+                        results={warmupResults}
+                        durationSec={activeWarmup.durationSec}
+                        sessionKind={activeWarmup.sessionKind}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

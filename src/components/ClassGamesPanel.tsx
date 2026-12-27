@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { fmt, useI18n } from '../context/LanguageContext';
 import type { BoardSize } from '../lib/goEngine';
@@ -6,8 +6,11 @@ import { defaultKomiFor, type GoRuleset } from '../lib/goScoring';
 import {
   cancelOpenGame,
   createOpenGame,
+  createScheduledGame,
   joinOpenGame,
+  startScheduledGame,
   subscribeToClassGames,
+  updateGameScheduleTime,
 } from '../services/gameService';
 import type { ClassDoc, UserProfile } from '../types/models';
 import type { GameDoc, TimeControlConfig } from '../types/phase3';
@@ -39,22 +42,43 @@ export function ClassGamesPanel({
   classDoc,
   profile,
   canManage,
+  enrolledStudents = [],
+  onReviewInClassroom,
 }: {
   classDoc: ClassDoc;
   profile: UserProfile;
   canManage: boolean;
+  enrolledStudents?: readonly UserProfile[];
+  onReviewInClassroom?: (payload: {
+    id: string;
+    title: string;
+    sgf: string;
+  }) => void;
 }) {
   const { t } = useI18n();
   const navigate = useNavigate();
 
   const [games, setGames] = useState<GameDoc[]>([]);
-  const [showCreate, setShowCreate] = useState(false);
+  const [formMode, setFormMode] = useState<'none' | 'schedule' | 'open'>('none');
+
+  // Shared game settings
   const [boardSize, setBoardSize] = useState<BoardSize>(19);
   const [ruleset, setRuleset] = useState<GoRuleset>('chinese');
   const [handicap, setHandicap] = useState<number>(0);
   const [clockPreset, setClockPreset] = useState<ClockPreset>('standard');
+
+  // Teacher pairing fields (unified routine time, no deadline!)
+  const [routineTime, setRoutineTime] = useState('');
+  const [blackUid, setBlackUid] = useState('');
+  const [whiteUid, setWhiteUid] = useState('');
+
+  // Inline schedule time editing
+  const [editingTimeGameId, setEditingTimeGameId] = useState<string | null>(null);
+  const [editingTimeValue, setEditingTimeValue] = useState('');
+
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     return subscribeToClassGames(
@@ -73,10 +97,17 @@ export function ClassGamesPanel({
     if (handicap > maxHandicap) setHandicap(0);
   }, [handicap, maxHandicap]);
 
-  async function handleCreateGame(e: FormEvent) {
+  const { upcomingGames, finishedGames } = useMemo(() => {
+    const upcoming = games.filter((g) => g.status !== 'finished');
+    const finished = games.filter((g) => g.status === 'finished');
+    return { upcomingGames: upcoming, finishedGames: finished };
+  }, [games]);
+
+  async function handleCreateOpenGame(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
     setFeedback(null);
+    setNotice(null);
     try {
       const gameId = await createOpenGame({
         classId: classDoc.id,
@@ -88,11 +119,126 @@ export function ClassGamesPanel({
         creatorUid: profile.uid,
         creatorName: profile.displayName,
       });
-      setShowCreate(false);
+      setFormMode('none');
       navigate(`/academy/class/${classDoc.id}/game/${gameId}`);
     } catch (err: unknown) {
       setFeedback(
         `Error: ${err instanceof Error ? err.message : 'Failed to create game.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateScheduledPair(e: FormEvent) {
+    e.preventDefault();
+    const black = enrolledStudents.find((s) => s.uid === blackUid);
+    const white = enrolledStudents.find((s) => s.uid === whiteUid);
+    if (!black || !white || black.uid === white.uid) {
+      setFeedback(t.games.selectTwoPlayersError);
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    setNotice(null);
+    try {
+      await createScheduledGame({
+        classId: classDoc.id,
+        actorUid: profile.uid,
+        blackUid: black.uid,
+        blackName: black.displayName,
+        whiteUid: white.uid,
+        whiteName: white.displayName,
+        boardSize,
+        ruleset,
+        handicap,
+        komi: defaultKomiFor(ruleset, handicap),
+        timeControl: CLOCK_PRESETS[clockPreset],
+        scheduledTime: routineTime.trim() || null,
+      });
+      setBlackUid('');
+      setWhiteUid('');
+      setNotice(
+        fmt(t.games.pairingPublishedNotice, {
+          black: black.displayName,
+          white: white.displayName,
+        })
+      );
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to publish pairing.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAutoPairAll() {
+    if (enrolledStudents.length < 2) {
+      setFeedback(t.games.needTwoStudentsAutoPair);
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    setNotice(null);
+    try {
+      const shuffled = [...enrolledStudents].sort(() => Math.random() - 0.5);
+      let created = 0;
+      for (let i = 0; i + 1 < shuffled.length; i += 2) {
+        const black = shuffled[i];
+        const white = shuffled[i + 1];
+        await createScheduledGame({
+          classId: classDoc.id,
+          actorUid: profile.uid,
+          blackUid: black.uid,
+          blackName: black.displayName,
+          whiteUid: white.uid,
+          whiteName: white.displayName,
+          boardSize,
+          ruleset,
+          handicap,
+          komi: defaultKomiFor(ruleset, handicap),
+          timeControl: CLOCK_PRESETS[clockPreset],
+          scheduledTime: routineTime.trim() || null,
+        });
+        created += 1;
+      }
+      setFormMode('none');
+      setNotice(fmt(t.games.autoPairPublishedNotice, { count: created }));
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to auto-pair.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveScheduledTime(gameId: string) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await updateGameScheduleTime(gameId, profile.uid, editingTimeValue);
+      setEditingTimeGameId(null);
+      setEditingTimeValue('');
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to update match time.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStartScheduled(game: GameDoc) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await startScheduledGame(game.id, profile.uid);
+      navigate(`/academy/class/${classDoc.id}/game/${game.id}`);
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to start match.'}`
       );
     } finally {
       setBusy(false);
@@ -128,23 +274,257 @@ export function ClassGamesPanel({
     }
   }
 
+  function renderGameCard(g: GameDoc) {
+    const isParticipant =
+      g.blackUid === profile.uid || g.whiteUid === profile.uid;
+    const canJoin = g.status === 'open' && g.blackUid !== profile.uid;
+    const canStartScheduled =
+      g.status === 'scheduled' && (isParticipant || canManage);
+    const canEditTime = g.status === 'scheduled' && (isParticipant || canManage);
+    const canCancel =
+      (g.status === 'open' && (g.blackUid === profile.uid || canManage)) ||
+      (g.status === 'scheduled' && canManage);
+
+    const statusBadge =
+      g.status === 'scheduled'
+        ? 'bg-sky-100 text-sky-900'
+        : g.status === 'open'
+          ? 'bg-amber-100 text-amber-900'
+          : g.status === 'active'
+            ? 'bg-emerald-100 text-emerald-800'
+            : g.status === 'scoring'
+              ? 'bg-indigo-100 text-indigo-900'
+              : 'bg-stone-200 text-stone-700';
+
+    const statusText =
+      g.status === 'scheduled'
+        ? t.games.statusScheduled
+        : g.status === 'open'
+          ? t.games.statusOpen
+          : g.status === 'active'
+            ? t.games.statusActive
+            : g.status === 'scoring'
+              ? t.games.statusScoring
+              : t.games.statusFinished;
+
+    return (
+      <div
+        key={g.id}
+        className={`flex flex-col justify-between gap-2.5 rounded-xl border p-3.5 text-xs ${
+          g.status === 'scheduled' && isParticipant
+            ? 'border-sky-300 bg-sky-50/40'
+            : 'border-stone-200 bg-stone-50/50'
+        }`}
+      >
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1">
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${statusBadge}`}
+              >
+                {statusText}
+              </span>
+              <span className="rounded bg-stone-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-stone-800">
+                {g.boardSize}×{g.boardSize}
+              </span>
+              <span className="rounded border border-stone-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
+                {(g.ruleset ?? 'chinese') === 'chinese'
+                  ? t.games.rulesetBadgeChinese
+                  : t.games.rulesetBadgeEuropean}{' '}
+                · K{g.komi}
+                {g.handicap >= 2 ? ` · H${g.handicap}` : ''}
+              </span>
+              {g.status === 'scoring' && g.scoring?.disputeRequested && (
+                <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
+                  ⚠️ {t.games.disputeBadge}
+                </span>
+              )}
+            </div>
+            {g.result && (
+              <span className="font-mono text-xs font-extrabold text-stone-900">
+                {g.result}
+              </span>
+            )}
+          </div>
+
+          <p className="mt-2 font-semibold text-stone-900">
+            ● {g.blackName} vs ○ {g.whiteName ?? t.games.waitingOpponent}
+          </p>
+
+          {/* Routine / Agreed Match Time Row */}
+          {g.status === 'scheduled' && (
+            <div className="mt-1.5">
+              {editingTimeGameId === g.id ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={editingTimeValue}
+                    onChange={(e) => setEditingTimeValue(e.target.value)}
+                    placeholder={t.games.routineTimePlaceholder}
+                    className="min-w-0 flex-1 rounded-md border border-stone-300 bg-white px-2 py-1 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleSaveScheduledTime(g.id)}
+                    className="rounded-md bg-stone-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-stone-800"
+                  >
+                    {t.common.save}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingTimeGameId(null)}
+                    className="rounded-md border border-stone-300 bg-white px-2 py-1 text-[11px] text-stone-600"
+                  >
+                    {t.common.cancel}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="inline-flex items-center gap-1 font-medium text-sky-900">
+                    🕒{' '}
+                    {g.scheduledTime
+                      ? g.scheduledTime
+                      : t.games.timeNotSetYet}
+                  </span>
+                  {canEditTime && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingTimeGameId(g.id);
+                        setEditingTimeValue(g.scheduledTime ?? '');
+                      }}
+                      className="cursor-pointer font-semibold text-sky-700 hover:underline"
+                    >
+                      ✏️ {t.games.editTimeBtn}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {g.status !== 'scheduled' && (
+            <p className="mt-0.5 text-[11px] text-stone-500">
+              {fmt(t.games.moveCount, { count: g.moves.length })}
+              {g.reviewRequested && (
+                <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.25 text-[10px] font-semibold text-amber-900">
+                  {t.games.reviewRequestedBadge}
+                </span>
+              )}
+            </p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/70 pt-2">
+          {canStartScheduled && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleStartScheduled(g)}
+              className="cursor-pointer rounded-md bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              ▶ {t.games.startMatchBtn}
+            </button>
+          )}
+          {canJoin && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleJoin(g)}
+              className="cursor-pointer rounded-md bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {t.games.joinBtn}
+            </button>
+          )}
+          {g.status !== 'scheduled' && (
+            <Link
+              to={`/academy/class/${classDoc.id}/game/${g.id}`}
+              className="rounded-md bg-stone-900 px-3 py-1 text-[11px] font-semibold text-white hover:bg-stone-800"
+            >
+              {t.games.enterBtn}
+            </Link>
+          )}
+          {canManage && g.sgf && onReviewInClassroom && (
+            <button
+              type="button"
+              onClick={() =>
+                onReviewInClassroom({
+                  id: g.id,
+                  title: `${g.blackName} vs ${g.whiteName ?? 'W'}${g.result ? ` (${g.result})` : ''}`,
+                  sgf: g.sgf!,
+                })
+              }
+              className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+            >
+              📺 {t.games.reviewOnLiveBoardBtn}
+            </button>
+          )}
+          {g.sgf && (
+            <button
+              type="button"
+              onClick={() =>
+                downloadSgfText(
+                  g.sgf!,
+                  `${g.blackName}_vs_${g.whiteName ?? 'W'}_${g.boardSize}x${g.boardSize}.sgf`
+                )
+              }
+              className="cursor-pointer rounded-md border border-stone-300 bg-white px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+            >
+              {t.games.downloadSgfBtn}
+            </button>
+          )}
+          {canCancel && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleCancel(g.id)}
+              className="ml-auto cursor-pointer text-[11px] font-semibold text-red-600 hover:underline"
+            >
+              {t.games.cancelBtn}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <section className="space-y-4 rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
+    <section className="space-y-5 rounded-2xl border border-stone-200 bg-white p-5 shadow-xs sm:p-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-stone-900">
-            ⚫⚪ {t.games.sectionTitle}
+            ⚔️ {t.games.sectionTitle}
           </h2>
           <p className="mt-0.5 text-xs text-stone-500">{t.games.subtitle}</p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowCreate((prev) => !prev)}
-          className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-stone-800"
-        >
-          {showCreate ? t.common.cancel : t.games.newGameBtn}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canManage && (
+            <button
+              type="button"
+              onClick={() =>
+                setFormMode((prev) =>
+                  prev === 'schedule' ? 'none' : 'schedule'
+                )
+              }
+              className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-stone-800"
+            >
+              {formMode === 'schedule'
+                ? t.common.cancel
+                : `🗓️ ${t.games.publishPairingsBtn}`}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() =>
+              setFormMode((prev) => (prev === 'open' ? 'none' : 'open'))
+            }
+            className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+          >
+            {formMode === 'open' ? t.common.cancel : t.games.newGameBtn}
+          </button>
+        </div>
       </div>
 
       {feedback && (
@@ -152,18 +532,96 @@ export function ClassGamesPanel({
           {feedback}
         </div>
       )}
+      {notice && (
+        <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-900">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="font-bold text-emerald-700 hover:underline"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
-      {showCreate && (
+      {/* TEACHER FORM: Publish Class Pairings with Unified Routine Time */}
+      {formMode === 'schedule' && canManage && (
         <form
-          onSubmit={handleCreateGame}
-          className="space-y-3 rounded-xl border border-stone-200 bg-stone-50 p-4"
+          onSubmit={handleCreateScheduledPair}
+          className="space-y-3.5 rounded-xl border border-sky-200 bg-sky-50/40 p-4"
         >
-          <h3 className="text-xs font-bold text-stone-900">
-            {t.games.createHeading}
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold text-stone-900">
+                🗓️ {t.games.scheduleHeading}
+              </h3>
+              <p className="text-[11px] text-stone-500">
+                {t.games.scheduleRoutineHint}
+              </p>
+            </div>
+            {enrolledStudents.length >= 2 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleAutoPairAll()}
+                className="cursor-pointer rounded-lg border border-sky-300 bg-white px-3 py-1.5 text-xs font-bold text-sky-900 hover:bg-sky-50 disabled:opacity-50"
+              >
+                ✨ {t.games.autoPairAllBtn}
+              </button>
+            )}
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                ● {t.games.blackPlayer}
+              </label>
+              <select
+                value={blackUid}
+                onChange={(e) => setBlackUid(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">{t.games.selectPlayerPlaceholder}</option>
+                {enrolledStudents.map((s) => (
+                  <option key={s.uid} value={s.uid}>
+                    {s.displayName} {s.rank ? `(${s.rank})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                ○ {t.games.whitePlayer}
+              </label>
+              <select
+                value={whiteUid}
+                onChange={(e) => setWhiteUid(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">{t.games.selectPlayerPlaceholder}</option>
+                {enrolledStudents.map((s) => (
+                  <option key={s.uid} value={s.uid}>
+                    {s.displayName} {s.rank ? `(${s.rank})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                🕒 {t.games.routineTimeLabel}
+              </label>
+              <input
+                type="text"
+                value={routineTime}
+                onChange={(e) => setRoutineTime(e.target.value)}
+                placeholder={t.games.routineTimePlaceholder}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+              />
+            </div>
+          </div>
 
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {/* Board Size: 9 / 13 / 19 */}
             <div>
               <label className="block text-[11px] font-semibold text-stone-700">
                 {t.games.boardSizeLabel}
@@ -185,8 +643,6 @@ export function ClassGamesPanel({
                 ))}
               </div>
             </div>
-
-            {/* Ruleset: Chinese vs Japanese/EGF */}
             <div>
               <label className="block text-[11px] font-semibold text-stone-700">
                 {t.games.rulesetLabel}
@@ -200,8 +656,6 @@ export function ClassGamesPanel({
                 <option value="japanese">{t.games.rulesets.japanese}</option>
               </select>
             </div>
-
-            {/* Handicap */}
             <div>
               <label className="block text-[11px] font-semibold text-stone-700">
                 {t.games.handicapLabel}
@@ -220,8 +674,99 @@ export function ClassGamesPanel({
                 ))}
               </select>
             </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {t.games.clockLabel}
+              </label>
+              <select
+                value={clockPreset}
+                onChange={(e) => setClockPreset(e.target.value as ClockPreset)}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                {(['none', 'fast', 'standard', 'long'] as const).map((k) => (
+                  <option key={k} value={k}>
+                    {t.games.clocks[k]}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
 
-            {/* Time Control */}
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={busy || !blackUid || !whiteUid}
+              className="cursor-pointer rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {t.games.publishSinglePairBtn}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* OPEN CHALLENGE FORM */}
+      {formMode === 'open' && (
+        <form
+          onSubmit={handleCreateOpenGame}
+          className="space-y-3 rounded-xl border border-stone-200 bg-stone-50 p-4"
+        >
+          <h3 className="text-xs font-bold text-stone-900">
+            {t.games.createHeading}
+          </h3>
+
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {t.games.boardSizeLabel}
+              </label>
+              <div className="mt-1 grid grid-cols-3 gap-1">
+                {BOARD_SIZES.map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => setBoardSize(sz)}
+                    className={`cursor-pointer rounded-lg py-1.5 text-xs font-bold ${
+                      boardSize === sz
+                        ? 'bg-stone-900 text-white'
+                        : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                    }`}
+                  >
+                    {sz}×{sz}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {t.games.rulesetLabel}
+              </label>
+              <select
+                value={ruleset}
+                onChange={(e) => setRuleset(e.target.value as GoRuleset)}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="chinese">{t.games.rulesets.chinese}</option>
+                <option value="japanese">{t.games.rulesets.japanese}</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {t.games.handicapLabel}
+              </label>
+              <select
+                value={handicap}
+                onChange={(e) => setHandicap(Number(e.target.value))}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+              >
+                {handicapOptions.map((h) => (
+                  <option key={h} value={h}>
+                    {h === 0
+                      ? t.games.handicapEven
+                      : fmt(t.games.handicapN, { n: h })}
+                  </option>
+                ))}
+              </select>
+            </div>
             <div>
               <label className="block text-[11px] font-semibold text-stone-700">
                 {t.games.clockLabel}
@@ -253,126 +798,32 @@ export function ClassGamesPanel({
       )}
 
       {games.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-stone-200 py-6 text-center text-xs text-stone-500">
+        <p className="rounded-xl border border-dashed border-stone-200 py-8 text-center text-xs text-stone-500">
           {t.games.emptyGames}
         </p>
       ) : (
-        <div className="grid gap-2.5 sm:grid-cols-2">
-          {games.slice(0, 12).map((g) => {
-            const canJoin = g.status === 'open' && g.blackUid !== profile.uid;
-            const canCancel =
-              g.status === 'open' && (g.blackUid === profile.uid || canManage);
-            const statusBadge =
-              g.status === 'open'
-                ? 'bg-amber-100 text-amber-900'
-                : g.status === 'active'
-                  ? 'bg-emerald-100 text-emerald-800'
-                  : g.status === 'scoring'
-                    ? 'bg-indigo-100 text-indigo-900'
-                    : 'bg-stone-200 text-stone-700';
-            const statusText =
-              g.status === 'open'
-                ? t.games.statusOpen
-                : g.status === 'active'
-                  ? t.games.statusActive
-                  : g.status === 'scoring'
-                    ? t.games.statusScoring
-                    : t.games.statusFinished;
-
-            return (
-              <div
-                key={g.id}
-                className="flex flex-col justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50/50 p-3.5 text-xs"
-              >
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${statusBadge}`}
-                      >
-                        {statusText}
-                      </span>
-                      <span className="rounded bg-stone-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-stone-800">
-                        {g.boardSize}×{g.boardSize}
-                      </span>
-                      <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-600 border border-stone-200">
-                        {(g.ruleset ?? 'chinese') === 'chinese'
-                          ? t.games.rulesetBadgeChinese
-                          : t.games.rulesetBadgeEuropean}{' '}
-                        · K{g.komi}
-                        {g.handicap >= 2 ? ` · H${g.handicap}` : ''}
-                      </span>
-                      {g.status === 'scoring' && g.scoring?.disputeRequested && (
-                        <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
-                          ⚠️ {t.games.disputeBadge}
-                        </span>
-                      )}
-                    </div>
-                    {g.result && (
-                      <span className="font-mono text-xs font-extrabold text-stone-900">
-                        {g.result}
-                      </span>
-                    )}
-                  </div>
-
-                  <p className="mt-2 font-semibold text-stone-900">
-                    ● {g.blackName} vs ○ {g.whiteName ?? t.games.waitingOpponent}
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-stone-500">
-                    {fmt(t.games.moveCount, { count: g.moves.length })}
-                    {g.reviewRequested && (
-                      <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.25 text-[10px] font-semibold text-amber-900">
-                        {t.games.reviewRequestedBadge}
-                      </span>
-                    )}
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/70 pt-2">
-                  {canJoin && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleJoin(g)}
-                      className="cursor-pointer rounded-md bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
-                    >
-                      {t.games.joinBtn}
-                    </button>
-                  )}
-                  <Link
-                    to={`/academy/class/${classDoc.id}/game/${g.id}`}
-                    className="rounded-md bg-stone-900 px-3 py-1 text-[11px] font-semibold text-white hover:bg-stone-800"
-                  >
-                    {t.games.enterBtn}
-                  </Link>
-                  {g.sgf && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        downloadSgfText(
-                          g.sgf!,
-                          `${g.blackName}_vs_${g.whiteName ?? 'W'}_${g.boardSize}x${g.boardSize}.sgf`
-                        )
-                      }
-                      className="cursor-pointer rounded-md border border-stone-300 bg-white px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
-                    >
-                      {t.games.downloadSgfBtn}
-                    </button>
-                  )}
-                  {canCancel && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleCancel(g.id)}
-                      className="ml-auto cursor-pointer text-[11px] font-semibold text-red-600 hover:underline"
-                    >
-                      {t.games.cancelBtn}
-                    </button>
-                  )}
-                </div>
+        <div className="space-y-5">
+          {upcomingGames.length > 0 && (
+            <div className="space-y-2.5">
+              <h3 className="text-xs font-bold uppercase tracking-wide text-stone-500">
+                {t.games.activeAndScheduledHeading} ({upcomingGames.length})
+              </h3>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {upcomingGames.map(renderGameCard)}
               </div>
-            );
-          })}
+            </div>
+          )}
+
+          {finishedGames.length > 0 && (
+            <div className="space-y-2.5">
+              <h3 className="text-xs font-bold uppercase tracking-wide text-stone-500">
+                {t.games.completedArchiveHeading} ({finishedGames.length})
+              </h3>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {finishedGames.slice(0, 12).map(renderGameCard)}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>

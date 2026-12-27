@@ -75,6 +75,8 @@ interface WarmupRunnerProps {
   mode: WarmupMode;
   durationSec: WarmupDurationSec;
   maxPlayerMoves?: WarmupMoveDepth;
+  /** When true, skips the pre-start card and jumps directly into the live puzzle board. */
+  autoStart?: boolean;
   studentUid: string;
   displayName: string;
   onComplete: (
@@ -89,12 +91,15 @@ export function WarmupRunner({
   mode,
   durationSec,
   maxPlayerMoves = 0,
+  autoStart = false,
   studentUid,
   displayName,
   onComplete,
 }: WarmupRunnerProps) {
   const { t } = useI18n();
-  const [phase, setPhase] = useState<'ready' | 'playing' | 'finished'>('ready');
+  const [phase, setPhase] = useState<'ready' | 'playing' | 'finished'>(
+    autoStart ? 'playing' : 'ready'
+  );
   const [currentIdx, setCurrentIdx] = useState(0);
   const [timeLeft, setTimeLeft] = useState<number>(durationSec);
   const [lives, setLives] = useState<number>(INITIAL_LIVES);
@@ -123,7 +128,7 @@ export function WarmupRunner({
     cleanFirstTryCount: 0,
     streakBest: 0,
     missedIds: new Set<string>(),
-    startedAtMs: 0,
+    startedAtMs: autoStart ? Date.now() : 0,
     finished: false,
   });
   const timerIdsRef = useRef<number[]>([]);

@@ -20,7 +20,15 @@ const BADGE_ORDER: readonly WarmupPrizeId[] = [
   'lightning',
 ];
 
-export function StudentGrowthCard({ uid }: { uid: string }) {
+export function StudentGrowthCard({
+  uid,
+  gamesPlayed,
+  gamesWon,
+}: {
+  uid: string;
+  gamesPlayed?: number;
+  gamesWon?: number;
+}) {
   const { t } = useI18n();
   const [progress, setProgress] = useState<AcademyProgressDoc>(emptyProgress);
 
@@ -42,13 +50,26 @@ export function StudentGrowthCard({ uid }: { uid: string }) {
         <h2 className="text-base font-bold text-stone-900">
           🏅 {t.growth.cardTitle}
         </h2>
-        <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-900">
-          ⭐ {progress.totalPoints} {t.growth.pointsUnit}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-900">
+            ⭐ {progress.classroomStars} {t.growth.classroomStarsUnit}
+          </span>
+          <span className="rounded-full bg-stone-900 px-3 py-1 text-xs font-extrabold text-white">
+            ✨ {progress.totalPoints} {t.growth.pointsUnit}
+          </span>
+        </div>
       </div>
 
       {/* Key Metrics */}
-      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3">
+          <p className="text-[11px] font-semibold text-amber-900">
+            ⭐ {t.growth.classroomStarsLabel}
+          </p>
+          <p className="mt-0.5 text-lg font-extrabold text-amber-900">
+            {progress.classroomStars}
+          </p>
+        </div>
         <div className="rounded-xl border border-stone-200 bg-white p-3">
           <p className="text-[11px] text-stone-500">{t.growth.recapsDone}</p>
           <p className="mt-0.5 text-lg font-extrabold text-stone-900">
@@ -68,9 +89,15 @@ export function StudentGrowthCard({ uid }: { uid: string }) {
           </p>
         </div>
         <div className="rounded-xl border border-stone-200 bg-white p-3">
-          <p className="text-[11px] text-stone-500">{t.growth.rushBest}</p>
+          <p className="text-[11px] text-stone-500">
+            {gamesPlayed !== undefined
+              ? t.growth.classGamesRecord
+              : t.growth.rushBest}
+          </p>
           <p className="mt-0.5 text-lg font-extrabold text-indigo-700">
-            {progress.stats.rushBestScore}
+            {gamesPlayed !== undefined
+              ? `${gamesWon ?? 0}W / ${gamesPlayed}`
+              : progress.stats.rushBestScore}
           </p>
         </div>
       </div>

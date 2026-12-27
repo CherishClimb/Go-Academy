@@ -26,6 +26,7 @@ import {
   resumeGameFromScoring,
   setGameReviewRequested,
   setScoringEstimateMode,
+  startScheduledGame,
   submitGameMove,
   subscribeToGame,
   teacherAdjudicateScore,
@@ -386,6 +387,32 @@ export function GameRoomPage() {
               className="cursor-pointer rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700"
             >
               {t.games.joinBtn}
+            </button>
+          )}
+        </div>
+      )}
+
+      {game.status === 'scheduled' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-200 bg-sky-50 px-5 py-3.5 text-sm text-sky-950">
+          <div>
+            <p className="font-bold">
+              🗓️ {t.games.statusScheduled}: ● {game.blackName} vs ○{' '}
+              {game.whiteName}
+            </p>
+            {game.scheduledTime && (
+              <p className="text-xs text-sky-800">🕒 {game.scheduledTime}</p>
+            )}
+          </div>
+          {(isParticipant || canManage) && (
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() =>
+                void runAction(() => startScheduledGame(game.id, profile.uid))
+              }
+              className="cursor-pointer rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+            >
+              ▶ {t.games.startMatchBtn}
             </button>
           )}
         </div>

@@ -28,6 +28,11 @@ export interface AwardRecord {
   awardedAtMs: number;
 }
 
+export interface ReviewScheduleItem {
+  nextDueMs: number;
+  intervalDays: number;
+}
+
 export interface AcademyProgressStats {
   recapsCompleted: number;
   practiceSolved: number;
@@ -37,11 +42,15 @@ export interface AcademyProgressStats {
 
 export interface AcademyProgressDoc {
   totalPoints: number;
+  /** Live classroom stars awarded directly by the teacher (e.g., 1-move poll / participation). */
+  classroomStars: number;
   badgeCounts: Partial<Record<WarmupPrizeId, number>>;
   recentAwards: AwardRecord[];
   awardedSessionIds: string[];
   vaultPuzzleIds: string[];
   masteredPuzzleIds: string[];
+  /** Lightweight Spaced Repetition schedule keyed by puzzleId. */
+  reviewSchedule: Record<string, ReviewScheduleItem>;
   stats: AcademyProgressStats;
   updatedAt: Timestamp | null;
 }
@@ -65,11 +74,13 @@ export const PRIZE_POINTS: Record<WarmupPrizeId, number> = {
 export function emptyProgress(): AcademyProgressDoc {
   return {
     totalPoints: 0,
+    classroomStars: 0,
     badgeCounts: {},
     recentAwards: [],
     awardedSessionIds: [],
     vaultPuzzleIds: [],
     masteredPuzzleIds: [],
+    reviewSchedule: {},
     stats: {
       recapsCompleted: 0,
       practiceSolved: 0,
@@ -114,8 +125,26 @@ function mapProgressDoc(data?: Record<string, unknown>): AcademyProgressDoc {
     if (Number.isFinite(val) && val > 0) badgeCounts[key] = Math.floor(val);
   }
 
+  const rawSchedule =
+    (data.reviewSchedule as Record<string, unknown> | undefined) ?? {};
+  const reviewSchedule: Record<string, ReviewScheduleItem> = {};
+  for (const [pid, rawVal] of Object.entries(rawSchedule)) {
+    if (rawVal && typeof rawVal === 'object') {
+      const item = rawVal as Record<string, unknown>;
+      const nextDueMs = Number(item.nextDueMs);
+      const intervalDays = Number(item.intervalDays);
+      if (Number.isFinite(nextDueMs) && Number.isFinite(intervalDays)) {
+        reviewSchedule[pid] = {
+          nextDueMs,
+          intervalDays: Math.max(1, Math.floor(intervalDays)),
+        };
+      }
+    }
+  }
+
   return {
     totalPoints: Math.max(0, Math.floor(Number(data.totalPoints) || 0)),
+    classroomStars: Math.max(0, Math.floor(Number(data.classroomStars) || 0)),
     badgeCounts,
     recentAwards: Array.isArray(data.recentAwards)
       ? (data.recentAwards as AwardRecord[])
@@ -129,6 +158,7 @@ function mapProgressDoc(data?: Record<string, unknown>): AcademyProgressDoc {
     masteredPuzzleIds: Array.isArray(data.masteredPuzzleIds)
       ? data.masteredPuzzleIds.filter((v): v is string => typeof v === 'string')
       : [],
+    reviewSchedule,
     stats: {
       recapsCompleted: Math.max(
         0,
@@ -256,6 +286,7 @@ export async function awardClassRecapSession(params: {
 
     batch.set(progressDocRef(entry.studentUid), {
       totalPoints: prev.totalPoints + earned,
+      classroomStars: prev.classroomStars,
       badgeCounts: nextBadges,
       recentAwards: [awardRecord, ...prev.recentAwards].slice(
         0,
@@ -267,6 +298,7 @@ export async function awardClassRecapSession(params: {
       ),
       vaultPuzzleIds: Array.from(vaultSet),
       masteredPuzzleIds: Array.from(masteredSet),
+      reviewSchedule: prev.reviewSchedule,
       stats: {
         ...prev.stats,
         recapsCompleted: prev.stats.recapsCompleted + 1,
@@ -282,10 +314,99 @@ export async function awardClassRecapSession(params: {
   return { awardedCount, skippedCount };
 }
 
+const SRS_STEPS_DAYS = [1, 3, 7, 14, 30] as const;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function nextSrsInterval(currentDays: number): number {
+  for (const step of SRS_STEPS_DAYS) {
+    if (step > currentDays) return step;
+  }
+  return SRS_STEPS_DAYS[SRS_STEPS_DAYS.length - 1];
+}
+
+/**
+ * Returns puzzle IDs from `candidateIds` that are due for spaced-repetition review today:
+ * prioritized by (1) Study Vault misses, (2) overdue scheduled reviews, (3) newly assigned unpracticed puzzles.
+ */
+export function getDueReviewPuzzleIds(
+  progress: AcademyProgressDoc,
+  candidateIds: readonly string[],
+  nowMs = Date.now()
+): string[] {
+  const vaultSet = new Set(progress.vaultPuzzleIds);
+  const masteredSet = new Set(progress.masteredPuzzleIds);
+
+  const dueVault: string[] = [];
+  const dueScheduled: string[] = [];
+  const unpracticed: string[] = [];
+
+  for (const id of candidateIds) {
+    if (vaultSet.has(id)) {
+      dueVault.push(id);
+      continue;
+    }
+    const sched = progress.reviewSchedule[id];
+    if (sched) {
+      if (sched.nextDueMs <= nowMs) {
+        dueScheduled.push(id);
+      }
+    } else if (!masteredSet.has(id)) {
+      unpracticed.push(id);
+    }
+  }
+
+  return [...dueVault, ...dueScheduled, ...unpracticed];
+}
+
+/**
+ * Teacher live classroom reward: awards +1 Classroom Star & +5 growth points
+ * directly to a student's growth profile.
+ */
+export async function awardClassroomStar(params: {
+  studentUid: string;
+  classId: string;
+  title: string;
+  actorUid: string;
+}): Promise<{ classroomStars: number; totalPoints: number }> {
+  const { studentUid, classId, title, actorUid } = params;
+  const prev = await getStudentProgress(studentUid);
+  const nowMs = Date.now();
+  const nextStars = prev.classroomStars + 1;
+  const nextPoints = prev.totalPoints + 5;
+
+  const awardRecord: AwardRecord = {
+    id: `star-${nowMs}-${studentUid}`,
+    classId,
+    title: title.trim() || 'Classroom Star',
+    prizes: [],
+    pointsEarned: 5,
+    awardedBy: actorUid,
+    awardedAtMs: nowMs,
+  };
+
+  await setDoc(progressDocRef(studentUid), {
+    totalPoints: nextPoints,
+    classroomStars: nextStars,
+    badgeCounts: prev.badgeCounts,
+    recentAwards: [awardRecord, ...prev.recentAwards].slice(
+      0,
+      MAX_RECENT_AWARDS
+    ),
+    awardedSessionIds: prev.awardedSessionIds,
+    vaultPuzzleIds: prev.vaultPuzzleIds,
+    masteredPuzzleIds: prev.masteredPuzzleIds,
+    reviewSchedule: prev.reviewSchedule,
+    stats: prev.stats,
+    updatedAt: serverTimestamp(),
+  });
+
+  return { classroomStars: nextStars, totalPoints: nextPoints };
+}
+
 /**
  * Records a single Practice or Study Vault puzzle outcome for a student.
- * - Miss -> adds puzzleId to vaultPuzzleIds[]
- * - Clean solve -> marks mastered; if clearing from Vault, removes from vault & grants +5 pts!
+ * - Miss -> adds puzzleId to vaultPuzzleIds[] & resets SRS interval to 1 day
+ * - Clean solve -> marks mastered, advances SRS interval (1->3->7->14->30d); if clearing from Vault, removes from vault & grants +5 pts!
  */
 export async function recordWorkbookPuzzleOutcome(params: {
   uid: string;
@@ -298,6 +419,8 @@ export async function recordWorkbookPuzzleOutcome(params: {
 
   const vaultSet = new Set(prev.vaultPuzzleIds);
   const masteredSet = new Set(prev.masteredPuzzleIds);
+  const nextSchedule = { ...prev.reviewSchedule };
+  const nowMs = Date.now();
   let pointsAdded = 0;
   let clearedFromVault = false;
   let nextPracticeSolved = prev.stats.practiceSolved;
@@ -315,19 +438,31 @@ export async function recordWorkbookPuzzleOutcome(params: {
       pointsAdded += 2;
     }
     masteredSet.add(puzzleId);
+    const prevInterval = nextSchedule[puzzleId]?.intervalDays ?? 0;
+    const nextInterval = nextSrsInterval(prevInterval);
+    nextSchedule[puzzleId] = {
+      intervalDays: nextInterval,
+      nextDueMs: nowMs + nextInterval * DAY_MS,
+    };
   } else {
     vaultSet.add(puzzleId);
     masteredSet.delete(puzzleId);
+    nextSchedule[puzzleId] = {
+      intervalDays: 1,
+      nextDueMs: nowMs + DAY_MS,
+    };
     void fromVault;
   }
 
   await setDoc(progressDocRef(uid), {
     totalPoints: prev.totalPoints + pointsAdded,
+    classroomStars: prev.classroomStars,
     badgeCounts: prev.badgeCounts,
     recentAwards: prev.recentAwards,
     awardedSessionIds: prev.awardedSessionIds,
     vaultPuzzleIds: Array.from(vaultSet),
     masteredPuzzleIds: Array.from(masteredSet),
+    reviewSchedule: nextSchedule,
     stats: {
       ...prev.stats,
       practiceSolved: nextPracticeSolved,
@@ -364,11 +499,13 @@ export async function recordWorkbookRushSession(params: {
 
   await setDoc(progressDocRef(uid), {
     totalPoints: prev.totalPoints + pointsAdded,
+    classroomStars: prev.classroomStars,
     badgeCounts: prev.badgeCounts,
     recentAwards: prev.recentAwards,
     awardedSessionIds: prev.awardedSessionIds,
     vaultPuzzleIds: Array.from(vaultSet),
     masteredPuzzleIds: Array.from(masteredSet),
+    reviewSchedule: prev.reviewSchedule,
     stats: {
       ...prev.stats,
       practiceSolved: prev.stats.practiceSolved + Math.max(0, solvedCount),
