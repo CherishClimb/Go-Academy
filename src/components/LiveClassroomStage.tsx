@@ -186,6 +186,8 @@ export function LiveClassroomStage({
     'auto'
   );
   const [loadedSgf, setLoadedSgf] = useState<LoadedSgfState | null>(null);
+  const [pushedPuzzle, setPushedPuzzle] = useState<PoolPuzzleDoc | null>(null);
+  const boardSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Teacher console controls
   const [consoleTab, setConsoleTab] = useState<'poll' | 'trial' | 'recap'>(
@@ -357,8 +359,9 @@ export function LiveClassroomStage({
     };
   }, [isTeacherView, selectedLecture]);
 
-  const currentPuzzle: PoolPuzzleDoc | null =
-    !loadedSgf && lecturePuzzles[puzzleIdx] ? lecturePuzzles[puzzleIdx] : null;
+  const currentPuzzle: PoolPuzzleDoc | null = loadedSgf
+    ? null
+    : (pushedPuzzle ?? lecturePuzzles[puzzleIdx] ?? null);
 
   const currentVariationRoots = useMemo(
     () => (currentPuzzle ? buildUnifiedMoveTree(currentPuzzle) : []),
@@ -478,6 +481,7 @@ export function LiveClassroomStage({
   // Teacher selects a lecture from dropdown and pushes puzzle #1 immediately
   const handleSelectLecture = async (lectureId: string) => {
     setLoadedSgf(null);
+    setPushedPuzzle(null);
     setSelectedLectureId(lectureId);
     setPuzzleIdx(0);
     setActiveTreePath([]);
@@ -501,6 +505,7 @@ export function LiveClassroomStage({
     const target = lecturePuzzles[nextIdx];
     if (!target) return;
     setLoadedSgf(null);
+    setPushedPuzzle(null);
     setPuzzleIdx(nextIdx);
     setActiveTreePath([]);
     await broadcastPuzzle(target, nextIdx, selectedLectureId || null);
@@ -612,15 +617,15 @@ export function LiveClassroomStage({
   const effectiveTeacherPlayColor: StoneColor =
     teacherStoneMode === 'auto' ? nextAutoColor : teacherStoneMode;
 
-  // Poll state & student picks aggregation
-  const isPollActive = Boolean(livePoll?.active);
+  // Poll state & student picks aggregation (only active while classroom is in 'poll' mode!)
+  const isPollActive = Boolean(livePoll?.active && classroom?.mode === 'poll');
   const myPollPick = useMemo(
     () => livePicks.find((p) => p.studentUid === profile.uid) ?? null,
     [livePicks, profile.uid]
   );
 
   const visibleBoardPicks = useMemo(() => {
-    if (!livePoll) return [];
+    if (!livePoll || classroom?.mode !== 'poll') return [];
     if (isTeacherView) {
       if (!isPollActive && livePicks.length === 0) return [];
       return aggregatePicksByPoint(livePicks);
@@ -631,21 +636,43 @@ export function LiveClassroomStage({
       return aggregatePicksByPoint(livePicks);
     }
     return myPollPick ? aggregatePicksByPoint([myPollPick]) : [];
-  }, [livePoll, isTeacherView, isPollActive, livePicks, myPollPick]);
+  }, [livePoll, classroom?.mode, isTeacherView, isPollActive, livePicks, myPollPick]);
 
   // Board click handler (unified for teacher and student!)
   const isMyTrialTurn = Boolean(
     !isTeacherView &&
       classroom &&
-      classroom.trialAllowedUid === profile.uid &&
-      !isPollActive
+      classroom.trialAllowedUid === profile.uid
   );
+
+  // When teacher grants this student trial permission, default their stone color to the board's side-to-play
+  useEffect(() => {
+    if (isMyTrialTurn && classroom) {
+      setStudentStoneColor(classroom.toPlay);
+    }
+  }, [isMyTrialTurn, classroom?.puzzleId, classroom?.toPlay]);
 
   const handleBoardPointAction = async (x: number, y: number) => {
     if (!classroom) return;
     setError(null);
 
-    // 1) Student clicking during an active 1-move poll
+    // 1) Student placing B or W stone while teacher granted trial sandbox permission
+    if (isMyTrialTurn) {
+      if (computedLiveBoard.stones.some((s) => s.x === x && s.y === y)) return;
+      try {
+        playStoneClick();
+        await appendTrialMove(classDoc.id, profile.uid, profile.displayName, {
+          x,
+          y,
+          color: studentStoneColor,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
+    // 2) Student clicking during an active 1-move poll
     if (!isTeacherView && isPollActive && livePoll) {
       if (computedLiveBoard.stones.some((s) => s.x === x && s.y === y)) return;
       try {
@@ -657,22 +684,6 @@ export function LiveClassroomStage({
           displayName: profile.displayName,
           x,
           y,
-        });
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-      return;
-    }
-
-    // 2) Student placing B or W stone while teacher granted trial sandbox permission
-    if (isMyTrialTurn) {
-      if (computedLiveBoard.stones.some((s) => s.x === x && s.y === y)) return;
-      try {
-        playStoneClick();
-        await appendTrialMove(classDoc.id, profile.uid, profile.displayName, {
-          x,
-          y,
-          color: studentStoneColor,
         });
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -693,6 +704,54 @@ export function LiveClassroomStage({
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
+    }
+  };
+
+  // Teacher grants student trial permission (auto-closes any lingering poll first!)
+  const handleGrantStudentTrial = async (
+    studentUid: string,
+    studentName: string
+  ) => {
+    setError(null);
+    try {
+      if (livePoll?.active) {
+        await closeLivePoll(classDoc.id);
+      }
+      await grantStudentTrial(
+        classDoc.id,
+        profile.uid,
+        studentUid,
+        studentName
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRevokeStudentTrial = async (resetBoard = true) => {
+    setError(null);
+    try {
+      await revokeStudentTrial(classDoc.id, profile.uid, resetBoard);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUndoTrialMove = async () => {
+    setError(null);
+    try {
+      await undoTrialMove(classDoc.id, profile.uid);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleResetTrialMoves = async () => {
+    setError(null);
+    try {
+      await resetTrialMoves(classDoc.id, profile.uid);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -874,27 +933,92 @@ export function LiveClassroomStage({
   }, [warmupResults, lecturePuzzles, warmupPuzzles]);
 
   // Push any missed puzzle directly onto the big live board for walkthrough
+  // (automatically ends active recap/poll so all students return to teacher's live board!)
   const handlePushMissedToBoard = async (puzzleId: string) => {
+    setBusy(true);
     setError(null);
-    const idxInLecture = lecturePuzzles.findIndex((p) => p.id === puzzleId);
-    if (idxInLecture >= 0) {
-      setLoadedSgf(null);
-      setPuzzleIdx(idxInLecture);
-      setActiveTreePath([]);
-      await broadcastPuzzle(
-        lecturePuzzles[idxInLecture],
-        idxInLecture,
-        selectedLectureId || null
-      );
-      setNotice(ls.pushedMistakeNotice);
-      return;
-    }
-    const fetched = await fetchPuzzlesByIds([puzzleId]);
-    if (fetched[0]) {
-      setLoadedSgf(null);
-      setActiveTreePath([]);
-      await broadcastPuzzle(fetched[0], 0, selectedLectureId || null);
-      setNotice(ls.pushedMistakeNotice);
+    try {
+      if (activeWarmup?.active) {
+        await stopClassWarmup(classDoc.id);
+      }
+      if (livePoll?.active) {
+        await closeLivePoll(classDoc.id);
+      }
+
+      const idxInLecture = lecturePuzzles.findIndex((p) => p.id === puzzleId);
+      if (idxInLecture >= 0) {
+        setLoadedSgf(null);
+        setPushedPuzzle(null);
+        setPuzzleIdx(idxInLecture);
+        setActiveTreePath([]);
+        await broadcastPuzzle(
+          lecturePuzzles[idxInLecture],
+          idxInLecture,
+          selectedLectureId || null
+        );
+        setNotice(ls.pushedMistakeNotice);
+        boardSectionRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'nearest',
+        });
+        return;
+      }
+
+      const fetched = await fetchPuzzlesByIds([puzzleId]);
+      if (fetched[0]) {
+        setLoadedSgf(null);
+        setPushedPuzzle(fetched[0]);
+        setActiveTreePath([]);
+        await broadcastPuzzle(fetched[0], 0, selectedLectureId || null);
+        setNotice(ls.pushedMistakeNotice);
+        boardSectionRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'nearest',
+        });
+        return;
+      }
+
+      // Fallback for uploaded inline warmup puzzles not stored in problemPool
+      const inlineMatch = warmupPuzzles.find((wp) => wp.id === puzzleId);
+      if (inlineMatch) {
+        setLoadedSgf(null);
+        setPushedPuzzle(null);
+        setActiveTreePath([]);
+        const pts: BoardPoint[] = inlineMatch.stones.map((s) => ({
+          x: s.x,
+          y: s.y,
+        }));
+        const crop =
+          zoomLocal && inlineMatch.boardSize > 9 && pts.length > 0
+            ? computeCropBounds(inlineMatch.boardSize, pts, 3)
+            : null;
+        await publishClassroomBoard({
+          classId: classDoc.id,
+          actorUid: profile.uid,
+          mode: 'lecture',
+          lectureId: selectedLectureId || null,
+          puzzleId: inlineMatch.id,
+          puzzleIndex: 0,
+          title: inlineMatch.title,
+          objective: inlineMatch.objective,
+          boardSize: inlineMatch.boardSize,
+          toPlay: inlineMatch.toPlay,
+          baseStones: inlineMatch.stones,
+          baseLastMove: null,
+          cropBounds: crop,
+          preserveHandRaises: classroom?.handRaises ?? [],
+          preserveLastStar: classroom?.lastStarAward ?? null,
+        });
+        setNotice(ls.pushedMistakeNotice);
+        boardSectionRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'nearest',
+        });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -956,8 +1080,9 @@ export function LiveClassroomStage({
   // STUDENT VIEW — Ultra-clean, zero clutter, automatic Class Recap takeover!
   // =========================================================================
   if (!isTeacherView) {
-    // Auto-enter Class Recap quiz with ZERO clicks when teacher launches it
-    if (activeWarmup?.active) {
+    // Auto-enter Class Recap quiz with ZERO clicks when teacher launches it,
+    // and automatically return to the teacher's live board as soon as teacher ends recap or pushes a board!
+    if (activeWarmup?.active && (!classroom || classroom.mode === 'recap')) {
       return (
         <div className="space-y-4">
           {error && (
@@ -1132,7 +1257,7 @@ export function LiveClassroomStage({
                   <button
                     type="button"
                     disabled={classroom.trialMoves.length === 0}
-                    onClick={() => void undoTrialMove(classDoc.id, profile.uid)}
+                    onClick={() => void handleUndoTrialMove()}
                     className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
                   >
                     ↩ {ls.undoMove}
@@ -1149,14 +1274,18 @@ export function LiveClassroomStage({
                 lastMove={computedLiveBoard.lastMove}
                 cropBounds={classroom.cropBounds}
                 rightMoves={
-                  livePoll?.revealToStudents ? livePoll.rightPoints : []
+                  classroom.mode === 'poll' && livePoll?.revealToStudents
+                    ? livePoll.rightPoints
+                    : []
                 }
                 studentPicks={visibleBoardPicks}
-                showPickNames={Boolean(livePoll?.revealToStudents)}
+                showPickNames={Boolean(
+                  classroom.mode === 'poll' && livePoll?.revealToStudents
+                )}
                 interactive={isPollActive || isMyTrialTurn}
                 activeTool="play"
                 playColor={
-                  isPollActive ? classroom.toPlay : studentStoneColor
+                  isMyTrialTurn ? studentStoneColor : classroom.toPlay
                 }
                 onPointAction={(x, y) => void handleBoardPointAction(x, y)}
                 ariaLabel={classroom.title || 'Live Go Board'}
@@ -1341,7 +1470,10 @@ export function LiveClassroomStage({
       {/* Main 2-Column Teaching Stage */}
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_350px] lg:items-start">
         {/* LEFT COLUMN: Big Synced Board + Compact Teacher-Only Variation Tree Below */}
-        <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
+        <div
+          ref={boardSectionRef}
+          className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs"
+        >
           {/* Board Header */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
@@ -1457,7 +1589,9 @@ export function LiveClassroomStage({
                 lastMove={computedLiveBoard.lastMove}
                 cropBounds={classroom.cropBounds}
                 rightMoves={
-                  livePoll?.revealToStudents ? livePoll.rightPoints : []
+                  classroom.mode === 'poll' && livePoll?.revealToStudents
+                    ? livePoll.rightPoints
+                    : []
                 }
                 studentPicks={visibleBoardPicks}
                 showPickNames={showPickNames}
@@ -1498,7 +1632,7 @@ export function LiveClassroomStage({
                 <button
                   type="button"
                   disabled={classroom.trialMoves.length === 0}
-                  onClick={() => void undoTrialMove(classDoc.id, profile.uid)}
+                  onClick={() => void handleUndoTrialMove()}
                   className="rounded-md border border-stone-200 bg-white px-2 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
                 >
                   ↩ {ls.undoMove}
@@ -1511,8 +1645,8 @@ export function LiveClassroomStage({
                   }
                   onClick={() =>
                     void (classroom.trialAllowedUid
-                      ? revokeStudentTrial(classDoc.id, profile.uid, true)
-                      : resetTrialMoves(classDoc.id, profile.uid))
+                      ? handleRevokeStudentTrial(true)
+                      : handleResetTrialMoves())
                   }
                   className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
                 >
@@ -1756,9 +1890,7 @@ export function LiveClassroomStage({
                     <div className="flex gap-2">
                       <button
                         type="button"
-                        onClick={() =>
-                          void revokeStudentTrial(classDoc.id, profile.uid, true)
-                        }
+                        onClick={() => void handleRevokeStudentTrial(true)}
                         className="flex-1 rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
                       >
                         ↺ {ls.endTrialAndResetBtn}
@@ -1801,9 +1933,7 @@ export function LiveClassroomStage({
                           <button
                             type="button"
                             onClick={() =>
-                              void grantStudentTrial(
-                                classDoc.id,
-                                profile.uid,
+                              void handleGrantStudentTrial(
                                 hand.uid,
                                 hand.displayName
                               )
@@ -1847,9 +1977,7 @@ export function LiveClassroomStage({
                             (s) => s.uid === selectedTrialStudentUid
                           );
                           if (target) {
-                            void grantStudentTrial(
-                              classDoc.id,
-                              profile.uid,
+                            void handleGrantStudentTrial(
                               target.uid,
                               target.displayName
                             );

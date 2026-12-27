@@ -216,7 +216,7 @@ service cloud.firestore {
       allow update: if docId == 'live' && (
         phase3Teacher(classId)
         || (
-          isEnrolledStudent(classId)
+          phase3Member(classId)
           && (
             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
               'handRaises', 'updatedBy', 'updatedAt'
