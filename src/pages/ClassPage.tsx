@@ -16,8 +16,11 @@ import {
   transferStudentBetweenClasses,
   updateClass,
 } from '../services/classService';
+import { revokeStudentTrial } from '../services/classroomService';
 import { subscribeToClassGames } from '../services/gameService';
 import { listLectures, type LectureDoc } from '../services/lectureService';
+import { closeLivePoll } from '../services/livePollService';
+import { stopClassWarmup } from '../services/warmupService';
 import type { ClassDoc, CurriculumTier, UserProfile } from '../types/models';
 import type { GameDoc } from '../types/phase3';
 
@@ -120,14 +123,16 @@ export function ClassPage() {
     };
   }, [profile]);
 
+  // Only subscribe to class games when viewing Games tab or Student Growth tab (saves Firestore reads!)
   useEffect(() => {
     if (!classId) return;
+    if (activeTab !== 'games' && (canManage || activeTab !== 'fourth')) return;
     return subscribeToClassGames(
       classId,
       (list) => setClassGames(list),
       () => {}
     );
-  }, [classId]);
+  }, [classId, activeTab, canManage]);
 
   const assignedLecturesKey = classDoc?.assignedLectureIds.join(',') ?? '';
 
@@ -231,6 +236,47 @@ export function ClassPage() {
   const transferDestinationClasses = manageableClasses.filter(
     (c) => c.id !== classDoc.id && !c.archived
   );
+
+  async function handleStartClass() {
+    if (!classDoc) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await updateClass(classDoc.id, { isLive: true });
+      setActiveTab('live');
+      notify(t.classPage.session.startedNotice);
+    } catch (err: unknown) {
+      notify(
+        `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to start class.'}`,
+        true
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleEndClass() {
+    if (!classDoc || !profile) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      // Gracefully end any active poll, recap, or trial before disconnecting realtime listeners
+      await Promise.allSettled([
+        closeLivePoll(classDoc.id),
+        stopClassWarmup(classDoc.id),
+        revokeStudentTrial(classDoc.id, profile.uid, true),
+      ]);
+      await updateClass(classDoc.id, { isLive: false });
+      notify(t.classPage.session.endedNotice);
+    } catch (err: unknown) {
+      notify(
+        `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to end class.'}`,
+        true
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleSaveClass(e: FormEvent) {
     e.preventDefault();
@@ -369,6 +415,16 @@ export function ClassPage() {
               <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[11px] font-semibold text-stone-700">
                 {tierLabel(classDoc.tier)}
               </span>
+              {classDoc.isLive ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+                  {t.classPage.session.liveBadge}
+                </span>
+              ) : (
+                <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] font-semibold text-stone-500">
+                  {t.classPage.session.offlineBadge}
+                </span>
+              )}
               {classDoc.archived && (
                 <span className="rounded-md bg-stone-200 px-2 py-0.5 text-[11px] font-semibold text-stone-600">
                   {t.classPage.archivedBadge}
@@ -381,6 +437,26 @@ export function ClassPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {canManage &&
+              (classDoc.isLive ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleEndClass()}
+                  className="cursor-pointer rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                >
+                  ⏹ {t.classPage.session.endClassBtn}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleStartClass()}
+                  className="cursor-pointer rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  🟢 {t.classPage.session.startClassBtn}
+                </button>
+              ))}
             {classDoc.zoomLink && (
               <a
                 href={classDoc.zoomLink}
@@ -445,18 +521,77 @@ export function ClassPage() {
         </div>
       )}
 
-      {/* TAB 1: LIVE CLASSROOM (Default) */}
-      {activeTab === 'live' && (
-        <LiveClassroomStage
-          classDoc={classDoc}
-          profile={profile}
-          isTeacherView={canManage}
-          lectures={lectures}
-          enrolledStudents={enrolledStudents}
-          incomingSgf={incomingSgf}
-          onClearIncomingSgf={() => setIncomingSgf(null)}
-        />
-      )}
+      {/* TAB 1: LIVE CLASSROOM (Only attaches realtime listeners while classDoc.isLive === true!) */}
+      {activeTab === 'live' &&
+        (classDoc.isLive ? (
+          <LiveClassroomStage
+            classDoc={classDoc}
+            profile={profile}
+            isTeacherView={canManage}
+            lectures={lectures}
+            enrolledStudents={enrolledStudents}
+            incomingSgf={incomingSgf}
+            onClearIncomingSgf={() => setIncomingSgf(null)}
+          />
+        ) : (
+          <section className="mx-auto max-w-2xl rounded-2xl border border-stone-200 bg-white px-6 py-12 text-center shadow-xs">
+            <p className="text-3xl">{canManage ? '🎓' : '☕'}</p>
+            <h2 className="mt-3 text-lg font-bold text-stone-900">
+              {canManage
+                ? t.classPage.session.teacherOfflineTitle
+                : t.classPage.session.studentOfflineTitle}
+            </h2>
+            <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-stone-500">
+              {canManage
+                ? t.classPage.session.teacherOfflineDesc
+                : t.classPage.session.studentOfflineDesc}
+            </p>
+
+            {canManage ? (
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleStartClass()}
+                  className="cursor-pointer rounded-xl bg-emerald-600 px-6 py-2.5 text-sm font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  🟢 {t.classPage.session.startClassBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('workbook')}
+                  className="cursor-pointer rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                >
+                  📘 {t.classPage.tabs.workbook}
+                </button>
+              </div>
+            ) : (
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('workbook')}
+                  className="cursor-pointer rounded-xl bg-stone-900 px-4 py-2.5 text-xs font-bold text-white hover:bg-stone-800"
+                >
+                  📘 {t.classPage.session.goWorkbookBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('games')}
+                  className="cursor-pointer rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-bold text-stone-800 hover:bg-stone-50"
+                >
+                  ⚔️ {t.classPage.session.goGamesBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('fourth')}
+                  className="cursor-pointer rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-bold text-stone-800 hover:bg-stone-50"
+                >
+                  🌟 {t.classPage.session.goGrowthBtn}
+                </button>
+              </div>
+            )}
+          </section>
+        ))}
 
       {/* TAB 2: PRACTICE WORKBOOK (SRS + Clean Solutions + IGS) */}
       {activeTab === 'workbook' && (
@@ -478,6 +613,9 @@ export function ClassPage() {
           enrolledStudents={enrolledStudents}
           onReviewInClassroom={(payload) => {
             setIncomingSgf(payload);
+            if (!classDoc.isLive) {
+              void updateClass(classDoc.id, { isLive: true });
+            }
             setActiveTab('live');
           }}
         />

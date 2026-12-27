@@ -764,9 +764,12 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
                       : t.academy.dashboard.noZoom}
                   </span>
                   <div className="flex items-center gap-2">
-                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
-                      ⚡ {t.classPage.warmup.sectionTitle}
-                    </span>
+                    {cls.isLive && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                        {t.classPage.session.liveBadge}
+                      </span>
+                    )}
                     <span className="font-semibold text-stone-800">
                       {t.academy.dashboard.openHub}
                     </span>

@@ -52,6 +52,7 @@ function mapClassDoc(id: string, data: Record<string, unknown>): ClassDoc {
     joinCode: typeof data.joinCode === 'string' && data.joinCode.trim()
       ? data.joinCode.trim()
       : undefined,
+    isLive: Boolean(data.isLive),
     archived: Boolean(data.archived),
     createdAt: (data.createdAt as ClassDoc['createdAt']) ?? null,
     updatedAt: (data.updatedAt as ClassDoc['updatedAt']) ?? null,
@@ -126,6 +127,7 @@ export async function createClass(input: CreateClassInput): Promise<string> {
     assignedLectureIds: [],
     zoomLink: input.zoomLink?.trim() ?? '',
     igsHomeworkNote: input.igsHomeworkNote?.trim() ?? '',
+    isLive: false,
     archived: false,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -162,6 +164,7 @@ export async function updateClass(
   if (input.assignedLectureIds !== undefined) {
     payload.assignedLectureIds = input.assignedLectureIds;
   }
+  if (input.isLive !== undefined) payload.isLive = input.isLive;
   if (input.archived !== undefined) payload.archived = input.archived;
 
   await updateDoc(doc(firestore, 'classes', classId), payload);

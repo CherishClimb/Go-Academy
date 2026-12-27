@@ -45,6 +45,8 @@ export interface ClassDoc {
   zoomLink: string;
   igsHomeworkNote: string;
   joinCode?: string;
+  /** True while teacher has started a live class session; false disconnects realtime board/poll/recap listeners to save DB quota. */
+  isLive: boolean;
   archived: boolean;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -67,5 +69,6 @@ export interface UpdateClassInput {
   igsHomeworkNote?: string;
   joinCode?: string;
   assignedLectureIds?: string[];
+  isLive?: boolean;
   archived?: boolean;
 }
