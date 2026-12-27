@@ -31,6 +31,7 @@ import {
 import { getNodePosition, type BoardNode, type GameMove } from '../lib/goEngine';
 import { parsePuzzlePack } from '../lib/packExport';
 import {
+  AI_HIGHLIGHTS,
   getPuzzleLevels,
   PUZZLE_LEVELS,
   PUZZLE_SOURCE_CATEGORIES,
@@ -71,6 +72,7 @@ import {
   fetchPuzzlesByIds,
   queryProblemPool,
   saveBatchToPool,
+  savePuzzleToPool,
   syncVariationsToPool,
   type PoolPuzzleDoc,
 } from '../services/poolService';
@@ -1940,6 +1942,78 @@ function ProblemPoolView({
   const [previewPath, setPreviewPath] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
 
+  // Inline tag editor state for the currently opened previewPuzzle
+  const [tagLevels, setTagLevels] = useState<PuzzleLevel[]>([]);
+  const [tagStage, setTagStage] = useState<PuzzleStage | ''>('');
+  const [tagTopics, setTagTopics] = useState<string[]>([]);
+  const [tagCustomTopic, setTagCustomTopic] = useState('');
+  const [tagHighlights, setTagHighlights] = useState<AiHighlight[]>([]);
+  const [tagSource, setTagSource] = useState<PuzzleSourceCategory | ''>('');
+  const [tagPlayersText, setTagPlayersText] = useState('');
+  const [tagEvent, setTagEvent] = useState('');
+  const [tagDate, setTagDate] = useState('');
+  const [tagObjective, setTagObjective] = useState('');
+  const [tagExplanation, setTagExplanation] = useState('');
+  const [savingTags, setSavingTags] = useState(false);
+
+  useEffect(() => {
+    if (!previewPuzzle) return;
+    setTagLevels(getPuzzleLevels(previewPuzzle));
+    setTagStage(previewPuzzle.stage ?? '');
+    setTagTopics(previewPuzzle.topic ? [...previewPuzzle.topic] : []);
+    setTagCustomTopic('');
+    setTagHighlights(
+      previewPuzzle.aiHighlight ? [...previewPuzzle.aiHighlight] : []
+    );
+    setTagSource(previewPuzzle.sourceCategory ?? '');
+    setTagPlayersText((previewPuzzle.playerTags ?? []).join(', '));
+    setTagEvent(previewPuzzle.gameEvent ?? '');
+    setTagDate(previewPuzzle.gameDate ?? '');
+    setTagObjective(previewPuzzle.objective ?? '');
+    setTagExplanation(previewPuzzle.explanation ?? '');
+  }, [previewPuzzle]);
+
+  async function handleSavePreviewTags() {
+    if (!previewPuzzle || !uid) return;
+    setSavingTags(true);
+    setFeedback(null);
+    try {
+      const players = tagPlayersText
+        .split(/[,，]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const primaryLevel = tagLevels[0];
+      const updated: PoolPuzzleDoc = {
+        ...previewPuzzle,
+        level: primaryLevel,
+        levels: tagLevels.length > 0 ? tagLevels : undefined,
+        stage: tagStage || undefined,
+        topic: tagTopics.length > 0 ? tagTopics : undefined,
+        aiHighlight: tagHighlights.length > 0 ? tagHighlights : undefined,
+        sourceCategory: tagSource || undefined,
+        playerTags: players.length > 0 ? players : undefined,
+        gameEvent: tagEvent.trim() || undefined,
+        gameDate: tagDate.trim() || undefined,
+        objective: tagObjective.trim(),
+        explanation: tagExplanation.trim() || undefined,
+      };
+      await savePuzzleToPool(updated, uid);
+      setPool((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item))
+      );
+      setPreviewPuzzle(updated);
+      setFeedback(
+        fmt(t.curriculum.pool.tagsSavedMsg, { puzzle: updated.title })
+      );
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to save tags.'}`
+      );
+    } finally {
+      setSavingTags(false);
+    }
+  }
+
   const fetchPool = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -2751,6 +2825,17 @@ function ProblemPoolView({
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      setPreviewPuzzle(p);
+                      setPreviewPath([]);
+                    }}
+                    title={t.curriculum.pool.editTagsBtn}
+                    className="cursor-pointer rounded border border-amber-300 bg-amber-50 px-1.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    🏷️
+                  </button>
+                  <button
+                    type="button"
                     disabled={busy}
                     onClick={() => void handleDeleteFromPool(p)}
                     title={t.common.delete}
@@ -2955,7 +3040,7 @@ function ProblemPoolView({
                     )}
                   </div>
 
-                  <div className="min-w-0">
+                  <div className="min-w-0 space-y-3">
                     <VariationTreeGraph
                       roots={tree}
                       boardSize={previewPuzzle.boardSize}
@@ -2963,6 +3048,241 @@ function ProblemPoolView({
                       onSelectPath={setPreviewPath}
                       compact
                     />
+
+                    {/* Inline Teacher Tagging Panel (Pool Accumulation & Organization) */}
+                    <div className="space-y-2.5 rounded-xl border border-stone-200 bg-stone-50/70 p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="font-bold text-stone-900">
+                          {t.curriculum.pool.editTagsBtn} · {t.author.tagging.panelHeading}
+                        </h4>
+                        <button
+                          type="button"
+                          disabled={savingTags}
+                          onClick={() => void handleSavePreviewTags()}
+                          className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                        >
+                          {t.curriculum.pool.saveTagsBtn}
+                        </button>
+                      </div>
+
+                      {/* Source Category */}
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="mr-1 text-[11px] font-semibold text-stone-500">
+                          {t.author.tagging.sourceCategoryLabel}:
+                        </span>
+                        {PUZZLE_SOURCE_CATEGORIES.map((src) => (
+                          <button
+                            key={src}
+                            type="button"
+                            onClick={() =>
+                              setTagSource((prev) => (prev === src ? '' : src))
+                            }
+                            className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                              tagSource === src
+                                ? 'bg-stone-900 text-white'
+                                : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                            }`}
+                          >
+                            {t.author.tagging.sourceCategories[src]}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Levels (multi-select) */}
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="mr-1 text-[11px] font-semibold text-stone-500">
+                          {t.author.tagging.levelLabel}:
+                        </span>
+                        {PUZZLE_LEVELS.map((lvl) => {
+                          const on = tagLevels.includes(lvl);
+                          return (
+                            <button
+                              key={lvl}
+                              type="button"
+                              onClick={() =>
+                                setTagLevels((prev) =>
+                                  prev.includes(lvl)
+                                    ? prev.filter((x) => x !== lvl)
+                                    : [...prev, lvl]
+                                )
+                              }
+                              className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                on
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                              }`}
+                            >
+                              {t.common.puzzleLevels[lvl]}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Stage + Highlight */}
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="mr-1 text-[11px] font-semibold text-stone-500">
+                          {t.author.tagging.stageLabel}:
+                        </span>
+                        {PUZZLE_STAGES.map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() =>
+                              setTagStage((prev) => (prev === st ? '' : st))
+                            }
+                            className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                              tagStage === st
+                                ? 'bg-stone-900 text-white'
+                                : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                            }`}
+                          >
+                            {t.author.tagging.stages[st]}
+                          </button>
+                        ))}
+                        <span className="mx-1 text-stone-300">|</span>
+                        {AI_HIGHLIGHTS.map((h) => {
+                          const on = tagHighlights.includes(h);
+                          return (
+                            <button
+                              key={h}
+                              type="button"
+                              onClick={() =>
+                                setTagHighlights((prev) =>
+                                  prev.includes(h)
+                                    ? prev.filter((x) => x !== h)
+                                    : [...prev, h]
+                                )
+                              }
+                              className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                on
+                                  ? h === '妙手'
+                                    ? 'bg-emerald-600 text-white'
+                                    : h === '恶手'
+                                      ? 'bg-rose-600 text-white'
+                                      : 'bg-amber-600 text-white'
+                                  : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                              }`}
+                            >
+                              {t.author.tagging.highlights[h]}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Topics (multi-select + custom) */}
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="mr-1 text-[11px] font-semibold text-stone-500">
+                            {t.author.tagging.topicLabel}:
+                          </span>
+                          {PUZZLE_TOPICS.map((tp) => {
+                            const on = tagTopics.includes(tp);
+                            return (
+                              <button
+                                key={tp}
+                                type="button"
+                                onClick={() =>
+                                  setTagTopics((prev) =>
+                                    prev.includes(tp)
+                                      ? prev.filter((x) => x !== tp)
+                                      : [...prev, tp]
+                                  )
+                                }
+                                className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                  on
+                                    ? 'bg-amber-500 text-white'
+                                    : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                                }`}
+                              >
+                                {t.author.tagging.topics[tp]}
+                              </button>
+                            );
+                          })}
+                          {tagTopics
+                            .filter((tp) => !isDefaultTopic(tp))
+                            .map((custom) => (
+                              <button
+                                key={custom}
+                                type="button"
+                                onClick={() =>
+                                  setTagTopics((prev) =>
+                                    prev.filter((x) => x !== custom)
+                                  )
+                                }
+                                className="cursor-pointer rounded-full bg-amber-600 px-2 py-0.5 text-[11px] font-semibold text-white"
+                              >
+                                {custom} ×
+                              </button>
+                            ))}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            value={tagCustomTopic}
+                            onChange={(e) => setTagCustomTopic(e.target.value)}
+                            placeholder={t.author.tagging.customTopicPlaceholder}
+                            className="min-w-0 flex-1 rounded border border-stone-300 bg-white px-2 py-1 text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const clean = tagCustomTopic.trim();
+                              if (!clean) return;
+                              setTagTopics((prev) =>
+                                prev.includes(clean) ? prev : [...prev, clean]
+                              );
+                              setTagCustomTopic('');
+                            }}
+                            className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                          >
+                            {t.author.tagging.addCustomBtn}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Players / Event / Date / Objective / Explanation */}
+                      <div className="grid gap-1.5 sm:grid-cols-2">
+                        <input
+                          type="text"
+                          value={tagPlayersText}
+                          onChange={(e) => setTagPlayersText(e.target.value)}
+                          placeholder={t.author.tagging.playerTagsPlaceholder}
+                          className="rounded border border-stone-300 bg-white px-2 py-1 text-[11px]"
+                        />
+                        <input
+                          type="text"
+                          value={tagObjective}
+                          onChange={(e) => setTagObjective(e.target.value)}
+                          placeholder={
+                            t.author.tagging.studio.objectiveCustomPlaceholder
+                          }
+                          className="rounded border border-stone-300 bg-white px-2 py-1 text-[11px]"
+                        />
+                        <input
+                          type="text"
+                          value={tagEvent}
+                          onChange={(e) => setTagEvent(e.target.value)}
+                          placeholder={t.author.tagging.gameEventPlaceholder}
+                          className="rounded border border-stone-300 bg-white px-2 py-1 text-[11px]"
+                        />
+                        <input
+                          type="text"
+                          value={tagDate}
+                          onChange={(e) => setTagDate(e.target.value)}
+                          placeholder={t.author.tagging.gameDatePlaceholder}
+                          className="rounded border border-stone-300 bg-white px-2 py-1 text-[11px]"
+                        />
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={tagExplanation}
+                        onChange={(e) => setTagExplanation(e.target.value)}
+                        placeholder={
+                          t.author.tagging.studio.explanationPlaceholder
+                        }
+                        className="w-full rounded border border-stone-300 bg-white px-2 py-1 text-[11px]"
+                      />
+                    </div>
                   </div>
                 </div>
               );

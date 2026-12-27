@@ -833,6 +833,7 @@ export function LiveClassroomStage({
 
       const gameSlug = (loadedSgf.gameId || 'sgf').slice(0, 12);
       const savedIdsByMove = new Map<number, string>();
+      const savedPoolDocs: PoolPuzzleDoc[] = [];
 
       for (const m of targets) {
         const kindLabel =
@@ -858,7 +859,27 @@ export function LiveClassroomStage({
         const poolId = await savePuzzleToPool(cleanPuzzle, profile.uid);
         await addPuzzleToLecture(targetLectureId, poolId);
         savedIdsByMove.set(m.moveNumber, poolId);
+        savedPoolDocs.push({
+          ...cleanPuzzle,
+          id: poolId,
+          commercialUse: true,
+          createdBy: profile.uid,
+          updatedBy: profile.uid,
+          createdAt: null,
+          updatedAt: null,
+        });
       }
+
+      // Immediately make these saved puzzles available in the Class Recap tab!
+      if (!selectedLectureId) {
+        setSelectedLectureId(targetLectureId);
+      }
+      setLecturePuzzles((prev) => {
+        const byId = new Map<string, PoolPuzzleDoc>();
+        for (const p of prev) byId.set(p.id, p);
+        for (const p of savedPoolDocs) byId.set(p.id, p);
+        return Array.from(byId.values());
+      });
 
       const updatedMoments = sgfKeyMoments.map((m) =>
         savedIdsByMove.has(m.moveNumber)

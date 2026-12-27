@@ -6,7 +6,7 @@ import {
 } from './AuthorGoBoard';
 import { VariationTreeGraph } from './VariationTreeGraph';
 import { WarmupRunner } from './WarmupRunner';
-import { fmt, useI18n } from '../context/LanguageContext';
+import { useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
 import type { GameMove } from '../lib/goEngine';
 import {
@@ -18,7 +18,6 @@ import { buildUnifiedMoveTree, resolveTreePath } from '../lib/variationTree';
 import {
   fromAcademyPuzzle,
   type WarmupMoveNode,
-  type WarmupResultEntry,
 } from '../lib/warmupAdapter';
 import {
   assignLectureToClass,
@@ -74,9 +73,7 @@ export function CleanClassWorkbook({
     []
   );
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<CleanWorkbookTab>(
-    initialLectureId ? 'lectures' : 'review'
-  );
+  const [tab, setTab] = useState<CleanWorkbookTab>('lectures');
   const [lectureFilter, setLectureFilter] = useState<string>(
     initialLectureId ?? 'all'
   );
@@ -95,8 +92,6 @@ export function CleanClassWorkbook({
   const [solutionPath, setSolutionPath] = useState<number[]>([]);
   const [zoomLocal, setZoomLocal] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [rushKey, setRushKey] = useState(0);
-  const [rushSummary, setRushSummary] = useState<string | null>(null);
   const replyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -374,23 +369,6 @@ export function CleanClassWorkbook({
     }, 320);
   };
 
-  const handleRushComplete = async (res: WarmupResultEntry) => {
-    setRushSummary(
-      fmt(cw.rushFinishedMsg, {
-        solved: res.solvedCount,
-        accuracy: res.accuracyPct,
-      })
-    );
-    if (!isTeacherView) {
-      await recordWorkbookRushSession({
-        uid: profile.uid,
-        solvedCount: res.solvedCount,
-        cleanFirstTryCount: res.cleanFirstTryCount,
-        missedPuzzleIds: res.missedPuzzleIds,
-      });
-    }
-  };
-
   useEffect(() => {
     if (initialLectureId) {
       setTab('lectures');
@@ -426,6 +404,16 @@ export function CleanClassWorkbook({
     [assignedPuzzles]
   );
 
+  const selectedLessonDoc = useMemo(
+    () =>
+      lectureFilter !== 'all'
+        ? assignedLectures.find((l) => l.id === lectureFilter) ?? null
+        : assignedLectures.length === 1
+          ? assignedLectures[0]
+          : null,
+    [assignedLectures, lectureFilter]
+  );
+
   const activeSolutionNode = useMemo(
     () =>
       solutionPath.length > 0
@@ -434,9 +422,54 @@ export function CleanClassWorkbook({
     [variationRoots, solutionPath]
   );
 
+  // Suppress unused helper warnings while standalone SRS/Rush drills remain cleanly tucked away
+  void dueReviewPuzzles;
+  void rushPuzzles;
+  void setTab;
+  void tab;
+  void WarmupRunner;
+  void recordWorkbookRushSession;
+
   return (
     <div className="space-y-4">
-      {/* Teacher Compact Workbook Assignment Bar */}
+      {/* Primary After-Class Homework Card: Guojuan Internet Go School */}
+      <div className="rounded-2xl border-2 border-indigo-200/90 bg-gradient-to-r from-indigo-50/80 via-white to-amber-50/40 p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="max-w-2xl">
+            <h2 className="text-sm font-extrabold text-indigo-950">
+              🌐 {cw.igsSectionTitle}
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-stone-600">
+              {classDoc.igsHomeworkNote.trim() || cw.igsDefaultSubtitle}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {igsLinks.map((lec) =>
+              lec.igsHomeworkUrl.trim() ? (
+                <a
+                  key={lec.id}
+                  href={lec.igsHomeworkUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:bg-indigo-700"
+                >
+                  {lec.title} ↗
+                </a>
+              ) : null
+            )}
+            <a
+              href="https://internetgoschool.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-xl border border-indigo-300 bg-white px-3.5 py-2 text-xs font-bold text-indigo-900 hover:bg-indigo-50"
+            >
+              {cw.igsOpenSiteBtn}
+            </a>
+          </div>
+        </div>
+      </div>
+
+      {/* Teacher Compact Lesson Release Bar */}
       {isTeacherView && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200 bg-white px-4 py-3 shadow-xs">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -454,7 +487,7 @@ export function CleanClassWorkbook({
                   onClick={() =>
                     void unassignLectureFromClass(classDoc.id, lec.id)
                   }
-                  className="ml-0.5 text-stone-400 hover:text-rose-600"
+                  className="ml-0.5 cursor-pointer text-stone-400 hover:text-rose-600"
                   title={t.common.cancel}
                 >
                   ×
@@ -480,7 +513,7 @@ export function CleanClassWorkbook({
                 type="button"
                 disabled={!addLectureId || busy}
                 onClick={() => void handleAssignLecture()}
-                className="rounded-lg bg-stone-900 px-3 py-1 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
+                className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
               >
                 + {cw.addLectureBtn}
               </button>
@@ -489,120 +522,68 @@ export function CleanClassWorkbook({
         </div>
       )}
 
-      {/* Clean 3-Pill Navigation Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white px-4 py-3 shadow-xs">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setTab('review')}
-            className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition ${
-              tab === 'review'
-                ? 'bg-stone-900 text-white'
-                : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
-            }`}
-          >
-            🔁 {cw.tabTodayReview} ({dueReviewPuzzles.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('lectures')}
-            className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition ${
-              tab === 'lectures'
-                ? 'bg-stone-900 text-white'
-                : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
-            }`}
-          >
-            📘 {cw.tabLecturePractice} ({assignedPuzzles.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('rush')}
-            className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition ${
-              tab === 'rush'
-                ? 'bg-amber-500 text-white'
-                : 'bg-amber-50 text-amber-900 hover:bg-amber-100'
-            }`}
-          >
-            ⚡ {cw.tabRush}
-          </button>
+      {/* Clean Lesson Summary Selector Bar (Practice / Rush Drills Hidden) */}
+      <div className="space-y-2.5 rounded-2xl border border-stone-200 bg-white px-4 py-3.5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-extrabold text-stone-900">
+            📚 {cw.lessonSummaryHeading} ({assignedPuzzles.length})
+          </h3>
         </div>
-
-        {tab === 'lectures' && assignedLectures.length > 1 && (
-          <select
-            value={lectureFilter}
-            onChange={(e) => setLectureFilter(e.target.value)}
-            className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-medium text-stone-700"
-          >
-            <option value="all">{cw.allAssignedLectures}</option>
+        {assignedLectures.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setLectureFilter('all')}
+              className={`cursor-pointer rounded-full px-3 py-1 text-xs font-bold transition ${
+                lectureFilter === 'all'
+                  ? 'bg-stone-900 text-white'
+                  : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+              }`}
+            >
+              {cw.allAssignedLectures} ({assignedPuzzles.length})
+            </button>
             {assignedLectures.map((l) => (
-              <option key={l.id} value={l.id}>
+              <button
+                key={l.id}
+                type="button"
+                onClick={() => setLectureFilter(l.id)}
+                className={`cursor-pointer rounded-full px-3 py-1 text-xs font-bold transition ${
+                  lectureFilter === l.id
+                    ? 'bg-stone-900 text-white'
+                    : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+                }`}
+              >
                 {l.title} ({l.puzzleIds.length})
-              </option>
+              </button>
             ))}
-          </select>
+          </div>
+        )}
+        {selectedLessonDoc?.teacherNotes.trim() && (
+          <div className="rounded-xl border border-amber-200/80 bg-amber-50/60 px-3.5 py-2.5 text-xs text-stone-700">
+            <p className="font-bold text-amber-950">
+              📝 {cw.teacherNotesLabel} · {selectedLessonDoc.title}
+            </p>
+            <p className="mt-1 whitespace-pre-line leading-relaxed">
+              {selectedLessonDoc.teacherNotes}
+            </p>
+          </div>
         )}
       </div>
 
-      {/* Main Content */}
+      {/* Main Lesson Summary Board Content */}
       {loading ? (
         <div className="rounded-2xl border border-stone-200 bg-white py-12 text-center text-sm text-stone-500">
           {t.common.loading}
         </div>
-      ) : tab === 'rush' ? (
-        <div className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
-          {rushPuzzles.length === 0 ? (
-            <p className="py-10 text-center text-sm text-stone-500">
-              {cw.emptyWorkbook}
-            </p>
-          ) : (
-            <div className="space-y-3">
-              {rushSummary && (
-                <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900">
-                  <span>{rushSummary}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRushSummary(null);
-                      setRushKey((k) => k + 1);
-                    }}
-                    className="rounded-md bg-emerald-600 px-2.5 py-1 text-white hover:bg-emerald-700"
-                  >
-                    {cw.playAgainBtn}
-                  </button>
-                </div>
-              )}
-              <WarmupRunner
-                key={rushKey}
-                title={cw.tabRush}
-                puzzles={rushPuzzles}
-                mode="rush"
-                durationSec={180}
-                maxPlayerMoves={2}
-                studentUid={profile.uid}
-                displayName={profile.displayName}
-                onComplete={(res) => void handleRushComplete(res)}
-              />
-            </div>
-          )}
-        </div>
       ) : !currentPoolPuzzle ? (
         <div className="rounded-2xl border border-dashed border-stone-300 bg-white px-6 py-14 text-center shadow-xs">
-          <p className="text-2xl">🎉</p>
+          <p className="text-2xl">📘</p>
           <p className="mt-2 text-base font-bold text-stone-900">
-            {tab === 'review' ? cw.allReviewedTodayTitle : cw.emptyWorkbook}
+            {cw.emptyWorkbook}
           </p>
           <p className="mt-1 text-xs text-stone-500">
-            {tab === 'review' ? cw.allReviewedTodayDesc : cw.emptyWorkbookHint}
+            {cw.emptyWorkbookHint}
           </p>
-          {tab === 'review' && assignedPuzzles.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setTab('lectures')}
-              className="mt-4 rounded-full bg-stone-900 px-4 py-2 text-xs font-bold text-white hover:bg-stone-800"
-            >
-              {cw.browseAllBtn}
-            </button>
-          )}
         </div>
       ) : (
         /* Ultra-Clean Focused Puzzle Board + Clean Solution/Variation Toggle */
@@ -775,39 +756,6 @@ export function CleanClassWorkbook({
               />
             </div>
           )}
-        </div>
-      )}
-
-      {/* Seamless Internet Go School (IGS) Spaced-Repetition Homework Strip */}
-      {(classDoc.igsHomeworkNote.trim() || igsLinks.length > 0) && (
-        <div className="rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/60 via-white to-stone-50 p-4 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-xs font-bold text-indigo-950">
-                🧠 {cw.igsSectionTitle}
-              </h3>
-              <p className="mt-0.5 text-xs text-stone-600">
-                {classDoc.igsHomeworkNote.trim() || cw.igsDefaultSubtitle}
-              </p>
-            </div>
-            {igsLinks.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {igsLinks.map((lec) =>
-                  lec.igsHomeworkUrl.trim() ? (
-                    <a
-                      key={lec.id}
-                      href={lec.igsHomeworkUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
-                    >
-                      {lec.title} ↗
-                    </a>
-                  ) : null
-                )}
-              </div>
-            )}
-          </div>
         </div>
       )}
     </div>
