@@ -26,7 +26,7 @@ export async function classAccess(transaction: Transaction, classId: string, act
   if (profile.status !== 'active') throw new Error('Active account required.');
   const teacher = profile.role === 'admin'
     || (profile.role === 'teacher' && classroom.teacherId === actorUid);
-  const student = profile.role === 'student' && classroom.studentIds.includes(actorUid);
+  const student = classroom.studentIds.includes(actorUid);
   if (!teacher && !student) throw new Error('Class access denied.');
   return { teacher, student, classroom };
 }

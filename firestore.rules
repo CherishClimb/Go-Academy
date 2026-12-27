@@ -354,9 +354,10 @@ service cloud.firestore {
     }
 
     function validNewMove(move, before) {
-      return move is map && move.color == before.toPlay
-        && ((move.type == 'pass' && move.keys().hasOnly(['type', 'color']))
-          || (move.type == 'play' && move.keys().hasOnly(['type', 'color', 'x', 'y'])
+      return move is map
+        && move.get('color', '') == before.toPlay
+        && ((move.get('type', '') == 'pass' && move.keys().hasOnly(['type', 'color']))
+          || (move.get('type', '') == 'play' && move.keys().hasOnly(['type', 'color', 'x', 'y'])
             && move.x is int && move.y is int
             && move.x >= 0 && move.y >= 0 && move.x < before.boardSize && move.y < before.boardSize));
     }
@@ -385,13 +386,13 @@ service cloud.firestore {
         && gameParticipant(before)
         && (
           (after.status == before.status
-            && (after.endRequestedBy == null
-              || after.endRequestedBy == (request.auth.uid == before.blackUid ? 'B' : 'W'))
-            && after.diff(before).affectedKeys().hasOnly(['endRequestedBy', 'version', 'updatedAt']))
+            && after.diff(before).affectedKeys().hasOnly(['endRequestedBy', 'version', 'updatedAt'])
+            && (after.get('endRequestedBy', null) == null
+              || after.get('endRequestedBy', null) == (request.auth.uid == before.blackUid ? 'B' : 'W')))
           || (after.status == 'finished'
-            && ('endRequestedBy' in before) && before.endRequestedBy in ['B', 'W']
-            && request.auth.uid == (before.endRequestedBy == 'B' ? before.whiteUid : before.blackUid)
-            && after.endRequestedBy == null
+            && before.get('endRequestedBy', null) in ['B', 'W']
+            && request.auth.uid == (before.get('endRequestedBy', null) == 'B' ? before.whiteUid : before.blackUid)
+            && after.get('endRequestedBy', null) == null
             && after.result == 'Pending'
             && after.reviewRequested == true
             && after.sgf is string && after.finishedAt == request.time
@@ -475,7 +476,8 @@ service cloud.firestore {
             && request.resource.data.whiteName is string && request.resource.data.whiteName.size() > 0)
         );
       allow update: if validGame(request.resource.data, gameId)
-        && phase3Member(resource.data.classId)
+        && isActive()
+        && (gameParticipant(resource.data) || phase3Member(resource.data.classId))
         && request.resource.data.classId == resource.data.classId
         && request.resource.data.boardSize == resource.data.boardSize
         && request.resource.data.handicap == resource.data.handicap
@@ -484,16 +486,16 @@ service cloud.firestore {
         && request.resource.data.blackName == resource.data.blackName
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.version == resource.data.version + 1
-        && (cancelGame(resource.data, request.resource.data)
-          || scheduledGameUpdate(resource.data, request.resource.data)
-          || joinGame(resource.data, request.resource.data)
+        && (playGame(resource.data, request.resource.data)
           || endGameMutual(resource.data, request.resource.data)
-          || resignGame(resource.data, request.resource.data)
           || scoringPhaseUpdate(resource.data, request.resource.data)
           || teacherAdjudicateGame(resource.data, request.resource.data)
+          || resignGame(resource.data, request.resource.data)
           || timeoutGame(resource.data, request.resource.data)
-          || reviewGame(resource.data, request.resource.data)
-          || playGame(resource.data, request.resource.data));
+          || scheduledGameUpdate(resource.data, request.resource.data)
+          || joinGame(resource.data, request.resource.data)
+          || cancelGame(resource.data, request.resource.data)
+          || reviewGame(resource.data, request.resource.data));
       allow delete: if isAdmin();
     }
 
