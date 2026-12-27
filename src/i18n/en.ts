@@ -140,6 +140,12 @@ export const en = {
         'New accounts start as pending student until approved by a teacher or admin.',
       authFailed: 'Authentication failed.',
       googleFailed: 'Google sign-in failed.',
+      forgotPasswordLink: 'Forgot password?',
+      resetHeading: 'Reset your password',
+      resetDesc: 'Enter your account email and we will send you a password reset link.',
+      resetButton: 'Send Reset Link',
+      resetSentMsg: 'Password reset email sent to {email}. Check your inbox (and spam folder) to set a new password.',
+      backToLoginBtn: '← Back to Log In',
     },
     dashboard: {
       signedInAs: 'Signed in as',

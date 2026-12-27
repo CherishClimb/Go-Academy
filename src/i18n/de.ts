@@ -143,6 +143,12 @@ export const de: TranslationDict = {
         'Neue Konten starten als ausstehender Schüler bis zur Freigabe durch Lehrer oder Admin.',
       authFailed: 'Anmeldung fehlgeschlagen.',
       googleFailed: 'Google-Anmeldung fehlgeschlagen.',
+      forgotPasswordLink: 'Passwort vergessen?',
+      resetHeading: 'Passwort zurücksetzen',
+      resetDesc: 'Gib deine E-Mail-Adresse ein — wir senden dir einen Link zum Zurücksetzen.',
+      resetButton: 'Reset-Link senden',
+      resetSentMsg: 'E-Mail zum Zurücksetzen wurde an {email} gesendet. Bitte prüfe Posteingang und Spam-Ordner.',
+      backToLoginBtn: '← Zurück zur Anmeldung',
     },
     dashboard: {
       signedInAs: 'Angemeldet als',

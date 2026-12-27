@@ -1,7 +1,10 @@
 import {
   createUserWithEmailAndPassword,
+  getRedirectResult,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User,
@@ -92,11 +95,53 @@ export async function signInWithEmail(
   return cred.user;
 }
 
-export async function signInWithGoogle(): Promise<User> {
+export async function sendPasswordReset(email: string): Promise<void> {
   const { auth } = requireFirebase();
-  const cred = await signInWithPopup(auth, googleProvider);
-  await ensureUserProfile(cred.user);
-  return cred.user;
+  const cleanEmail = email.trim();
+  if (!cleanEmail) {
+    throw new Error('Please enter your email address first.');
+  }
+  await sendPasswordResetEmail(auth, cleanEmail);
+}
+
+export async function signInWithGoogle(): Promise<User | null> {
+  const { auth } = requireFirebase();
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    await ensureUserProfile(cred.user);
+    return cred.user;
+  } catch (err: unknown) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error(
+        'Google Sign-In is not enabled yet. In Firebase Console → Authentication → Sign-in method, enable Google.'
+      );
+    }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        `Domain "${window.location.hostname}" is not authorized for Google Sign-In. Add it in Firebase Console → Authentication → Settings → Authorized domains.`
+      );
+    }
+    throw err;
+  }
+}
+
+export async function completeGoogleRedirectIfNeeded(): Promise<void> {
+  if (!auth || !db) return;
+  const cred = await getRedirectResult(auth);
+  if (cred?.user) {
+    await ensureUserProfile(cred.user);
+  }
 }
 
 export async function signOutUser(): Promise<void> {

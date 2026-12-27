@@ -6,6 +6,7 @@ import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
 import {
   registerWithEmail,
+  sendPasswordReset,
   setStudentStatus,
   setUserRole,
   signInWithEmail,
@@ -128,20 +129,27 @@ export function AcademyPage() {
 
 function AcademyAuthView() {
   const { t } = useI18n();
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [mode, setMode] = useState<'login' | 'register' | 'reset'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [rank, setRank] = useState('30k');
   const [submitting, setSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [resetMessage, setResetMessage] = useState<string | null>(null);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setAuthError(null);
+    setResetMessage(null);
     setSubmitting(true);
     try {
-      if (mode === 'login') {
+      if (mode === 'reset') {
+        await sendPasswordReset(email);
+        setResetMessage(
+          fmt(t.academy.auth.resetSentMsg, { email: email.trim() })
+        );
+      } else if (mode === 'login') {
         await signInWithEmail(email, password);
       } else {
         if (!displayName.trim()) {
@@ -187,40 +195,61 @@ function AcademyAuthView() {
           </p>
         </div>
 
-        <div className="mt-6 grid grid-cols-2 rounded-lg bg-stone-100 p-1 text-sm font-medium">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('login');
-              setAuthError(null);
-            }}
-            className={`cursor-pointer rounded-md py-1.5 ${
-              mode === 'login'
-                ? 'bg-white text-stone-900 shadow-xs'
-                : 'text-stone-600 hover:text-stone-900'
-            }`}
-          >
-            {t.academy.auth.loginTab}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('register');
-              setAuthError(null);
-            }}
-            className={`cursor-pointer rounded-md py-1.5 ${
-              mode === 'register'
-                ? 'bg-white text-stone-900 shadow-xs'
-                : 'text-stone-600 hover:text-stone-900'
-            }`}
-          >
-            {t.academy.auth.registerTab}
-          </button>
-        </div>
+        {mode !== 'reset' && (
+          <div className="mt-6 grid grid-cols-2 rounded-lg bg-stone-100 p-1 text-sm font-medium">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('login');
+                setAuthError(null);
+                setResetMessage(null);
+              }}
+              className={`cursor-pointer rounded-md py-1.5 ${
+                mode === 'login'
+                  ? 'bg-white text-stone-900 shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              {t.academy.auth.loginTab}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('register');
+                setAuthError(null);
+                setResetMessage(null);
+              }}
+              className={`cursor-pointer rounded-md py-1.5 ${
+                mode === 'register'
+                  ? 'bg-white text-stone-900 shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              {t.academy.auth.registerTab}
+            </button>
+          </div>
+        )}
+
+        {mode === 'reset' && (
+          <div className="mt-6 rounded-xl border border-stone-200 bg-stone-50 p-3.5 text-center">
+            <h2 className="text-sm font-bold text-stone-900">
+              {t.academy.auth.resetHeading}
+            </h2>
+            <p className="mt-1 text-xs text-stone-600">
+              {t.academy.auth.resetDesc}
+            </p>
+          </div>
+        )}
 
         {authError && (
           <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
             {authError}
+          </div>
+        )}
+
+        {resetMessage && (
+          <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs font-medium text-emerald-900">
+            ✓ {resetMessage}
           </div>
         )}
 
@@ -271,21 +300,40 @@ function AcademyAuthView() {
             />
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-stone-700">
-              {t.academy.auth.passwordLabel}
-            </label>
-            <input
-              type="password"
-              required
-              minLength={6}
-              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder={t.academy.auth.passwordPlaceholder}
-              className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm focus:border-stone-900 focus:outline-none"
-            />
-          </div>
+          {mode !== 'reset' && (
+            <div>
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-medium text-stone-700">
+                  {t.academy.auth.passwordLabel}
+                </label>
+                {mode === 'login' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('reset');
+                      setAuthError(null);
+                      setResetMessage(null);
+                    }}
+                    className="cursor-pointer text-xs font-semibold text-amber-700 hover:text-amber-800 hover:underline"
+                  >
+                    {t.academy.auth.forgotPasswordLink}
+                  </button>
+                )}
+              </div>
+              <input
+                type="password"
+                required
+                minLength={6}
+                autoComplete={
+                  mode === 'login' ? 'current-password' : 'new-password'
+                }
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={t.academy.auth.passwordPlaceholder}
+                className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm focus:border-stone-900 focus:outline-none"
+              />
+            </div>
+          )}
 
           <button
             type="submit"
@@ -294,26 +342,46 @@ function AcademyAuthView() {
           >
             {submitting
               ? t.academy.auth.submitting
-              : mode === 'login'
-                ? t.academy.auth.loginButton
-                : t.academy.auth.registerButton}
+              : mode === 'reset'
+                ? t.academy.auth.resetButton
+                : mode === 'login'
+                  ? t.academy.auth.loginButton
+                  : t.academy.auth.registerButton}
           </button>
+
+          {mode === 'reset' && (
+            <button
+              type="button"
+              onClick={() => {
+                setMode('login');
+                setAuthError(null);
+                setResetMessage(null);
+              }}
+              className="w-full cursor-pointer py-1 text-center text-xs font-semibold text-stone-600 hover:text-stone-900"
+            >
+              {t.academy.auth.backToLoginBtn}
+            </button>
+          )}
         </form>
 
-        <div className="my-5 flex items-center gap-3 text-xs text-stone-400">
-          <span className="h-px flex-1 bg-stone-200" />
-          <span>{t.academy.auth.orDivider}</span>
-          <span className="h-px flex-1 bg-stone-200" />
-        </div>
+        {mode !== 'reset' && (
+          <>
+            <div className="my-5 flex items-center gap-3 text-xs text-stone-400">
+              <span className="h-px flex-1 bg-stone-200" />
+              <span>{t.academy.auth.orDivider}</span>
+              <span className="h-px flex-1 bg-stone-200" />
+            </div>
 
-        <button
-          type="button"
-          disabled={submitting}
-          onClick={handleGoogleSignIn}
-          className="w-full cursor-pointer rounded-lg border border-stone-300 bg-white py-2.5 text-sm font-medium text-stone-800 hover:bg-stone-50 disabled:opacity-50"
-        >
-          {t.academy.auth.googleButton}
-        </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={handleGoogleSignIn}
+              className="w-full cursor-pointer rounded-lg border border-stone-300 bg-white py-2.5 text-sm font-medium text-stone-800 hover:bg-stone-50 disabled:opacity-50"
+            >
+              {t.academy.auth.googleButton}
+            </button>
+          </>
+        )}
 
         {mode === 'register' && (
           <p className="mt-4 text-center text-xs text-stone-500">

@@ -137,6 +137,12 @@ export const zh: TranslationDict = {
       registerHint: '新注册账号默认为待审核学生，需老师或管理员激活后进入。',
       authFailed: '认证失败。',
       googleFailed: 'Google 登录失败。',
+      forgotPasswordLink: '忘记密码？',
+      resetHeading: '重置登录密码',
+      resetDesc: '输入你的注册邮箱，系统将发送一封密码重置链接邮件。',
+      resetButton: '发送重置邮件',
+      resetSentMsg: '重置邮件已发送至 {email}，请查收收件箱（及垃圾箱）并点击链接重设密码。',
+      backToLoginBtn: '← 返回登录',
     },
     dashboard: {
       signedInAs: '当前登录：',

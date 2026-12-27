@@ -9,7 +9,10 @@ import {
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db, isFirebaseConfigured } from '../config/firebase';
-import { ensureUserProfile } from '../services/authService';
+import {
+  completeGoogleRedirectIfNeeded,
+  ensureUserProfile,
+} from '../services/authService';
 import type { UserProfile } from '../types/models';
 
 interface AuthContextValue {
@@ -35,6 +38,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     let unsubscribeProfile: (() => void) | null = null;
+
+    void completeGoogleRedirectIfNeeded().catch((err: unknown) => {
+      const message =
+        err instanceof Error ? err.message : 'Google sign-in redirect failed.';
+      setError(message);
+    });
 
     const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
       if (unsubscribeProfile) {
