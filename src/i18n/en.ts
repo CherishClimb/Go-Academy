@@ -459,7 +459,7 @@ export const en = {
       pushedMistakeNotice: 'Loaded missed problem onto the live teaching board.',
       recapSubmittedBadge: 'Recap Submitted',
       recapLiveBanner: 'Class Recap Started — Solve Now!',
-      studentStarToastTitle: 'Your teacher awarded you ⭐ +1 Classroom Star!',
+      studentStarToastTitle: 'Teacher awarded you a star',
       waitingForTeacherTitle: 'Welcome to Live Classroom',
       waitingForTeacherDesc: 'Your board will appear automatically as soon as your teacher opens today’s lesson.',
       studentPollBadge: 'Your Turn to Pick',

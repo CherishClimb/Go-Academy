@@ -202,7 +202,8 @@ export function LiveClassroomStage({
 
   // Student local controls
   const [studentStoneColor, setStudentStoneColor] = useState<StoneColor>('B');
-  const [dismissedStarId, setDismissedStarId] = useState<string | null>(null);
+  const [showStarPopup, setShowStarPopup] = useState(false);
+  const lastSeenStarIdRef = useRef<string | null>(null);
 
   // Shared UI status
   const [busy, setBusy] = useState(false);
@@ -935,14 +936,21 @@ export function LiveClassroomStage({
     }
   };
 
-  // Star toast visible to student if awarded recently (< 90s)
-  const myStarToast = useMemo(() => {
-    if (isTeacherView || !classroom?.lastStarAward) return null;
-    if (classroom.lastStarAward.studentUid !== profile.uid) return null;
-    if (classroom.lastStarAward.id === dismissedStarId) return null;
-    if (Date.now() - classroom.lastStarAward.atMs > 120_000) return null;
-    return classroom.lastStarAward;
-  }, [isTeacherView, classroom?.lastStarAward, profile.uid, dismissedStarId]);
+  // Auto-disappearing corner star badge (+1) when teacher rewards this student
+  useEffect(() => {
+    if (isTeacherView) return;
+    const award = classroom?.lastStarAward;
+    if (!award || award.studentUid !== profile.uid) return;
+    if (lastSeenStarIdRef.current === award.id) return;
+    if (Date.now() - award.atMs > 15_000) return;
+
+    lastSeenStarIdRef.current = award.id;
+    setShowStarPopup(true);
+    const tid = window.setTimeout(() => {
+      setShowStarPopup(false);
+    }, 3500);
+    return () => window.clearTimeout(tid);
+  }, [isTeacherView, classroom?.lastStarAward, profile.uid]);
 
   // =========================================================================
   // STUDENT VIEW — Ultra-clean, zero clutter, automatic Class Recap takeover!
@@ -1026,24 +1034,17 @@ export function LiveClassroomStage({
           </div>
         )}
 
-        {myStarToast && (
-          <div className="flex items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-gradient-to-r from-amber-50 to-yellow-50 px-4 py-3 shadow-xs">
-            <div className="flex items-center gap-2.5">
-              <span className="text-2xl">⭐</span>
-              <div>
-                <p className="text-sm font-bold text-amber-950">
-                  {ls.studentStarToastTitle}
-                </p>
-                <p className="text-xs text-amber-800">{myStarToast.reason}</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setDismissedStarId(myStarToast.id)}
-              className="rounded-lg px-2 py-1 text-xs font-semibold text-amber-700 hover:bg-amber-100"
-            >
-              ✕
-            </button>
+        {showStarPopup && (
+          <div
+            aria-live="polite"
+            className="pointer-events-none fixed right-4 top-20 z-50 flex items-center gap-2 rounded-full border border-amber-300 bg-amber-50/95 px-3.5 py-2 shadow-md backdrop-blur-xs"
+          >
+            <span className="inline-flex items-center gap-0.5 text-sm font-extrabold text-amber-600">
+              ⭐ +1
+            </span>
+            <span className="text-[11px] font-medium text-amber-900">
+              {ls.studentStarToastTitle}
+            </span>
           </div>
         )}
 
@@ -1099,27 +1100,7 @@ export function LiveClassroomStage({
               </div>
             </div>
 
-            {/* Active instruction banner when poll or trial is active */}
-            {isPollActive && (
-              <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-950">
-                {myPollPick ? (
-                  <span>
-                    ✓ {fmt(ls.studentPickedAt, { coord: myPollPick.gtp })}
-                    {livePoll?.revealToStudents &&
-                      myPollPick.isCorrect !== null && (
-                        <strong className="ml-2">
-                          {myPollPick.isCorrect
-                            ? `· ✓ ${ls.correctLabel}`
-                            : `· ${ls.keepThinkingLabel}`}
-                        </strong>
-                      )}
-                  </span>
-                ) : (
-                  <span>{ls.studentPollPrompt}</span>
-                )}
-              </div>
-            )}
-
+            {/* Active trial controls when teacher grants sandbox permission */}
             {isMyTrialTurn && (
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5">
                 <span className="text-xs font-semibold text-emerald-900">

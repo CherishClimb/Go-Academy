@@ -462,7 +462,7 @@ export const de: TranslationDict = {
       pushedMistakeNotice: 'Fehler-Aufgabe auf das Live-Brett geladen.',
       recapSubmittedBadge: 'Abgegeben',
       recapLiveBanner: 'Unterrichts-Rückblick gestartet — leg los!',
-      studentStarToastTitle: 'Deine Lehrkraft hat dir ⭐ +1 Unterrichts-Stern verliehen!',
+      studentStarToastTitle: 'Ein Stern von deiner Lehrkraft',
       waitingForTeacherTitle: 'Willkommen im Live-Unterricht',
       waitingForTeacherDesc: 'Das Brett erscheint automatisch, sobald deine Lehrkraft die Lektion öffnet.',
       studentPollBadge: 'Dein Zug!',

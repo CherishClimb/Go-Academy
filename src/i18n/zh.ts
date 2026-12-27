@@ -452,7 +452,7 @@ export const zh: TranslationDict = {
       pushedMistakeNotice: '已将该高频错题推送至大棋盘！',
       recapSubmittedBadge: '已交卷',
       recapLiveBanner: '老师发起了课堂总结，请直接做题！',
-      studentStarToastTitle: '老师奖励了你一颗 ⭐ 课堂星星！',
+      studentStarToastTitle: '老师奖励你一颗星星',
       waitingForTeacherTitle: '欢迎进入实时课堂',
       waitingForTeacherDesc: '老师打开本节讲义后，大棋盘将自动同步出现在这里。',
       studentPollBadge: '请点击作答',
