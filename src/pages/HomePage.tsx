@@ -36,14 +36,15 @@ export function HomePage() {
             >
               {profile?.status === 'active' ? t.home.ctaActive : t.home.ctaGuest}
             </Link>
-            {profile?.status === 'active' && (
-              <Link
-                to="/curriculum"
-                className="rounded-lg border border-stone-300 bg-white px-5 py-2.5 text-sm font-semibold text-stone-800 hover:bg-stone-100"
-              >
-                {t.home.ctaCurriculum}
-              </Link>
-            )}
+            {profile?.status === 'active' &&
+              (profile.role === 'teacher' || profile.role === 'admin') && (
+                <Link
+                  to="/curriculum"
+                  className="rounded-lg border border-stone-300 bg-white px-5 py-2.5 text-sm font-semibold text-stone-800 hover:bg-stone-100"
+                >
+                  {t.home.ctaCurriculum}
+                </Link>
+              )}
           </div>
         </div>
       </section>

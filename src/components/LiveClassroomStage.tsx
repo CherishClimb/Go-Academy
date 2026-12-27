@@ -40,7 +40,7 @@ import {
   type LiveClassroomDoc,
 } from '../services/classroomService';
 import { assignLectureToClass } from '../services/classService';
-import type { LectureDoc } from '../services/lectureService';
+import { updateLecture, type LectureDoc } from '../services/lectureService';
 import {
   aggregatePicksByPoint,
   closeLivePoll,
@@ -578,6 +578,9 @@ export function LiveClassroomStage({
     setBusy(true);
     setError(null);
     try {
+      if (selectedLecture && !selectedLecture.published) {
+        await updateLecture(selectedLectureId, { published: true });
+      }
       await assignLectureToClass(classDoc.id, selectedLectureId);
       setNotice(ls.addedToWorkbookNotice);
     } catch (err) {

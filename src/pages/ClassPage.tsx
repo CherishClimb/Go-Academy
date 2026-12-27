@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { ClassGamesPanel } from '../components/ClassGamesPanel';
 import { CleanClassWorkbook } from '../components/CleanClassWorkbook';
 import { LiveClassroomStage } from '../components/LiveClassroomStage';
+import { StudentClassCurriculum } from '../components/StudentClassCurriculum';
 import { StudentGrowthCard } from '../components/StudentGrowthCard';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/LanguageContext';
@@ -40,6 +41,9 @@ export function ClassPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<ClassTab>('live');
+  const [workbookFocusLectureId, setWorkbookFocusLectureId] = useState<
+    string | null
+  >(null);
   const [incomingSgf, setIncomingSgf] = useState<{
     id: string;
     title: string;
@@ -125,6 +129,8 @@ export function ClassPage() {
     );
   }, [classId]);
 
+  const assignedLecturesKey = classDoc?.assignedLectureIds.join(',') ?? '';
+
   useEffect(() => {
     if (!profile) return;
     let cancelled = false;
@@ -137,7 +143,7 @@ export function ClassPage() {
     return () => {
       cancelled = true;
     };
-  }, [profile]);
+  }, [profile, assignedLecturesKey]);
 
   const studentGameStats = useMemo(() => {
     if (!profile) return { played: 0, won: 0 };
@@ -459,6 +465,7 @@ export function ClassPage() {
           profile={profile}
           isTeacherView={canManage}
           allLectures={lectures}
+          initialLectureId={workbookFocusLectureId}
         />
       )}
 
@@ -476,13 +483,22 @@ export function ClassPage() {
         />
       )}
 
-      {/* TAB 4: STUDENT GROWTH | TEACHER ADMIN & ROSTER */}
+      {/* TAB 4: STUDENT GROWTH + RELEASED CLASS CURRICULUM | TEACHER ADMIN & ROSTER */}
       {activeTab === 'fourth' && !canManage && (
         <div className="space-y-5">
           <StudentGrowthCard
             uid={profile.uid}
             gamesPlayed={studentGameStats.played}
             gamesWon={studentGameStats.won}
+          />
+          <StudentClassCurriculum
+            classDoc={classDoc}
+            uid={profile.uid}
+            lectures={lectures}
+            onReviewLesson={(lectureId) => {
+              setWorkbookFocusLectureId(lectureId);
+              setActiveTab('workbook');
+            }}
           />
         </div>
       )}

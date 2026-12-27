@@ -48,13 +48,15 @@ export function Navbar() {
               <NavLink to="/academy" className={navLinkClass}>
                 {t.nav.goCourse}
               </NavLink>
-              <NavLink to="/curriculum" className={navLinkClass}>
-                {t.nav.curriculum}
-              </NavLink>
               {isStaff && (
-                <NavLink to="/author" className={navLinkClass}>
-                  {t.nav.author}
-                </NavLink>
+                <>
+                  <NavLink to="/curriculum" className={navLinkClass}>
+                    {t.nav.curriculum}
+                  </NavLink>
+                  <NavLink to="/author" className={navLinkClass}>
+                    {t.nav.author}
+                  </NavLink>
+                </>
               )}
               {isAdmin && (
                 <NavLink to="/admin" className={navLinkClass}>

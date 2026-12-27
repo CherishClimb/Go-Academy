@@ -24,7 +24,7 @@ import {
   assignLectureToClass,
   unassignLectureFromClass,
 } from '../services/classService';
-import type { LectureDoc } from '../services/lectureService';
+import { updateLecture, type LectureDoc } from '../services/lectureService';
 import { fetchPuzzlesByIds, type PoolPuzzleDoc } from '../services/poolService';
 import {
   emptyProgress,
@@ -54,6 +54,8 @@ interface CleanClassWorkbookProps {
   profile: UserProfile;
   isTeacherView: boolean;
   allLectures: readonly LectureDoc[];
+  /** Optional lesson pre-selected when jumping from Student Growth Curriculum. */
+  initialLectureId?: string | null;
 }
 
 export function CleanClassWorkbook({
@@ -61,6 +63,7 @@ export function CleanClassWorkbook({
   profile,
   isTeacherView,
   allLectures,
+  initialLectureId = null,
 }: CleanClassWorkbookProps) {
   const { t } = useI18n();
   const cw = t.classPage.cleanWorkbook;
@@ -71,8 +74,12 @@ export function CleanClassWorkbook({
     []
   );
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<CleanWorkbookTab>('review');
-  const [lectureFilter, setLectureFilter] = useState<string>('all');
+  const [tab, setTab] = useState<CleanWorkbookTab>(
+    initialLectureId ? 'lectures' : 'review'
+  );
+  const [lectureFilter, setLectureFilter] = useState<string>(
+    initialLectureId ?? 'all'
+  );
   const [addLectureId, setAddLectureId] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -384,10 +391,21 @@ export function CleanClassWorkbook({
     }
   };
 
+  useEffect(() => {
+    if (initialLectureId) {
+      setTab('lectures');
+      setLectureFilter(initialLectureId);
+    }
+  }, [initialLectureId]);
+
   const handleAssignLecture = async () => {
     if (!addLectureId) return;
     setBusy(true);
     try {
+      const target = allLectures.find((l) => l.id === addLectureId);
+      if (target && !target.published) {
+        await updateLecture(addLectureId, { published: true });
+      }
       await assignLectureToClass(classDoc.id, addLectureId);
       setAddLectureId('');
     } finally {

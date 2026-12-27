@@ -571,19 +571,21 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
               ? t.academy.dashboard.closeProfile
               : t.academy.dashboard.editProfile}
           </button>
-          <Link
-            to="/curriculum"
-            className="rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-xs font-semibold text-stone-800 hover:bg-stone-100"
-          >
-            {t.academy.dashboard.curriculumBtn}
-          </Link>
           {isStaff && (
-            <Link
-              to="/author"
-              className="rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-stone-800"
-            >
-              {t.academy.dashboard.authorBtn}
-            </Link>
+            <>
+              <Link
+                to="/curriculum"
+                className="rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-xs font-semibold text-stone-800 hover:bg-stone-100"
+              >
+                {t.academy.dashboard.curriculumBtn}
+              </Link>
+              <Link
+                to="/author"
+                className="rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-stone-800"
+              >
+                {t.academy.dashboard.authorBtn}
+              </Link>
+            </>
           )}
           {isAdmin && (
             <Link

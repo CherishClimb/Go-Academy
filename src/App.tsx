@@ -81,12 +81,12 @@ export function App() {
                   <Route path="/class/:classId/review" element={<ClassReviewPage />} />
                   <Route path="/class/:classId/game/:gameId" element={<GameRoomPage />} />
                   <Route path="/class/:classId/live-pick" element={<LivePickPage />} />
-                  <Route path="/curriculum" element={<CurriculumPage />} />
                   <Route path="/academy/*" element={<Navigate to="/academy" replace />} />
                 </Route>
 
                 {/* Gated routes: active teachers & admins only */}
                 <Route element={<ProtectedRoute allowedRoles={['teacher', 'admin']} />}>
+                  <Route path="/curriculum" element={<CurriculumPage />} />
                   <Route path="/author" element={<AuthorPage />} />
                 </Route>
 
