@@ -119,6 +119,11 @@ const CurriculumPage = lazyWithRetry(() =>
 const AuthorPage = lazyWithRetry(() =>
   import('./pages/AuthorPage').then((m) => ({ default: m.AuthorPage }))
 );
+const StudentSgfLibraryPage = lazyWithRetry(() =>
+  import('./pages/StudentSgfLibraryPage').then((m) => ({
+    default: m.StudentSgfLibraryPage,
+  }))
+);
 const AdminPage = lazyWithRetry(() =>
   import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }))
 );
@@ -167,6 +172,7 @@ export function App() {
                   <Route element={<ProtectedRoute allowedRoles={['teacher', 'admin']} />}>
                     <Route path="/curriculum" element={<CurriculumPage />} />
                     <Route path="/author" element={<AuthorPage />} />
+                    <Route path="/sgf-library" element={<StudentSgfLibraryPage />} />
                   </Route>
 
                   {/* Gated routes: active admins only */}

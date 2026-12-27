@@ -1,0 +1,287 @@
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+  type Timestamp,
+} from 'firebase/firestore';
+import { db } from '../config/firebase';
+import { importCandidatePack } from '../lib/candidateImport';
+import { parsePuzzlePack } from '../lib/packExport';
+import { exportGameToSgf } from '../lib/sgf';
+import { countVariationNodes } from '../lib/variationTree';
+import type { AuthorDraftPuzzle } from '../types/curriculum';
+import type { GameDoc } from '../types/phase3';
+
+export type KeyMomentKind = 'mistake' | 'brilliant';
+
+export interface GameKeyMoment {
+  moveNumber: number;
+  kind: KeyMomentKind;
+  puzzle: AuthorDraftPuzzle;
+  /** Populated once the teacher saves this key moment into Problem Pool / Class Workbook. */
+  savedPoolId?: string | null;
+}
+
+export interface GameAnalysisDoc {
+  gameId: string;
+  classId: string;
+  moments: GameKeyMoment[];
+  updatedBy: string;
+  updatedAt: Timestamp | null;
+}
+
+function requireDb() {
+  if (!db) {
+    throw new Error(
+      'Firebase is not configured. Copy .env.example to .env.local and add your Firebase keys.'
+    );
+  }
+  return db;
+}
+
+function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map(stripUndefined) as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) out[k] = stripUndefined(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function sanitizeFileSegment(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[\\/:*?"<>|\s]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 32);
+}
+
+/**
+ * Generates a clean, Colab-friendly SGF filename with embedded `__<gameId>`
+ * so batch analysis JSON results match back to the exact student game automatically.
+ */
+export function formatStudentSgfExportName(game: GameDoc): string {
+  const dateObj =
+    game.finishedAt?.toDate() ??
+    game.updatedAt?.toDate() ??
+    game.createdAt?.toDate() ??
+    new Date();
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  const b = sanitizeFileSegment(game.blackName || 'Black');
+  const w = sanitizeFileSegment(game.whiteName || 'White');
+  return `${y}-${m}-${d}_${b}_vs_${w}__${game.id}.sgf`;
+}
+
+export function getExportableGameSgf(game: GameDoc): string {
+  if (game.sgf && game.sgf.trim().startsWith('(')) {
+    return game.sgf;
+  }
+  return exportGameToSgf({
+    ...game,
+    result: game.result === 'Pending' ? '?' : game.result,
+  });
+}
+
+/**
+ * Extracts the embedded Firestore gameId from filenames like `2026-12-27_B_vs_W__<gameId>.sgf`.
+ */
+export function extractGameIdFromSourceName(rawName: string): string | null {
+  const base = rawName.replace(/^.*[/\\]/, '').trim();
+  const stem = base.toLowerCase().endsWith('.sgf') ? base.slice(0, -4) : base;
+  const idx = stem.lastIndexOf('__');
+  if (idx < 0) return null;
+  const id = stem.slice(idx + 2).trim();
+  return id.length >= 6 ? id : null;
+}
+
+/**
+ * Classifies a candidate key moment as either 'brilliant' (妙手) or 'mistake' (问题手).
+ */
+export function classifyMomentKind(puzzle: AuthorDraftPuzzle): KeyMomentKind {
+  if (puzzle.aiHighlight?.includes('妙手')) return 'brilliant';
+  return 'mistake';
+}
+
+/**
+ * Parses Colab / Academy JSON bundles (candidates_*.json, *_solved.json, puzzles_ready.json, or array).
+ */
+export function parseKeyMomentsBundle(rawText: string): AuthorDraftPuzzle[] {
+  const clean = rawText.replace(/^\uFEFF/, '');
+  try {
+    return parsePuzzlePack(clean).puzzles;
+  } catch {
+    // Fall through
+  }
+  const parsed: unknown = JSON.parse(clean);
+  try {
+    return importCandidatePack(parsed).puzzles;
+  } catch {
+    // Fall through
+  }
+  if (Array.isArray(parsed)) {
+    return parsed as AuthorDraftPuzzle[];
+  }
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    Array.isArray((parsed as { puzzles?: unknown }).puzzles)
+  ) {
+    return (parsed as { puzzles: AuthorDraftPuzzle[] }).puzzles;
+  }
+  throw new Error(
+    'Unsupported JSON format. Please upload candidates.json, *_solved.json, or puzzles_ready.json.'
+  );
+}
+
+export function mergeGameKeyMoments(
+  existing: readonly GameKeyMoment[],
+  incoming: readonly GameKeyMoment[]
+): GameKeyMoment[] {
+  const byMove = new Map<number, GameKeyMoment>();
+  for (const m of existing) byMove.set(m.moveNumber, m);
+  for (const next of incoming) {
+    const prev = byMove.get(next.moveNumber);
+    if (!prev) {
+      byMove.set(next.moveNumber, next);
+      continue;
+    }
+    const prevNodes = prev.puzzle.moves ? countVariationNodes(prev.puzzle.moves) : 0;
+    const nextNodes = next.puzzle.moves ? countVariationNodes(next.puzzle.moves) : 0;
+    if (nextNodes >= prevNodes) {
+      byMove.set(next.moveNumber, {
+        ...next,
+        savedPoolId: prev.savedPoolId ?? next.savedPoolId ?? null,
+      });
+    }
+  }
+  return Array.from(byMove.values()).sort((a, b) => a.moveNumber - b.moveNumber);
+}
+
+export async function getGameAnalysis(
+  gameId: string
+): Promise<GameAnalysisDoc | null> {
+  if (!gameId) return null;
+  const snap = await getDoc(doc(requireDb(), 'gameAnalyses', gameId));
+  if (!snap.exists()) return null;
+  const data = snap.data();
+  const moments = Array.isArray(data.moments)
+    ? (data.moments as GameKeyMoment[]).sort((a, b) => a.moveNumber - b.moveNumber)
+    : [];
+  return {
+    gameId: snap.id,
+    classId: typeof data.classId === 'string' ? data.classId : '',
+    moments,
+    updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
+    updatedAt: (data.updatedAt as Timestamp | null) ?? null,
+  };
+}
+
+export async function saveGameAnalysis(input: {
+  gameId: string;
+  classId: string;
+  moments: readonly GameKeyMoment[];
+  actorUid: string;
+}): Promise<void> {
+  const sorted = [...input.moments].sort((a, b) => a.moveNumber - b.moveNumber);
+  await setDoc(doc(requireDb(), 'gameAnalyses', input.gameId), {
+    gameId: input.gameId,
+    classId: input.classId,
+    moments: stripUndefined(sorted),
+    updatedBy: input.actorUid,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function updateGameMomentMeta(input: {
+  gameId: string;
+  classId: string;
+  moments: readonly GameKeyMoment[];
+  moveNumber: number;
+  patch: Partial<Pick<GameKeyMoment, 'kind' | 'savedPoolId'>>;
+  actorUid: string;
+}): Promise<GameKeyMoment[]> {
+  const next = input.moments.map((m) =>
+    m.moveNumber === input.moveNumber ? { ...m, ...input.patch } : m
+  );
+  await saveGameAnalysis({
+    gameId: input.gameId,
+    classId: input.classId,
+    moments: next,
+    actorUid: input.actorUid,
+  });
+  return next;
+}
+
+/**
+ * Spark-safe on-demand list of all game analyses (teachers & admins only).
+ */
+export async function listAllGameAnalyses(): Promise<Map<string, GameAnalysisDoc>> {
+  const snap = await getDocs(collection(requireDb(), 'gameAnalyses'));
+  const map = new Map<string, GameAnalysisDoc>();
+  for (const d of snap.docs) {
+    const data = d.data();
+    const moments = Array.isArray(data.moments)
+      ? (data.moments as GameKeyMoment[]).sort((a, b) => a.moveNumber - b.moveNumber)
+      : [];
+    map.set(d.id, {
+      gameId: d.id,
+      classId: typeof data.classId === 'string' ? data.classId : '',
+      moments,
+      updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
+      updatedAt: (data.updatedAt as Timestamp | null) ?? null,
+    });
+  }
+  return map;
+}
+
+/**
+ * Spark-safe on-demand list of saved student games across specified classes (or all classes for admin).
+ */
+export async function listSavedStudentGames(
+  classIds?: readonly string[]
+): Promise<GameDoc[]> {
+  const firestore = requireDb();
+  const gamesCol = collection(firestore, 'games');
+  let docs: GameDoc[] = [];
+
+  if (!classIds) {
+    const snap = await getDocs(gamesCol);
+    docs = snap.docs.map((d) => ({ ...d.data(), id: d.id }) as GameDoc);
+  } else {
+    if (classIds.length === 0) return [];
+    // Firestore 'in' queries accept up to 30 values per batch
+    for (let i = 0; i < classIds.length; i += 30) {
+      const chunk = classIds.slice(i, i + 30);
+      const snap = await getDocs(query(gamesCol, where('classId', 'in', chunk)));
+      for (const d of snap.docs) {
+        docs.push({ ...d.data(), id: d.id } as GameDoc);
+      }
+    }
+  }
+
+  // Keep finished games or games with moves played (exclude empty open/scheduled/cancelled)
+  const saved = docs.filter(
+    (g) =>
+      g.status !== 'cancelled' &&
+      (g.status === 'finished' || g.moves.length > 0 || Boolean(g.sgf))
+  );
+  saved.sort((a, b) => {
+    const aMs = (a.finishedAt ?? a.updatedAt ?? a.createdAt)?.toMillis() ?? 0;
+    const bMs = (b.finishedAt ?? b.updatedAt ?? b.createdAt)?.toMillis() ?? 0;
+    return bMs - aMs || a.id.localeCompare(b.id);
+  });
+  return saved;
+}

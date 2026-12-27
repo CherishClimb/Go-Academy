@@ -500,6 +500,13 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
+    // gameAnalyses/{gameId} (Teacher-only key moments attached to student games)
+    // ---------------------------------------------------------
+    match /gameAnalyses/{gameId} {
+      allow read, create, update, delete: if isTeacherOrAdmin();
+    }
+
+    // ---------------------------------------------------------
     // problemPool/{puzzleId} (Spark-safe: teachers list/filter; students get lecture puzzles only)
     // ---------------------------------------------------------
     match /problemPool/{puzzleId} {

@@ -51,7 +51,22 @@ import {
   markGameReviewed,
   subscribeToClassGames,
 } from '../services/gameService';
-import { updateLecture, type LectureDoc } from '../services/lectureService';
+import {
+  classifyMomentKind,
+  getGameAnalysis,
+  mergeGameKeyMoments,
+  parseKeyMomentsBundle,
+  saveGameAnalysis,
+  updateGameMomentMeta,
+  type GameKeyMoment,
+  type KeyMomentKind,
+} from '../services/gameAnalysisService';
+import {
+  addPuzzleToLecture,
+  createLecture,
+  updateLecture,
+  type LectureDoc,
+} from '../services/lectureService';
 import {
   aggregatePicksByPoint,
   closeLivePoll,
@@ -63,7 +78,11 @@ import {
   type LivePickDoc,
   type LivePollDoc,
 } from '../services/livePollService';
-import { fetchPuzzlesByIds, type PoolPuzzleDoc } from '../services/poolService';
+import {
+  fetchPuzzlesByIds,
+  savePuzzleToPool,
+  type PoolPuzzleDoc,
+} from '../services/poolService';
 import {
   awardClassRecapSession,
   awardClassroomStar,
@@ -78,7 +97,7 @@ import {
   type ActiveWarmupDoc,
   type WarmupResultDoc,
 } from '../services/warmupService';
-import type { StoneColor } from '../types/curriculum';
+import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum';
 import type { ClassDoc, UserProfile } from '../types/models';
 import type { GameDoc, TimeControlConfig } from '../types/phase3';
 import type { BoardSize, GameMove } from '../lib/goEngine';
@@ -95,12 +114,14 @@ interface LiveClassroomStageProps {
   isTeacherView: boolean;
   lectures: readonly LectureDoc[];
   enrolledStudents: readonly UserProfile[];
-  /** Optional SGF game pushed directly from the Class Games tab for live review. */
+  /** Optional SGF game pushed directly from the Class Games tab or Student SGF Library for live review. */
   incomingSgf?: IncomingSgfPayload | null;
   onClearIncomingSgf?: () => void;
+  onLecturesChanged?: () => void;
 }
 
 interface LoadedSgfState {
+  gameId?: string | null;
   title: string;
   boardSize: number;
   handicap: number;
@@ -173,6 +194,7 @@ export function LiveClassroomStage({
   enrolledStudents,
   incomingSgf,
   onClearIncomingSgf,
+  onLecturesChanged,
 }: LiveClassroomStageProps) {
   const { t } = useI18n();
   const ls = t.classPage.liveStage;
@@ -198,8 +220,13 @@ export function LiveClassroomStage({
     'auto'
   );
   const [loadedSgf, setLoadedSgf] = useState<LoadedSgfState | null>(null);
+  const [sgfKeyMoments, setSgfKeyMoments] = useState<GameKeyMoment[]>([]);
+  const [activeKeyMomentMove, setActiveKeyMomentMove] = useState<number | null>(
+    null
+  );
   const [pushedPuzzle, setPushedPuzzle] = useState<PoolPuzzleDoc | null>(null);
   const boardSectionRef = useRef<HTMLDivElement | null>(null);
+  const momentsJsonInputRef = useRef<HTMLInputElement | null>(null);
 
   // Teacher console controls
   const [consoleTab, setConsoleTab] = useState<
@@ -397,8 +424,34 @@ export function LiveClassroomStage({
     };
   }, [isTeacherView, selectedLecture]);
 
+  const activeKeyMoment = useMemo(
+    () =>
+      loadedSgf && activeKeyMomentMove !== null
+        ? sgfKeyMoments.find((m) => m.moveNumber === activeKeyMomentMove) ?? null
+        : null,
+    [loadedSgf, activeKeyMomentMove, sgfKeyMoments]
+  );
+
+  const currentMoveKeyMoment = useMemo(
+    () =>
+      loadedSgf
+        ? sgfKeyMoments.find((m) => m.moveNumber === loadedSgf.moveIndex) ?? null
+        : null,
+    [loadedSgf, sgfKeyMoments]
+  );
+
   const currentPuzzle: PoolPuzzleDoc | null = loadedSgf
-    ? null
+    ? activeKeyMoment
+      ? ({
+          ...activeKeyMoment.puzzle,
+          sourceCategory: 'student',
+          commercialUse: true,
+          createdBy: profile.uid,
+          updatedBy: profile.uid,
+          createdAt: null,
+          updatedAt: null,
+        } as PoolPuzzleDoc)
+      : null
     : (pushedPuzzle ?? lecturePuzzles[puzzleIdx] ?? null);
 
   const currentVariationRoots = useMemo(
@@ -476,6 +529,7 @@ export function LiveClassroomStage({
           puzzleIndex: moveIndex,
           title: `${sgfState.title} (#${moveIndex}/${sgfState.moves.length})`,
           objective: '',
+          sourceCategory: 'student',
           boardSize: sgfState.boardSize,
           toPlay: snap.toPlay,
           baseStones: snap.stones,
@@ -491,7 +545,22 @@ export function LiveClassroomStage({
     [classDoc.id, profile.uid, classroom?.handRaises, classroom?.lastStarAward]
   );
 
-  // Handle incoming SGF pushed from Class Games tab (Tab 3 -> Tab 1 review)
+  // Load saved key moments for a student game whenever loadedSgf.gameId changes
+  useEffect(() => {
+    if (!isTeacherView || !loadedSgf?.gameId) return;
+    let cancelled = false;
+    getGameAnalysis(loadedSgf.gameId)
+      .then((docData) => {
+        if (cancelled) return;
+        setSgfKeyMoments(docData?.moments ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isTeacherView, loadedSgf?.gameId]);
+
+  // Handle incoming SGF pushed from Class Games tab or Student SGF Library (starts at Move 0 so teacher replays from the beginning!)
   const lastIncomingIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isTeacherView || !incomingSgf) return;
@@ -500,17 +569,21 @@ export function LiveClassroomStage({
     try {
       const extracted = extractMainLineMoves(incomingSgf.sgf);
       const nextSgf: LoadedSgfState = {
+        gameId: incomingSgf.id,
         title:
           incomingSgf.title ||
           `${extracted.blackName || 'Black'} vs ${extracted.whiteName || 'White'}`,
         boardSize: extracted.boardSize,
         handicap: extracted.handicap,
         moves: extracted.moves,
-        moveIndex: extracted.moves.length,
+        moveIndex: 0,
       };
       setLoadedSgf(nextSgf);
+      setSgfKeyMoments([]);
+      setActiveKeyMomentMove(null);
+      setPushedPuzzle(null);
       setActiveTreePath([]);
-      void broadcastSgfState(nextSgf, nextSgf.moveIndex);
+      void broadcastSgfState(nextSgf, 0);
       onClearIncomingSgf?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -520,6 +593,8 @@ export function LiveClassroomStage({
   // Teacher selects a lecture from dropdown and pushes puzzle #1 immediately
   const handleSelectLecture = async (lectureId: string) => {
     setLoadedSgf(null);
+    setSgfKeyMoments([]);
+    setActiveKeyMomentMove(null);
     setPushedPuzzle(null);
     setSelectedLectureId(lectureId);
     setPuzzleIdx(0);
@@ -586,6 +661,7 @@ export function LiveClassroomStage({
           ? `${extracted.blackName || 'Black'} vs ${extracted.whiteName || 'White'}${extracted.result ? ` (${extracted.result})` : ''}`
           : file.name.replace(/\.sgf$/i, '');
       const nextSgf: LoadedSgfState = {
+        gameId: null,
         title: label,
         boardSize: extracted.boardSize,
         handicap: extracted.handicap,
@@ -593,6 +669,8 @@ export function LiveClassroomStage({
         moveIndex: 0,
       };
       setLoadedSgf(nextSgf);
+      setSgfKeyMoments([]);
+      setActiveKeyMomentMove(null);
       setActiveTreePath([]);
       await broadcastSgfState(nextSgf, 0);
     } catch (err) {
@@ -605,7 +683,219 @@ export function LiveClassroomStage({
     const clamped = Math.max(0, Math.min(nextIndex, loadedSgf.moves.length));
     const nextState = { ...loadedSgf, moveIndex: clamped };
     setLoadedSgf(nextState);
+    setActiveKeyMomentMove(null);
+    setActiveTreePath([]);
     await broadcastSgfState(nextState, clamped);
+  };
+
+  // Smoothly transition from real game move -> Best-Move & Variation Tree walkthrough!
+  const handleEnterBestMoveAt = async (moveNumber: number) => {
+    if (!loadedSgf) return;
+    const moment = sgfKeyMoments.find((m) => m.moveNumber === moveNumber);
+    if (!moment) return;
+    const clamped = Math.max(0, Math.min(moveNumber, loadedSgf.moves.length));
+    setLoadedSgf((prev) => (prev ? { ...prev, moveIndex: clamped } : prev));
+    setActiveKeyMomentMove(moveNumber);
+    setActiveTreePath([]);
+    setShowVariationTree(true);
+    const kindLabel =
+      moment.kind === 'brilliant'
+        ? ls.replay.brilliantLabel
+        : ls.replay.mistakeLabel;
+    const puzzleDoc: PoolPuzzleDoc = {
+      ...moment.puzzle,
+      title: fmt(ls.replay.bannerTitle, { num: moveNumber, kind: kindLabel }),
+      sourceCategory: 'student',
+      commercialUse: true,
+      createdBy: profile.uid,
+      updatedBy: profile.uid,
+      createdAt: null,
+      updatedAt: null,
+    };
+    await broadcastPuzzle(puzzleDoc, moveNumber, null);
+  };
+
+  const handleReturnToMainLine = async () => {
+    if (!loadedSgf) return;
+    setActiveKeyMomentMove(null);
+    setActiveTreePath([]);
+    await broadcastSgfState(loadedSgf, loadedSgf.moveIndex);
+  };
+
+  const handleToggleMomentKind = async (moveNumber: number) => {
+    const target = sgfKeyMoments.find((m) => m.moveNumber === moveNumber);
+    if (!target) return;
+    const nextKind: KeyMomentKind =
+      target.kind === 'brilliant' ? 'mistake' : 'brilliant';
+    const nextList: GameKeyMoment[] = sgfKeyMoments.map((m) =>
+      m.moveNumber === moveNumber ? { ...m, kind: nextKind } : m
+    );
+    setSgfKeyMoments(nextList);
+    if (loadedSgf?.gameId) {
+      try {
+        await updateGameMomentMeta({
+          gameId: loadedSgf.gameId,
+          classId: classDoc.id,
+          moments: sgfKeyMoments,
+          moveNumber,
+          patch: { kind: nextKind },
+          actorUid: profile.uid,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  const handleImportReplayMomentsJson = async (file: File) => {
+    if (!loadedSgf) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const text = await file.text();
+      const puzzles = parseKeyMomentsBundle(text).filter(
+        (p) => typeof p.moveNumber === 'number' && p.moveNumber >= 1
+      );
+      if (puzzles.length === 0) {
+        throw new Error('No key moves with moveNumber found in JSON file.');
+      }
+      const incoming: GameKeyMoment[] = puzzles.map((p) => ({
+        moveNumber: p.moveNumber!,
+        kind: classifyMomentKind(p),
+        puzzle: { ...p, sourceCategory: 'student' },
+        savedPoolId: null,
+      }));
+      const merged = mergeGameKeyMoments(sgfKeyMoments, incoming);
+      setSgfKeyMoments(merged);
+      if (loadedSgf.gameId) {
+        await saveGameAnalysis({
+          gameId: loadedSgf.gameId,
+          classId: classDoc.id,
+          moments: merged,
+          actorUid: profile.uid,
+        });
+      }
+      setNotice(
+        fmt(ls.replay.importedMomentsNotice, { count: incoming.length })
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Save one or more taught key moments into Problem Pool + Class Practice Workbook (1-click!)
+  const handleSaveKeyMomentsAsPractice = async (
+    targets: readonly GameKeyMoment[]
+  ) => {
+    if (!loadedSgf || targets.length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // 1) Pick target lecture: selected lecture, or find/create today's class review lecture
+      let targetLectureId = selectedLectureId;
+      if (targetLectureId) {
+        const existingLec = lectures.find((l) => l.id === targetLectureId);
+        if (existingLec && !existingLec.published) {
+          await updateLecture(targetLectureId, { published: true });
+        }
+      } else {
+        const today = new Date().toISOString().slice(0, 10);
+        const autoTitle = fmt(ls.replay.autoLectureTitle, { date: today });
+        const existingAuto = lectures.find(
+          (l) =>
+            l.title === autoTitle &&
+            classDoc.assignedLectureIds.includes(l.id)
+        );
+        if (existingAuto) {
+          targetLectureId = existingAuto.id;
+          if (!existingAuto.published) {
+            await updateLecture(targetLectureId, { published: true });
+          }
+        } else {
+          targetLectureId = await createLecture(
+            {
+              title: autoTitle,
+              level: classDoc.tier,
+              moduleName: classDoc.name,
+              published: true,
+              order: 100,
+            },
+            profile.uid
+          );
+        }
+      }
+
+      if (!classDoc.assignedLectureIds.includes(targetLectureId)) {
+        await assignLectureToClass(classDoc.id, targetLectureId);
+      }
+
+      const gameSlug = (loadedSgf.gameId || 'sgf').slice(0, 12);
+      const savedIdsByMove = new Map<number, string>();
+
+      for (const m of targets) {
+        const kindLabel =
+          m.kind === 'brilliant'
+            ? ls.replay.brilliantLabel
+            : ls.replay.mistakeLabel;
+        const cleanPuzzle: AuthorDraftPuzzle = {
+          ...m.puzzle,
+          id: m.savedPoolId || `stu_${gameSlug}_m${m.moveNumber}`,
+          title: fmt(ls.replay.bannerTitle, {
+            num: m.moveNumber,
+            kind: kindLabel,
+          }),
+          objective:
+            m.puzzle.objective?.trim() ||
+            t.author.tagging.studio.objectivePresets.bestNext,
+          sourceCategory: 'student',
+          level: classDoc.tier,
+          levels: [classDoc.tier],
+          status: 'ready',
+          aiHighlight: [m.kind === 'brilliant' ? '妙手' : '恶手'],
+        };
+        const poolId = await savePuzzleToPool(cleanPuzzle, profile.uid);
+        await addPuzzleToLecture(targetLectureId, poolId);
+        savedIdsByMove.set(m.moveNumber, poolId);
+      }
+
+      const updatedMoments = sgfKeyMoments.map((m) =>
+        savedIdsByMove.has(m.moveNumber)
+          ? { ...m, savedPoolId: savedIdsByMove.get(m.moveNumber)! }
+          : m
+      );
+      setSgfKeyMoments(updatedMoments);
+      if (loadedSgf.gameId) {
+        await saveGameAnalysis({
+          gameId: loadedSgf.gameId,
+          classId: classDoc.id,
+          moments: updatedMoments,
+          actorUid: profile.uid,
+        });
+      }
+
+      onLecturesChanged?.();
+      if (targets.length === 1) {
+        const only = targets[0];
+        const kindLabel =
+          only.kind === 'brilliant'
+            ? ls.replay.brilliantLabel
+            : ls.replay.mistakeLabel;
+        setNotice(
+          fmt(ls.replay.savedPuzzleNotice, {
+            num: only.moveNumber,
+            kind: kindLabel,
+          })
+        );
+      } else {
+        setNotice(fmt(ls.replay.savedAllNotice, { count: targets.length }));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   // Add current lecture to Class Workbook (1-click)
@@ -1237,16 +1527,21 @@ export function LiveClassroomStage({
       const sgfText = game.sgf || exportGameToSgf(game);
       const extracted = extractMainLineMoves(sgfText);
       const nextSgf: LoadedSgfState = {
-        title: `${game.blackName} vs ${game.whiteName ?? 'White'}${game.result ? ` (${game.result})` : ''}`,
+        gameId: game.id,
+        title: `${game.blackName} vs ${game.whiteName ?? 'White'}${
+          game.result && game.result !== 'Pending' ? ` (${game.result})` : ''
+        }`,
         boardSize: extracted.boardSize,
         handicap: extracted.handicap,
         moves: extracted.moves,
-        moveIndex: extracted.moves.length,
+        moveIndex: 0,
       };
       setLoadedSgf(nextSgf);
+      setSgfKeyMoments([]);
+      setActiveKeyMomentMove(null);
       setPushedPuzzle(null);
       setActiveTreePath([]);
-      await broadcastSgfState(nextSgf, nextSgf.moveIndex);
+      await broadcastSgfState(nextSgf, 0);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1757,62 +2052,254 @@ export function LiveClassroomStage({
             </div>
           </div>
 
-          {/* SGF Stepper Bar (when viewing an SGF game) */}
+          {/* SGF Stepper Bar + Key Moments (Mistake / Brilliant) + Seamless Best-Move Transition */}
           {loadedSgf && (
-            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2">
-              <button
-                type="button"
-                onClick={() => void handleSgfStep(0)}
-                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-              >
-                |◀
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSgfStep(loadedSgf.moveIndex - 5)}
-                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-              >
-                -5
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSgfStep(loadedSgf.moveIndex - 1)}
-                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-              >
-                ◀
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={loadedSgf.moves.length}
-                value={loadedSgf.moveIndex}
-                onChange={(e) => void handleSgfStep(Number(e.target.value))}
-                className="min-w-[120px] flex-1 accent-stone-900"
-              />
-              <button
-                type="button"
-                onClick={() => void handleSgfStep(loadedSgf.moveIndex + 1)}
-                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-              >
-                ▶
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSgfStep(loadedSgf.moveIndex + 5)}
-                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-              >
-                +5
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSgfStep(loadedSgf.moves.length)}
-                className="rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-              >
-                ▶|
-              </button>
-              <span className="text-xs font-semibold text-stone-600">
-                #{loadedSgf.moveIndex}/{loadedSgf.moves.length}
-              </span>
+            <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50 p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleSgfStep(0)}
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                >
+                  |◀
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSgfStep(loadedSgf.moveIndex - 5)}
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                >
+                  -5
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSgfStep(loadedSgf.moveIndex - 1)}
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                >
+                  ◀
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={loadedSgf.moves.length}
+                  value={loadedSgf.moveIndex}
+                  onChange={(e) => void handleSgfStep(Number(e.target.value))}
+                  className="min-w-[120px] flex-1 accent-stone-900"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSgfStep(loadedSgf.moveIndex + 1)}
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                >
+                  ▶
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSgfStep(loadedSgf.moveIndex + 5)}
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                >
+                  +5
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSgfStep(loadedSgf.moves.length)}
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                >
+                  ▶|
+                </button>
+                <span className="font-mono text-xs font-semibold text-stone-600">
+                  #{loadedSgf.moveIndex}/{loadedSgf.moves.length}
+                </span>
+                <input
+                  ref={momentsJsonInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void handleImportReplayMomentsJson(f);
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => momentsJsonInputRef.current?.click()}
+                  className="ml-auto cursor-pointer rounded-md border border-stone-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                >
+                  {ls.replay.importMomentsBtn}
+                </button>
+              </div>
+
+              {/* Key Moments Chips Strip (Mistake / Brilliant — zero AI labels!) */}
+              {sgfKeyMoments.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/80 pt-2">
+                  <span className="text-[11px] font-bold text-stone-500">
+                    {fmt(ls.replay.keyMomentsCount, {
+                      count: sgfKeyMoments.length,
+                    })}
+                    :
+                  </span>
+                  {sgfKeyMoments.map((m) => {
+                    const isHere = loadedSgf.moveIndex === m.moveNumber;
+                    const isActiveBranch = activeKeyMomentMove === m.moveNumber;
+                    const kindLabel =
+                      m.kind === 'brilliant'
+                        ? ls.replay.brilliantLabel
+                        : ls.replay.mistakeLabel;
+                    return (
+                      <button
+                        key={m.moveNumber}
+                        type="button"
+                        onClick={() => void handleSgfStep(m.moveNumber)}
+                        className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                          isActiveBranch
+                            ? 'bg-emerald-600 text-white shadow-xs'
+                            : isHere
+                              ? 'bg-stone-900 text-white shadow-xs'
+                              : m.kind === 'brilliant'
+                                ? 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                : 'border border-rose-200 bg-rose-50 text-rose-800 hover:bg-rose-100'
+                        }`}
+                      >
+                        #{m.moveNumber} · {kindLabel}
+                        {m.savedPoolId ? ' ✓' : ''}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void handleSaveKeyMomentsAsPractice(sgfKeyMoments)
+                    }
+                    className="ml-auto cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+                  >
+                    {fmt(ls.replay.saveAllTaughtBtn, {
+                      count: sgfKeyMoments.length,
+                    })}
+                  </button>
+                </div>
+              ) : (
+                <p className="border-t border-stone-200/70 pt-1.5 text-[11px] text-stone-500">
+                  {ls.replay.noMomentsHint}
+                </p>
+              )}
+
+              {/* Seamless Best-Move Transition Banner when stepping onto a Mistake/Brilliant move OR viewing its best-move branch */}
+              {activeKeyMoment ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-emerald-300 bg-emerald-50 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                      {fmt(ls.replay.bestMoveModeBadge, {
+                        num: activeKeyMoment.moveNumber,
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      title={ls.replay.toggleKindTitle}
+                      onClick={() =>
+                        void handleToggleMomentKind(activeKeyMoment.moveNumber)
+                      }
+                      className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                        activeKeyMoment.kind === 'brilliant'
+                          ? 'bg-amber-200 text-amber-950'
+                          : 'bg-rose-200 text-rose-950'
+                      }`}
+                    >
+                      {activeKeyMoment.kind === 'brilliant'
+                        ? ls.replay.brilliantLabel
+                        : ls.replay.mistakeLabel}
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeKeyMoment.savedPoolId ? (
+                      <span className="rounded-lg bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-800">
+                        {ls.replay.savedAsPuzzleBadge}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void handleSaveKeyMomentsAsPractice([activeKeyMoment])
+                        }
+                        className="cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {ls.replay.saveAsPuzzleBtn}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleReturnToMainLine()}
+                      className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-bold text-stone-800 hover:bg-stone-100"
+                    >
+                      {fmt(ls.replay.returnToMainBtn, {
+                        num: activeKeyMoment.moveNumber,
+                      })}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                currentMoveKeyMoment && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-amber-300 bg-amber-50 px-3 py-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          title={ls.replay.toggleKindTitle}
+                          onClick={() =>
+                            void handleToggleMomentKind(
+                              currentMoveKeyMoment.moveNumber
+                            )
+                          }
+                          className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-extrabold ${
+                            currentMoveKeyMoment.kind === 'brilliant'
+                              ? 'bg-amber-500 text-white'
+                              : 'bg-rose-600 text-white'
+                          }`}
+                        >
+                          {fmt(ls.replay.bannerTitle, {
+                            num: currentMoveKeyMoment.moveNumber,
+                            kind:
+                              currentMoveKeyMoment.kind === 'brilliant'
+                                ? ls.replay.brilliantLabel
+                                : ls.replay.mistakeLabel,
+                          })}
+                        </button>
+                        <span className="text-[11px] text-amber-900">
+                          {ls.replay.bannerHint}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleEnterBestMoveAt(
+                            currentMoveKeyMoment.moveNumber
+                          )
+                        }
+                        className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1 text-[11px] font-bold text-white hover:bg-stone-800"
+                      >
+                        {ls.replay.enterBestMoveBtn}
+                      </button>
+                      {!currentMoveKeyMoment.savedPoolId && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void handleSaveKeyMomentsAsPractice([
+                              currentMoveKeyMoment,
+                            ])
+                          }
+                          className="cursor-pointer rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+                        >
+                          {ls.replay.saveAsPuzzleBtn}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              )}
             </div>
           )}
 

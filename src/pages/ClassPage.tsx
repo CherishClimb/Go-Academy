@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { doc, getDoc } from 'firebase/firestore';
+import { db } from '../config/firebase';
+import { getExportableGameSgf } from '../services/gameAnalysisService';
 import { ClassGamesPanel } from '../components/ClassGamesPanel';
 import { CleanClassWorkbook } from '../components/CleanClassWorkbook';
 import { LiveClassroomStage } from '../components/LiveClassroomStage';
@@ -36,6 +39,7 @@ const TIER_OPTIONS: CurriculumTier[] = [
 
 export function ClassPage() {
   const { classId } = useParams<{ classId: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { profile } = useAuth();
   const { t, tierLabel } = useI18n();
 
@@ -57,6 +61,7 @@ export function ClassPage() {
   const [students, setStudents] = useState<UserProfile[]>([]);
   const [manageableClasses, setManageableClasses] = useState<ClassDoc[]>([]);
   const [lectures, setLectures] = useState<LectureDoc[]>([]);
+  const [lecturesReloadKey, setLecturesReloadKey] = useState(0);
   const [classGames, setClassGames] = useState<GameDoc[]>([]);
 
   const [selectedStudentUid, setSelectedStudentUid] = useState('');
@@ -158,7 +163,43 @@ export function ClassPage() {
     return () => {
       cancelled = true;
     };
-  }, [profile, assignedLecturesKey]);
+  }, [profile, assignedLecturesKey, lecturesReloadKey]);
+
+  // Deep-link from Student SGF Library (`?reviewGameId=<gameId>`) -> auto-open on Live Big Board
+  const reviewGameIdParam = searchParams.get('reviewGameId');
+  useEffect(() => {
+    if (!canManage || !classDoc || !reviewGameIdParam || !db) return;
+    let cancelled = false;
+    getDoc(doc(db, 'games', reviewGameIdParam))
+      .then((snap) => {
+        if (cancelled || !snap.exists()) return;
+        const g = { ...snap.data(), id: snap.id } as GameDoc;
+        const title = `${g.blackName} vs ${g.whiteName ?? 'White'}${
+          g.result && g.result !== 'Pending' ? ` (${g.result})` : ''
+        }`;
+        setIncomingSgf({
+          id: g.id,
+          title,
+          sgf: getExportableGameSgf(g),
+        });
+        if (!classDoc.isLive) {
+          void updateClass(classDoc.id, { isLive: true });
+        }
+        setActiveTab('live');
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.delete('reviewGameId');
+            return next;
+          },
+          { replace: true }
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [canManage, classDoc, reviewGameIdParam, setSearchParams]);
 
   const studentGameStats = useMemo(() => {
     if (!profile) return { played: 0, won: 0 };
@@ -542,6 +583,7 @@ export function ClassPage() {
             enrolledStudents={enrolledStudents}
             incomingSgf={incomingSgf}
             onClearIncomingSgf={() => setIncomingSgf(null)}
+            onLecturesChanged={() => setLecturesReloadKey((k) => k + 1)}
           />
         ) : (
           <section className="mx-auto max-w-2xl rounded-2xl border border-stone-200 bg-white px-6 py-12 text-center shadow-xs">

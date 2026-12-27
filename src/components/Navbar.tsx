@@ -56,6 +56,9 @@ export function Navbar() {
                   <NavLink to="/author" className={navLinkClass}>
                     {t.nav.author}
                   </NavLink>
+                  <NavLink to="/sgf-library" className={navLinkClass}>
+                    {t.sgfLibrary.navLabel}
+                  </NavLink>
                 </>
               )}
               {isAdmin && (
