@@ -40,9 +40,13 @@ import {
   TAUGHT_LEVELS,
 } from '../lib/puzzleTags';
 import { parseSgf, type ParsedSgf } from '../lib/sgf';
-import { subscribeToClassesForUser } from '../services/classService';
+import {
+  assignLectureToClass,
+  subscribeToClassesForUser,
+} from '../services/classService';
 import {
   addPuzzleToLecture,
+  cloneLectureTemplate,
   createLecture,
   deleteLecture,
   listLectures,
@@ -136,6 +140,7 @@ export function CurriculumPage() {
   const { profile } = useAuth();
   const { t } = useI18n();
   const isStaff = profile?.role === 'teacher' || profile?.role === 'admin';
+  const isAdmin = profile?.role === 'admin';
 
   const [activeTab, setActiveTab] = useState<MainTab>('lectures');
   const [poolInitialLevel, setPoolInitialLevel] = useState<'all' | PuzzleLevel>('all');
@@ -248,6 +253,7 @@ export function CurriculumPage() {
           loading={lecturesLoading}
           error={lecturesError}
           isStaff={isStaff}
+          isAdmin={isAdmin}
           uid={profile?.uid ?? ''}
           onRefresh={() => void loadLecturesList()}
           onJumpToPool={(initialLevel?: PuzzleLevel) => {
@@ -293,6 +299,7 @@ function LecturesView({
   loading,
   error,
   isStaff,
+  isAdmin,
   uid,
   onRefresh,
   onJumpToPool,
@@ -302,12 +309,16 @@ function LecturesView({
   loading: boolean;
   error: string | null;
   isStaff: boolean;
+  isAdmin: boolean;
   uid: string;
   onRefresh: () => void;
   onJumpToPool: (initialLevel?: PuzzleLevel) => void;
 }) {
   const { t } = useI18n();
   const [levelFilter, setLevelFilter] = useState<'all' | TaughtLevel>('all');
+  const [kindFilter, setKindFilter] = useState<'all' | 'templates' | 'custom'>(
+    'all'
+  );
   const [showCreate, setShowCreate] = useState(false);
   const [openLectureId, setOpenLectureId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -323,6 +334,7 @@ function LecturesView({
   const [igsHomeworkUrl, setIgsHomeworkUrl] = useState('');
   const [igsHomeworkNote, setIgsHomeworkNote] = useState('');
   const [published, setPublished] = useState(true);
+  const [isTemplate, setIsTemplate] = useState(false);
 
   const openLecture = useMemo(
     () =>
@@ -332,11 +344,34 @@ function LecturesView({
     [lectures, openLectureId]
   );
 
+  const templateTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const l of lectures) {
+      if (l.isTemplate) map.set(l.id, l.title);
+    }
+    return map;
+  }, [lectures]);
+
+  const classNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of classes) map.set(c.id, c.name);
+    return map;
+  }, [classes]);
+
+  const masterTemplates = useMemo(
+    () => lectures.filter((l) => Boolean(l.isTemplate)),
+    [lectures]
+  );
+
+  const customLecturesCount = lectures.length - masterTemplates.length;
+
   const groupedByLevel = useMemo(() => {
-    const filtered =
-      levelFilter === 'all'
-        ? lectures
-        : lectures.filter((l) => l.level === levelFilter);
+    const filtered = lectures.filter((l) => {
+      if (levelFilter !== 'all' && l.level !== levelFilter) return false;
+      if (kindFilter === 'templates' && !l.isTemplate) return false;
+      if (kindFilter === 'custom' && l.isTemplate) return false;
+      return true;
+    });
 
     const byLevel = new Map<TaughtLevel, Map<string, LectureDoc[]>>();
     for (const lec of filtered) {
@@ -350,7 +385,36 @@ function LecturesView({
       modMap.set(lec.moduleName, list);
     }
     return byLevel;
-  }, [lectures, levelFilter]);
+  }, [lectures, levelFilter, kindFilter]);
+
+  async function handleQuickPrepNext(template: LectureDoc, cls: ClassDoc) {
+    if (!uid) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const newId = await cloneLectureTemplate({
+        template,
+        targetClassId: cls.id,
+        targetClassName: cls.name,
+        actorUid: uid,
+        published: true,
+      });
+      await assignLectureToClass(cls.id, newId);
+      onRefresh();
+      setOpenLectureId(newId);
+      setFeedback(
+        fmt(t.curriculum.lectures.clonedNotice, {
+          title: `${template.title} (${cls.name})`,
+        })
+      );
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to clone template.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleCreateLecture(e: FormEvent) {
     e.preventDefault();
@@ -369,6 +433,7 @@ function LecturesView({
           igsHomeworkUrl,
           igsHomeworkNote,
           published,
+          isTemplate: isAdmin ? isTemplate : false,
         },
         uid
       );
@@ -376,6 +441,7 @@ function LecturesView({
       setTeacherNotes('');
       setIgsHomeworkUrl('');
       setIgsHomeworkNote('');
+      setIsTemplate(false);
       setShowCreate(false);
       setFeedback(t.curriculum.lectures.createdMsg);
       onRefresh();
@@ -392,10 +458,13 @@ function LecturesView({
     return (
       <LecturePlayer
         lecture={openLecture}
+        allLectures={lectures}
         classes={classes}
         isStaff={isStaff}
+        isAdmin={isAdmin}
         uid={uid}
         onBack={() => setOpenLectureId(null)}
+        onOpenLectureId={(id) => setOpenLectureId(id)}
         onLectureChanged={onRefresh}
         onJumpToPool={onJumpToPool}
       />
@@ -590,15 +659,29 @@ function LecturesView({
           </div>
 
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-stone-700">
-              <input
-                type="checkbox"
-                checked={published}
-                onChange={(e) => setPublished(e.target.checked)}
-                className="h-4 w-4 rounded border-stone-300"
-              />
-              {t.curriculum.lectures.publishNow}
-            </label>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-stone-700">
+                <input
+                  type="checkbox"
+                  checked={published}
+                  onChange={(e) => setPublished(e.target.checked)}
+                  className="h-4 w-4 rounded border-stone-300"
+                />
+                {t.curriculum.lectures.publishNow}
+              </label>
+
+              {isAdmin && (
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-amber-900">
+                  <input
+                    type="checkbox"
+                    checked={isTemplate}
+                    onChange={(e) => setIsTemplate(e.target.checked)}
+                    className="h-4 w-4 rounded border-amber-400 accent-amber-600"
+                  />
+                  {t.curriculum.lectures.markAsTemplateLabel}
+                </label>
+              )}
+            </div>
 
             <button
               type="submit"
@@ -611,33 +694,161 @@ function LecturesView({
         </form>
       )}
 
-      {/* 5 Taught-Level Filter Pills */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => setLevelFilter('all')}
-          className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
-            levelFilter === 'all'
-              ? 'bg-stone-900 text-white'
-              : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
-          }`}
-        >
-          {t.curriculum.lectures.allLevels}
-        </button>
-        {TAUGHT_LEVELS.map((lvl) => (
+      {/* Class Standard Syllabus Progress Tracker (matches Master Templates vs Class Assignments & Clones!) */}
+      {isStaff && classes.length > 0 && (
+        <div className="rounded-2xl border border-amber-200/80 bg-gradient-to-r from-amber-50/60 via-white to-stone-50 p-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-xs font-extrabold text-stone-900">
+              {t.curriculum.lectures.progressHeading}
+            </h2>
+            <span className="text-[11px] font-semibold text-amber-900">
+              {t.curriculum.lectures.filterTemplates}: {masterTemplates.length}
+            </span>
+          </div>
+          {masterTemplates.length === 0 ? (
+            <p className="mt-1.5 text-xs text-stone-500">
+              {t.curriculum.lectures.progressEmptyTemplates}
+            </p>
+          ) : (
+            <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {classes.map((cls) => {
+                const tierTemplates = masterTemplates.filter(
+                  (tm) => tm.level === cls.tier
+                );
+                const assignedSet = new Set(cls.assignedLectureIds);
+                const coveredTemplateIds = new Set<string>();
+                for (const l of lectures) {
+                  if (!assignedSet.has(l.id)) continue;
+                  if (l.isTemplate) coveredTemplateIds.add(l.id);
+                  if (l.templateId) coveredTemplateIds.add(l.templateId);
+                }
+                const doneCount = tierTemplates.filter((tm) =>
+                  coveredTemplateIds.has(tm.id)
+                ).length;
+                const totalCount = tierTemplates.length;
+                const pct =
+                  totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+                const nextTemplate =
+                  tierTemplates.find((tm) => !coveredTemplateIds.has(tm.id)) ??
+                  null;
+
+                return (
+                  <div
+                    key={cls.id}
+                    className="flex flex-col justify-between gap-2 rounded-xl border border-stone-200 bg-white p-3 text-xs"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="truncate font-bold text-stone-900">
+                          🏫 {cls.name}
+                        </span>
+                        <span className="shrink-0 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-900">
+                          {t.common.puzzleLevels[cls.tier]}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-stone-600">
+                        {fmt(t.curriculum.lectures.progressSummary, {
+                          done: doneCount,
+                          total: totalCount,
+                          pct,
+                        })}
+                      </p>
+                      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
+                        <div
+                          className="h-full rounded-full bg-emerald-500 transition-all"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                    {nextTemplate ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleQuickPrepNext(nextTemplate, cls)}
+                        className="cursor-pointer truncate rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-left text-[11px] font-bold text-amber-950 hover:bg-amber-100 disabled:opacity-50"
+                      >
+                        {fmt(t.curriculum.lectures.prepNextLessonBtn, {
+                          title: nextTemplate.title,
+                        })}
+                      </button>
+                    ) : totalCount > 0 ? (
+                      <span className="text-[11px] font-semibold text-emerald-700">
+                        {t.curriculum.lectures.allTemplatesDone}
+                      </span>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Kind Filter (All / Master Templates / Customized Copies) + 5 Taught-Level Filter Pills */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
-            key={lvl}
             type="button"
-            onClick={() => setLevelFilter(lvl)}
-            className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
-              levelFilter === lvl
-                ? 'bg-indigo-700 text-white'
+            onClick={() => setKindFilter('all')}
+            className={`cursor-pointer rounded-full px-3 py-1 text-xs font-bold ${
+              kindFilter === 'all'
+                ? 'bg-stone-900 text-white'
                 : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
             }`}
           >
-            {t.common.puzzleLevels[lvl]}
+            {t.curriculum.lectures.filterAllKinds} ({lectures.length})
           </button>
-        ))}
+          <button
+            type="button"
+            onClick={() => setKindFilter('templates')}
+            className={`cursor-pointer rounded-full px-3 py-1 text-xs font-bold ${
+              kindFilter === 'templates'
+                ? 'bg-amber-600 text-white'
+                : 'border border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100'
+            }`}
+          >
+            {t.curriculum.lectures.filterTemplates} ({masterTemplates.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setKindFilter('custom')}
+            className={`cursor-pointer rounded-full px-3 py-1 text-xs font-bold ${
+              kindFilter === 'custom'
+                ? 'bg-sky-700 text-white'
+                : 'border border-sky-200 bg-sky-50 text-sky-900 hover:bg-sky-100'
+            }`}
+          >
+            {t.curriculum.lectures.filterCustom} ({customLecturesCount})
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setLevelFilter('all')}
+            className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
+              levelFilter === 'all'
+                ? 'bg-stone-900 text-white'
+                : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            {t.curriculum.lectures.allLevels}
+          </button>
+          {TAUGHT_LEVELS.map((lvl) => (
+            <button
+              key={lvl}
+              type="button"
+              onClick={() => setLevelFilter(lvl)}
+              className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
+                levelFilter === lvl
+                  ? 'bg-indigo-700 text-white'
+                  : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              {t.common.puzzleLevels[lvl]}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Grouped Lectures List */}
@@ -685,12 +896,29 @@ function LecturesView({
                           className="group flex cursor-pointer flex-col justify-between rounded-xl border border-stone-200 bg-stone-50/40 p-4 text-left transition hover:border-amber-400 hover:bg-amber-50/40"
                         >
                           <div>
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-semibold text-stone-500">
-                                {fmt(t.curriculum.lectures.puzzlesCount, {
-                                  count: lec.puzzleIds.length,
-                                })}
-                              </span>
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1">
+                                {lec.isTemplate && (
+                                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-950">
+                                    {t.curriculum.lectures.templateBadge}
+                                  </span>
+                                )}
+                                {!lec.isTemplate && lec.templateId && (
+                                  <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-900">
+                                    {t.curriculum.lectures.customCopyBadge}
+                                  </span>
+                                )}
+                                {lec.classId && classNameById.get(lec.classId) && (
+                                  <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-800">
+                                    🏫 {classNameById.get(lec.classId)}
+                                  </span>
+                                )}
+                                <span className="text-[11px] font-semibold text-stone-500">
+                                  {fmt(t.curriculum.lectures.puzzlesCount, {
+                                    count: lec.puzzleIds.length,
+                                  })}
+                                </span>
+                              </div>
                               <span
                                 className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
                                   lec.published
@@ -706,6 +934,15 @@ function LecturesView({
                             <h4 className="mt-2 text-sm font-bold text-stone-900 group-hover:text-amber-800">
                               {lec.title}
                             </h4>
+                            {!lec.isTemplate &&
+                              lec.templateId &&
+                              templateTitleById.get(lec.templateId) && (
+                                <p className="mt-0.5 truncate text-[10px] font-medium text-sky-700">
+                                  {fmt(t.curriculum.lectures.fromTemplateLabel, {
+                                    title: templateTitleById.get(lec.templateId)!,
+                                  })}
+                                </p>
+                              )}
                             {lec.teacherNotes && (
                               <p className="mt-1 line-clamp-2 text-xs text-stone-600">
                                 {lec.teacherNotes}
@@ -766,25 +1003,58 @@ function LecturesView({
  * ========================================================================== */
 function LecturePlayer({
   lecture,
+  allLectures,
   classes,
   isStaff,
+  isAdmin,
   uid,
   onBack,
+  onOpenLectureId,
   onLectureChanged,
   onJumpToPool,
 }: {
   lecture: LectureDoc;
+  allLectures: LectureDoc[];
   classes: ClassDoc[];
   isStaff: boolean;
+  isAdmin: boolean;
   uid: string;
   onBack: () => void;
+  onOpenLectureId: (id: string) => void;
   onLectureChanged: () => void;
   onJumpToPool: () => void;
 }) {
   const { t } = useI18n();
+  const canEditThisLecture = isStaff && (!lecture.isTemplate || isAdmin);
   const origUploadRef = useRef<HTMLInputElement | null>(null);
   const [targetClassId, setTargetClassId] = useState<string>(
     () => classes[0]?.id ?? ''
+  );
+  const [cloneClassId, setCloneClassId] = useState<string>(
+    () => classes.find((c) => c.tier === lecture.level)?.id ?? ''
+  );
+  const [cloneNotice, setCloneNotice] = useState<string | null>(null);
+  const [editingDetails, setEditingDetails] = useState(false);
+  const [editTitle, setEditTitle] = useState(lecture.title);
+  const [editNotes, setEditNotes] = useState(lecture.teacherNotes);
+  const [editIgsUrl, setEditIgsUrl] = useState(lecture.igsHomeworkUrl);
+  const [editIgsNote, setEditIgsNote] = useState(lecture.igsHomeworkNote);
+
+  useEffect(() => {
+    setEditTitle(lecture.title);
+    setEditNotes(lecture.teacherNotes);
+    setEditIgsUrl(lecture.igsHomeworkUrl);
+    setEditIgsNote(lecture.igsHomeworkNote);
+    setEditingDetails(false);
+    setCloneNotice(null);
+  }, [lecture.id, lecture.title, lecture.teacherNotes, lecture.igsHomeworkUrl, lecture.igsHomeworkNote]);
+
+  const sourceTemplateTitle = useMemo(
+    () =>
+      lecture.templateId
+        ? allLectures.find((l) => l.id === lecture.templateId)?.title ?? null
+        : null,
+    [allLectures, lecture.templateId]
   );
   const [livePoll, setLivePoll] = useState<LivePollDoc | null>(null);
   const [livePicks, setLivePicks] = useState<LivePickDoc[]>([]);
@@ -1233,6 +1503,65 @@ function LecturePlayer({
     }
   }
 
+  async function handleToggleTemplate() {
+    if (!isAdmin) return;
+    setBusy(true);
+    try {
+      await updateLecture(lecture.id, { isTemplate: !lecture.isTemplate });
+      onLectureChanged();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCloneForCustomization() {
+    if (!uid) return;
+    setBusy(true);
+    setCloneNotice(null);
+    try {
+      const targetCls = cloneClassId
+        ? classes.find((c) => c.id === cloneClassId) ?? null
+        : null;
+      const newId = await cloneLectureTemplate({
+        template: lecture,
+        targetClassId: targetCls?.id ?? null,
+        targetClassName: targetCls?.name ?? null,
+        actorUid: uid,
+        published: true,
+      });
+      if (targetCls) {
+        await assignLectureToClass(targetCls.id, newId);
+      }
+      onLectureChanged();
+      onOpenLectureId(newId);
+    } catch (err: unknown) {
+      setCloneNotice(
+        `Error: ${err instanceof Error ? err.message : 'Failed to clone lecture.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveLectureDetails(e: FormEvent) {
+    e.preventDefault();
+    if (!canEditThisLecture || !editTitle.trim()) return;
+    setBusy(true);
+    try {
+      await updateLecture(lecture.id, {
+        title: editTitle,
+        teacherNotes: editNotes,
+        igsHomeworkUrl: editIgsUrl,
+        igsHomeworkNote: editIgsNote,
+      });
+      setEditingDetails(false);
+      setCloneNotice(t.curriculum.lectures.savedDetailsNotice);
+      onLectureChanged();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleDeleteLecture() {
     setBusy(true);
     try {
@@ -1256,34 +1585,203 @@ function LecturePlayer({
         </button>
 
         {isStaff && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleTogglePublish()}
-              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-            >
-              {lecture.published
-                ? t.curriculum.lectures.unpublishBtn
-                : t.curriculum.lectures.publishBtn}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleDeleteLecture()}
-              className="cursor-pointer rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50"
-            >
-              {t.common.delete}
-            </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isAdmin && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleToggleTemplate()}
+                className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold ${
+                  lecture.isTemplate
+                    ? 'border border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100'
+                    : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                }`}
+              >
+                {lecture.isTemplate
+                  ? t.curriculum.lectures.toggleTemplateOffBtn
+                  : t.curriculum.lectures.toggleTemplateOnBtn}
+              </button>
+            )}
+            {canEditThisLecture && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setEditingDetails((v) => !v)}
+                  className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+                >
+                  {editingDetails
+                    ? t.common.cancel
+                    : t.curriculum.lectures.editDetailsBtn}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleTogglePublish()}
+                  className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+                >
+                  {lecture.published
+                    ? t.curriculum.lectures.unpublishBtn
+                    : t.curriculum.lectures.publishBtn}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDeleteLecture()}
+                  className="cursor-pointer rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50"
+                >
+                  {t.common.delete}
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
+
+      {cloneNotice && (
+        <div
+          className={`rounded-xl border px-4 py-2 text-xs ${
+            cloneNotice.startsWith('Error:')
+              ? 'border-red-200 bg-red-50 text-red-900'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+          }`}
+        >
+          {cloneNotice}
+        </div>
+      )}
+
+      {/* Master Syllabus Protection & 1-Click Clone-to-Customize Bar */}
+      {isStaff && lecture.isTemplate && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-300 bg-amber-50/80 px-4 py-3 text-xs">
+          <div className="max-w-xl">
+            <span className="inline-block rounded-full bg-amber-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
+              {t.curriculum.lectures.templateBadge}
+            </span>
+            <p className="mt-1 text-amber-950">
+              {t.curriculum.lectures.templateProtectedHint}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {classes.length > 0 && (
+              <select
+                value={cloneClassId}
+                onChange={(e) => setCloneClassId(e.target.value)}
+                className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-800"
+              >
+                <option value="">
+                  {t.curriculum.lectures.cloneTargetClassNone}
+                </option>
+                {classes.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    🏫 {c.name} ({t.common.puzzleLevels[c.tier]})
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleCloneForCustomization()}
+              className="cursor-pointer rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-stone-800 disabled:opacity-50"
+            >
+              {cloneClassId
+                ? t.curriculum.lectures.cloneAndAssignBtn
+                : t.curriculum.lectures.cloneBtn}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Lecture Details Editor (Notes, Title, IGS Homework) */}
+      {editingDetails && canEditThisLecture && (
+        <form
+          onSubmit={handleSaveLectureDetails}
+          className="space-y-3 rounded-2xl border border-stone-200 bg-white p-5 text-xs shadow-xs"
+        >
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className="block font-semibold text-stone-700">
+                {t.curriculum.lectures.titleLabel}
+              </label>
+              <input
+                type="text"
+                required
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-1.5 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-stone-700">
+                {t.curriculum.lectures.igsUrlLabel}
+              </label>
+              <input
+                type="url"
+                value={editIgsUrl}
+                onChange={(e) => setEditIgsUrl(e.target.value)}
+                placeholder="https://internetgoschool.com/..."
+                className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-1.5 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-stone-700">
+                {t.curriculum.lectures.igsNoteLabel}
+              </label>
+              <input
+                type="text"
+                value={editIgsNote}
+                onChange={(e) => setEditIgsNote(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-1.5 text-xs"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block font-semibold text-stone-700">
+                {t.curriculum.lectures.notesLabel}
+              </label>
+              <textarea
+                rows={3}
+                value={editNotes}
+                onChange={(e) => setEditNotes(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-1.5 text-xs"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setEditingDetails(false)}
+              className="cursor-pointer rounded-lg border border-stone-300 px-3 py-1.5 font-semibold text-stone-700 hover:bg-stone-100"
+            >
+              {t.common.cancel}
+            </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="cursor-pointer rounded-lg bg-emerald-600 px-4 py-1.5 font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {t.curriculum.lectures.saveDetailsBtn}
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Lecture Header */}
       <div className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-center gap-2">
+              {lecture.isTemplate && (
+                <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-extrabold text-amber-950">
+                  {t.curriculum.lectures.templateBadge}
+                </span>
+              )}
+              {!lecture.isTemplate && sourceTemplateTitle && (
+                <span className="rounded-full bg-sky-100 px-2.5 py-0.5 text-xs font-bold text-sky-900">
+                  {fmt(t.curriculum.lectures.fromTemplateLabel, {
+                    title: sourceTemplateTitle,
+                  })}
+                </span>
+              )}
               <span className="rounded bg-indigo-100 px-2 py-0.5 text-xs font-bold text-indigo-900">
                 {t.common.puzzleLevels[lecture.level]}
               </span>
@@ -1390,7 +1888,7 @@ function LecturePlayer({
                       {p.objective}
                     </p>
                   </button>
-                  {isStaff && (
+                  {canEditThisLecture && (
                     <div className="mt-1.5 flex items-center gap-1 text-[10px]">
                       <button
                         type="button"

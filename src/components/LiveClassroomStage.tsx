@@ -63,6 +63,7 @@ import {
 } from '../services/gameAnalysisService';
 import {
   addPuzzleToLecture,
+  cloneLectureTemplate,
   createLecture,
   updateLecture,
   type LectureDoc,
@@ -793,11 +794,34 @@ export function LiveClassroomStage({
     setBusy(true);
     setError(null);
     try {
-      // 1) Pick target lecture: selected lecture, or find/create today's class review lecture
+      // 1) Pick target lecture: never mutate a Master Syllabus template directly!
+      //    If teaching from a Master Template, automatically use or clone a class copy for this class.
       let targetLectureId = selectedLectureId;
       if (targetLectureId) {
         const existingLec = lectures.find((l) => l.id === targetLectureId);
-        if (existingLec && !existingLec.published) {
+        if (existingLec?.isTemplate) {
+          const existingClone = lectures.find(
+            (l) =>
+              !l.isTemplate &&
+              l.templateId === existingLec.id &&
+              (l.classId === classDoc.id ||
+                classDoc.assignedLectureIds.includes(l.id))
+          );
+          if (existingClone) {
+            targetLectureId = existingClone.id;
+            if (!existingClone.published) {
+              await updateLecture(targetLectureId, { published: true });
+            }
+          } else {
+            targetLectureId = await cloneLectureTemplate({
+              template: existingLec,
+              targetClassId: classDoc.id,
+              targetClassName: classDoc.name,
+              actorUid: profile.uid,
+              published: true,
+            });
+          }
+        } else if (existingLec && !existingLec.published) {
           await updateLecture(targetLectureId, { published: true });
         }
       } else {
@@ -805,6 +829,7 @@ export function LiveClassroomStage({
         const autoTitle = fmt(ls.replay.autoLectureTitle, { date: today });
         const existingAuto = lectures.find(
           (l) =>
+            !l.isTemplate &&
             l.title === autoTitle &&
             classDoc.assignedLectureIds.includes(l.id)
         );
@@ -819,6 +844,7 @@ export function LiveClassroomStage({
               title: autoTitle,
               level: classDoc.tier,
               moduleName: classDoc.name,
+              classId: classDoc.id,
               published: true,
               order: 100,
             },
@@ -871,7 +897,7 @@ export function LiveClassroomStage({
       }
 
       // Immediately make these saved puzzles available in the Class Recap tab!
-      if (!selectedLectureId) {
+      if (!selectedLectureId || targetLectureId !== selectedLectureId) {
         setSelectedLectureId(targetLectureId);
       }
       setLecturePuzzles((prev) => {

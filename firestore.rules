@@ -525,19 +525,30 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // lectures/{lectureId} (Guojuan IGS-aligned Lecture System)
+    // lectures/{lectureId} (Guojuan IGS-aligned Master Templates + Teacher Class Copies)
     // ---------------------------------------------------------
     match /lectures/{lectureId} {
       allow read: if isTeacherOrAdmin()
         || (isActive() && resource.data.published == true);
-      allow create, update: if isTeacherOrAdmin()
+      allow create: if isTeacherOrAdmin()
         && request.resource.data.title is string
         && request.resource.data.title.size() > 0
         && request.resource.data.level in ['beginner', '15k-9k', '8k-4k', '3k-1k', '1d-3d']
         && request.resource.data.puzzleIds is list
-        && request.resource.data.published is bool;
+        && request.resource.data.published is bool
+        && (request.resource.data.get('isTemplate', false) == false || isAdmin());
+      allow update: if isTeacherOrAdmin()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.level in ['beginner', '15k-9k', '8k-4k', '3k-1k', '1d-3d']
+        && request.resource.data.puzzleIds is list
+        && request.resource.data.published is bool
+        && (resource.data.get('isTemplate', false) == false || isAdmin())
+        && (request.resource.data.get('isTemplate', false) == false || isAdmin());
       allow delete: if isAdmin()
-        || (isTeacher() && resource.data.createdBy == request.auth.uid);
+        || (isTeacher()
+          && resource.data.get('isTemplate', false) == false
+          && resource.data.createdBy == request.auth.uid);
     }
 
     // ---------------------------------------------------------

@@ -34,6 +34,12 @@ export interface LectureDoc {
   igsHomeworkNote: string;
   order: number;
   published: boolean;
+  /** True for standardized school-wide Master Syllabus templates (protected from non-admin edits). */
+  isTemplate?: boolean;
+  /** References the Master Syllabus template ID when cloned & customized for a class. */
+  templateId?: string | null;
+  /** Optional class ID when customized specifically for one class. */
+  classId?: string | null;
   createdBy: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -44,11 +50,15 @@ export interface CreateLectureInput {
   level: TaughtLevel;
   stage?: PuzzleStage;
   moduleName: string;
+  puzzleIds?: string[];
   teacherNotes?: string;
   igsHomeworkUrl?: string;
   igsHomeworkNote?: string;
   order?: number;
   published?: boolean;
+  isTemplate?: boolean;
+  templateId?: string | null;
+  classId?: string | null;
 }
 
 export interface UpdateLectureInput {
@@ -62,6 +72,7 @@ export interface UpdateLectureInput {
   igsHomeworkNote?: string;
   order?: number;
   published?: boolean;
+  isTemplate?: boolean;
 }
 
 function requireDb() {
@@ -102,6 +113,15 @@ function mapLectureDoc(id: string, data: Record<string, unknown>): LectureDoc {
       typeof data.igsHomeworkNote === 'string' ? data.igsHomeworkNote : '',
     order: typeof data.order === 'number' && Number.isFinite(data.order) ? data.order : 1,
     published: Boolean(data.published),
+    isTemplate: Boolean(data.isTemplate),
+    templateId:
+      typeof data.templateId === 'string' && data.templateId.trim()
+        ? data.templateId.trim()
+        : null,
+    classId:
+      typeof data.classId === 'string' && data.classId.trim()
+        ? data.classId.trim()
+        : null,
     createdBy: typeof data.createdBy === 'string' ? data.createdBy : '',
     createdAt: (data.createdAt as Timestamp | null) ?? null,
     updatedAt: (data.updatedAt as Timestamp | null) ?? null,
@@ -160,12 +180,15 @@ export async function createLecture(
     title: input.title.trim(),
     level: input.level,
     moduleName: input.moduleName.trim() || 'General',
-    puzzleIds: [],
+    puzzleIds: Array.isArray(input.puzzleIds) ? [...input.puzzleIds] : [],
     teacherNotes: input.teacherNotes?.trim() ?? '',
     igsHomeworkUrl: input.igsHomeworkUrl?.trim() ?? '',
     igsHomeworkNote: input.igsHomeworkNote?.trim() ?? '',
     order: input.order ?? 1,
     published: Boolean(input.published),
+    isTemplate: Boolean(input.isTemplate),
+    templateId: input.templateId?.trim() || null,
+    classId: input.classId?.trim() || null,
     createdBy: actorUid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -174,6 +197,40 @@ export async function createLecture(
 
   const ref = await addDoc(collection(firestore, 'lectures'), payload);
   return ref.id;
+}
+
+/**
+ * Clones a standardized Master Syllabus template into a customizable teacher/class copy
+ * preserving all puzzles, notes, IGS homework links, and linking back via templateId.
+ */
+export async function cloneLectureTemplate(input: {
+  template: LectureDoc;
+  targetClassId?: string | null;
+  targetClassName?: string | null;
+  actorUid: string;
+  published?: boolean;
+}): Promise<string> {
+  const suffix = input.targetClassName?.trim()
+    ? ` (${input.targetClassName.trim()})`
+    : '';
+  return createLecture(
+    {
+      title: `${input.template.title}${suffix}`,
+      level: input.template.level,
+      stage: input.template.stage,
+      moduleName: input.template.moduleName,
+      puzzleIds: [...input.template.puzzleIds],
+      teacherNotes: input.template.teacherNotes,
+      igsHomeworkUrl: input.template.igsHomeworkUrl,
+      igsHomeworkNote: input.template.igsHomeworkNote,
+      order: input.template.order,
+      published: input.published ?? true,
+      isTemplate: false,
+      templateId: input.template.id,
+      classId: input.targetClassId ?? null,
+    },
+    input.actorUid
+  );
 }
 
 export async function updateLecture(
@@ -204,6 +261,7 @@ export async function updateLecture(
   }
   if (updates.order !== undefined) payload.order = updates.order;
   if (updates.published !== undefined) payload.published = updates.published;
+  if (updates.isTemplate !== undefined) payload.isTemplate = updates.isTemplate;
 
   await updateDoc(doc(firestore, 'lectures', lectureId), payload);
 }
