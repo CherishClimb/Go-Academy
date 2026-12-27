@@ -17,7 +17,7 @@ import { db } from '../config/firebase';
 import type { StoneColor } from '../types/curriculum';
 import type { PuzzleSourceCategory } from '../types/puzzle';
 
-export type ClassroomMode = 'lecture' | 'poll' | 'trial' | 'recap';
+export type ClassroomMode = 'lecture' | 'poll' | 'trial' | 'recap' | 'play';
 
 export interface ClassroomTrialMove {
   x: number;
@@ -79,7 +79,10 @@ function liveClassroomRef(classId: string) {
 function mapClassroomDoc(data: Record<string, unknown>): LiveClassroomDoc {
   const rawMode = data.mode;
   const mode: ClassroomMode =
-    rawMode === 'poll' || rawMode === 'trial' || rawMode === 'recap'
+    rawMode === 'poll' ||
+    rawMode === 'trial' ||
+    rawMode === 'recap' ||
+    rawMode === 'play'
       ? rawMode
       : 'lecture';
 

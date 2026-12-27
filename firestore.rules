@@ -300,7 +300,7 @@ service cloud.firestore {
 
     function validGame(data, gameId) {
       return data.keys().hasOnly(['id', 'classId', 'boardSize', 'ruleset', 'handicap', 'komi',
-          'timeControl', 'clock', 'scoring', 'status', 'scheduledTime', 'pairedByTeacher',
+          'timeControl', 'clock', 'scoring', 'status', 'sessionType', 'scheduledTime', 'pairedByTeacher',
           'blackUid', 'blackName', 'whiteUid', 'whiteName', 'toPlay', 'moves',
           'consecutivePasses', 'result', 'sgf', 'reviewRequested', 'reviewedAt',
           'version', 'createdAt', 'updatedAt', 'finishedAt'])
@@ -309,6 +309,7 @@ service cloud.firestore {
         && (!('ruleset' in data) || data.ruleset in ['chinese', 'japanese'])
         && data.komi is number && data.komi >= 0 && data.komi <= 15
         && data.status in ['scheduled', 'open', 'active', 'scoring', 'finished', 'cancelled']
+        && (!('sessionType' in data) || data.sessionType in ['in_class', 'after_class'])
         && (!('scheduledTime' in data) || data.scheduledTime == null || (data.scheduledTime is string && data.scheduledTime.size() <= 80))
         && (!('pairedByTeacher' in data) || data.pairedByTeacher is bool)
         && data.blackUid is string && data.blackName is string && data.blackName.size() > 0
@@ -328,7 +329,7 @@ service cloud.firestore {
     function cancelGame(before, after) {
       return ((before.status == 'open'
           && (request.auth.uid == before.blackUid || phase3Teacher(before.classId)))
-        || (before.status == 'scheduled' && phase3Teacher(before.classId)))
+        || (before.status in ['scheduled', 'active'] && phase3Teacher(before.classId)))
         && after.status == 'cancelled'
         && after.diff(before).affectedKeys().hasOnly(['status', 'version', 'updatedAt']);
     }
@@ -362,13 +363,13 @@ service cloud.firestore {
     // Prefix equality prevents rewriting earlier moves, even repeated passes.
     // Rules do not implement flood-fill, suicide or ko; the pure client engine does.
     function playGame(before, after) {
-      let move = after.moves[before.moves.size()];
       return before.status == 'active' && after.status in ['active', 'scoring', 'finished']
         && request.auth.uid == (before.toPlay == 'B' ? before.blackUid : before.whiteUid)
         && after.moves.size() == before.moves.size() + 1
-        && after.moves == before.moves.concat([move]) && validNewMove(move, before)
+        && after.moves == before.moves.concat([after.moves[before.moves.size()]])
+        && validNewMove(after.moves[before.moves.size()], before)
         && after.toPlay == (before.toPlay == 'B' ? 'W' : 'B')
-        && after.consecutivePasses == (move.type == 'pass' ? before.consecutivePasses + 1 : 0)
+        && after.consecutivePasses == (after.moves[before.moves.size()].type == 'pass' ? before.consecutivePasses + 1 : 0)
         && ((after.consecutivePasses == 2 && after.status == 'scoring' && after.scoring is map)
           || (after.consecutivePasses == 2 && after.status == 'finished'
             && after.result is string && after.sgf is string && after.finishedAt == request.time)
@@ -428,7 +429,9 @@ service cloud.firestore {
     }
 
     match /games/{gameId} {
-      allow read: if phase3Member(resource.data.classId);
+      // Allow all active approved academy members to read/query class games
+      // (avoids Firestore's query-time rejection of dynamic get(.../$(resource.data.classId)) on list queries).
+      allow read: if isActive();
       allow create: if validGame(request.resource.data, gameId)
         && request.resource.data.version == 1
         && request.resource.data.moves.size() == 0 && request.resource.data.consecutivePasses == 0
@@ -442,7 +445,7 @@ service cloud.firestore {
             && request.resource.data.whiteUid == null && request.resource.data.whiteName == null
             && request.resource.data.status == 'open')
           || (phase3Teacher(request.resource.data.classId)
-            && request.resource.data.status == 'scheduled'
+            && request.resource.data.status in ['scheduled', 'active']
             && request.resource.data.whiteUid is string
             && request.resource.data.whiteName is string && request.resource.data.whiteName.size() > 0)
         );

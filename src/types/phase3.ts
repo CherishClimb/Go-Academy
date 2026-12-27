@@ -28,6 +28,8 @@ export type GameStatus =
   | 'finished'
   | 'cancelled';
 
+export type GameSessionType = 'in_class' | 'after_class';
+
 export interface TimeControlConfig {
   mainSec: number;
   byoYomiSec: number;
@@ -67,6 +69,8 @@ export interface GameDoc {
   clock?: GameClockState | null;
   scoring?: GameScoringState | null;
   status: GameStatus;
+  /** Distinguishes live in-class matches from after-class scheduled/open matches. */
+  sessionType?: GameSessionType;
   /** Agreed/routine match time label (e.g. "Sat 15:00" or "2026-05-09 15:00"), editable by players or teacher. */
   scheduledTime?: string | null;
   /** True when created by a teacher as an official class pairing. */

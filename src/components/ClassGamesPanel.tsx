@@ -84,7 +84,7 @@ export function ClassGamesPanel({
     return subscribeToClassGames(
       classDoc.id,
       (list) => setGames(list.filter((g) => g.status !== 'cancelled')),
-      () => {}
+      (err) => setFeedback(err.message)
     );
   }, [classDoc.id]);
 
@@ -98,7 +98,10 @@ export function ClassGamesPanel({
   }, [handicap, maxHandicap]);
 
   const { upcomingGames, finishedGames } = useMemo(() => {
-    const upcoming = games.filter((g) => g.status !== 'finished');
+    // Active/scheduled list focuses on after-class matches; archive keeps all finished SGFs (including in-class)
+    const upcoming = games.filter(
+      (g) => g.status !== 'finished' && g.sessionType !== 'in_class'
+    );
     const finished = games.filter((g) => g.status === 'finished');
     return { upcomingGames: upcoming, finishedGames: finished };
   }, [games]);

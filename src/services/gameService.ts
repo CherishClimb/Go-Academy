@@ -223,6 +223,7 @@ export async function createOpenGame(input: {
       clock,
       scoring: null,
       status: 'open',
+      sessionType: 'after_class',
       scheduledTime: null,
       pairedByTeacher: false,
       blackUid: input.creatorUid,
@@ -307,7 +308,92 @@ export async function createScheduledGame(input: {
       clock,
       scoring: null,
       status: 'scheduled',
+      sessionType: 'after_class',
       scheduledTime: input.scheduledTime?.trim() || null,
+      pairedByTeacher: true,
+      blackUid: input.blackUid,
+      blackName: input.blackName.trim(),
+      whiteUid: input.whiteUid,
+      whiteName: input.whiteName.trim(),
+      toPlay: initial.toPlay,
+      moves: [],
+      consecutivePasses: 0,
+      result: null,
+      sgf: null,
+      reviewRequested: false,
+      reviewedAt: null,
+      version: 1,
+      createdAt: null,
+      updatedAt: null,
+      finishedAt: null,
+    };
+    checkPayloadSize(game);
+    transaction.set(ref, {
+      ...game,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+  return ref.id;
+}
+
+/**
+ * Teacher starts a live in-class match directly in 'active' status so paired students
+ * immediately play inside the Live Classroom while the teacher watches every board live.
+ */
+export async function createInClassGame(input: {
+  classId: string;
+  actorUid: string;
+  blackUid: string;
+  blackName: string;
+  whiteUid: string;
+  whiteName: string;
+  boardSize: BoardSize;
+  ruleset?: GoRuleset;
+  handicap: number;
+  komi?: number;
+  timeControl?: TimeControlConfig | null;
+}): Promise<string> {
+  requireActor(input.actorUid);
+  if (!input.blackUid || !input.whiteUid || input.blackUid === input.whiteUid) {
+    throw new Error('Two distinct players are required.');
+  }
+  if (!input.blackName.trim() || !input.whiteName.trim()) {
+    throw new Error('Both player names are required.');
+  }
+  const ruleset: GoRuleset = input.ruleset ?? 'chinese';
+  const komi = input.komi ?? defaultKomiFor(ruleset, input.handicap);
+  const initial = createPosition(input.boardSize, input.handicap);
+  const tc = input.timeControl ?? null;
+  const clock: GameClockState | null = tc
+    ? {
+        blackMainSec: tc.mainSec,
+        whiteMainSec: tc.mainSec,
+        blackPeriods: tc.byoYomiPeriods,
+        whitePeriods: tc.byoYomiPeriods,
+        lastMoveAtMs: Date.now(),
+      }
+    : null;
+
+  const ref = doc(collection(requireDb(), 'games'));
+  await runTransaction(requireDb(), async (transaction) => {
+    const access = await classAccess(transaction, input.classId, input.actorUid);
+    if (!access.teacher) {
+      throw new Error('Class teacher or admin required to start in-class matches.');
+    }
+    const game: GameDoc = {
+      id: ref.id,
+      classId: input.classId,
+      boardSize: input.boardSize,
+      ruleset,
+      handicap: input.handicap,
+      komi,
+      timeControl: tc,
+      clock,
+      scoring: null,
+      status: 'active',
+      sessionType: 'in_class',
+      scheduledTime: null,
       pairedByTeacher: true,
       blackUid: input.blackUid,
       blackName: input.blackName.trim(),
@@ -399,9 +485,9 @@ async function changeGame(
 
 export function cancelOpenGame(gameId: string, actorUid: string) {
   return changeGame(gameId, actorUid, (game, access) => {
-    if (game.status === 'scheduled') {
+    if (game.status === 'scheduled' || game.status === 'active') {
       if (!access.teacher) {
-        throw new Error('Only class teacher or admin can cancel scheduled pairings.');
+        throw new Error('Only class teacher or admin can cancel this match.');
       }
       return { status: 'cancelled' };
     }

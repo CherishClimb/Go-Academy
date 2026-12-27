@@ -6,13 +6,18 @@ import {
   type BoardPoint,
   type BoardStone,
 } from './AuthorGoBoard';
+import { InClassMatchStage } from './InClassMatchStage';
 import { VariationTreeGraph } from './VariationTreeGraph';
 import { WarmupLeaderboard } from './WarmupLeaderboard';
 import { WarmupRunner } from './WarmupRunner';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
-import { replayPositionWithCaptures } from '../lib/goScoring';
-import { parseSgf } from '../lib/sgf';
+import {
+  defaultKomiFor,
+  replayPositionWithCaptures,
+  type GoRuleset,
+} from '../lib/goScoring';
+import { exportGameToSgf, parseSgf } from '../lib/sgf';
 import { playStoneClick } from '../lib/stoneSound';
 import { buildUnifiedMoveTree, resolveTreePath } from '../lib/variationTree';
 import {
@@ -40,6 +45,10 @@ import {
   type LiveClassroomDoc,
 } from '../services/classroomService';
 import { assignLectureToClass } from '../services/classService';
+import {
+  createInClassGame,
+  subscribeToClassGames,
+} from '../services/gameService';
 import { updateLecture, type LectureDoc } from '../services/lectureService';
 import {
   aggregatePicksByPoint,
@@ -69,7 +78,8 @@ import {
 } from '../services/warmupService';
 import type { StoneColor } from '../types/curriculum';
 import type { ClassDoc, UserProfile } from '../types/models';
-import type { GameMove } from '../lib/goEngine';
+import type { GameDoc, TimeControlConfig } from '../types/phase3';
+import type { BoardSize, GameMove } from '../lib/goEngine';
 
 interface IncomingSgfPayload {
   id: string;
@@ -190,9 +200,9 @@ export function LiveClassroomStage({
   const boardSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Teacher console controls
-  const [consoleTab, setConsoleTab] = useState<'poll' | 'trial' | 'recap'>(
-    'poll'
-  );
+  const [consoleTab, setConsoleTab] = useState<
+    'poll' | 'trial' | 'recap' | 'play'
+  >('poll');
   const [showPickNames, setShowPickNames] = useState(true);
   const [selectedTrialStudentUid, setSelectedTrialStudentUid] = useState('');
   const [recapDuration, setRecapDuration] = useState<WarmupDurationSec>(180);
@@ -200,6 +210,17 @@ export function LiveClassroomStage({
   const [recapDepth, setRecapDepth] = useState<WarmupMoveDepth>(0);
   const [starAwardedMap, setStarAwardedMap] = useState<Record<string, boolean>>(
     {}
+  );
+
+  // In-class live matches state (only subscribed when classroom.mode === 'play' or teacher opens 'play' console tab!)
+  const [classGames, setClassGames] = useState<GameDoc[]>([]);
+  const [playBlackUid, setPlayBlackUid] = useState('');
+  const [playWhiteUid, setPlayWhiteUid] = useState('');
+  const [playBoardSize, setPlayBoardSize] = useState<BoardSize>(19);
+  const [playRuleset, setPlayRuleset] = useState<GoRuleset>('chinese');
+  const [playHandicap, setPlayHandicap] = useState<number>(0);
+  const [playClock, setPlayClock] = useState<'none' | 'fast' | 'standard'>(
+    'fast'
   );
 
   // Student local controls
@@ -236,6 +257,21 @@ export function LiveClassroomStage({
       unsub3();
     };
   }, [classDoc.id]);
+
+  // Subscribe to class games ONLY while in-class play mode or Play console tab is open (zero wasted reads!)
+  const needInClassGames =
+    classroom?.mode === 'play' || (isTeacherView && consoleTab === 'play');
+  useEffect(() => {
+    if (!needInClassGames) {
+      setClassGames([]);
+      return;
+    }
+    return subscribeToClassGames(
+      classDoc.id,
+      (list) => setClassGames(list),
+      (err) => setError(err.message)
+    );
+  }, [classDoc.id, needInClassGames]);
 
   // Subscribe to picks for active poll
   useEffect(() => {
@@ -1046,6 +1082,156 @@ export function LiveClassroomStage({
     }
   };
 
+  // In-class Play helpers (teacher pairs & starts live classroom matches)
+  const IN_CLASS_CLOCKS: Record<
+    'none' | 'fast' | 'standard',
+    TimeControlConfig | null
+  > = {
+    none: null,
+    fast: { mainSec: 600, byoYomiSec: 30, byoYomiPeriods: 3 },
+    standard: { mainSec: 1200, byoYomiSec: 30, byoYomiPeriods: 3 },
+  };
+
+  const playParticipants = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    for (const s of enrolledStudents) map.set(s.uid, s);
+    map.set(profile.uid, profile);
+    return Array.from(map.values());
+  }, [enrolledStudents, profile]);
+
+  const ensurePlayModeActive = async () => {
+    if (livePoll?.active) await closeLivePoll(classDoc.id);
+    if (activeWarmup?.active) await stopClassWarmup(classDoc.id);
+    if (classroom) {
+      await setClassroomMode(classDoc.id, profile.uid, 'play');
+    } else {
+      await publishClassroomBoard({
+        classId: classDoc.id,
+        actorUid: profile.uid,
+        mode: 'play',
+        title: ls.inClassPlay.tabLabel,
+        boardSize: playBoardSize,
+        toPlay: 'B',
+        baseStones: [],
+      });
+    }
+  };
+
+  const handleStartSingleInClassGame = async () => {
+    const black = playParticipants.find((p) => p.uid === playBlackUid);
+    const white = playParticipants.find((p) => p.uid === playWhiteUid);
+    if (!black || !white || black.uid === white.uid) {
+      setError(t.games.selectTwoPlayersError);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await createInClassGame({
+        classId: classDoc.id,
+        actorUid: profile.uid,
+        blackUid: black.uid,
+        blackName: black.displayName,
+        whiteUid: white.uid,
+        whiteName: white.displayName,
+        boardSize: playBoardSize,
+        ruleset: playRuleset,
+        handicap: playHandicap,
+        komi: defaultKomiFor(playRuleset, playHandicap),
+        timeControl: IN_CLASS_CLOCKS[playClock],
+      });
+      await ensurePlayModeActive();
+      setPlayBlackUid('');
+      setPlayWhiteUid('');
+      setNotice(
+        fmt(ls.inClassPlay.startedSingleNotice, {
+          black: black.displayName,
+          white: white.displayName,
+        })
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAutoPairInClassGames = async () => {
+    if (enrolledStudents.length < 2) {
+      setError(t.games.needTwoStudentsAutoPair);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const shuffled = [...enrolledStudents].sort(() => Math.random() - 0.5);
+      let count = 0;
+      for (let i = 0; i + 1 < shuffled.length; i += 2) {
+        const b = shuffled[i];
+        const w = shuffled[i + 1];
+        await createInClassGame({
+          classId: classDoc.id,
+          actorUid: profile.uid,
+          blackUid: b.uid,
+          blackName: b.displayName,
+          whiteUid: w.uid,
+          whiteName: w.displayName,
+          boardSize: playBoardSize,
+          ruleset: playRuleset,
+          handicap: playHandicap,
+          komi: defaultKomiFor(playRuleset, playHandicap),
+          timeControl: IN_CLASS_CLOCKS[playClock],
+        });
+        count += 1;
+      }
+      await ensurePlayModeActive();
+      setNotice(fmt(ls.inClassPlay.autoStartedNotice, { count }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExitInClassPlay = async () => {
+    if (!classroom) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await setClassroomMode(classDoc.id, profile.uid, 'lecture');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReviewInClassGameOnBigBoard = async (game: GameDoc) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const sgfText = game.sgf || exportGameToSgf(game);
+      const extracted = extractMainLineMoves(sgfText);
+      const nextSgf: LoadedSgfState = {
+        title: `${game.blackName} vs ${game.whiteName ?? 'White'}${game.result ? ` (${game.result})` : ''}`,
+        boardSize: extracted.boardSize,
+        handicap: extracted.handicap,
+        moves: extracted.moves,
+        moveIndex: extracted.moves.length,
+      };
+      setLoadedSgf(nextSgf);
+      setPushedPuzzle(null);
+      setActiveTreePath([]);
+      await broadcastSgfState(nextSgf, nextSgf.moveIndex);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // Student hand-raise state
   const isMyHandRaised = Boolean(
     classroom?.handRaises.some((h) => h.uid === profile.uid)
@@ -1085,6 +1271,18 @@ export function LiveClassroomStage({
   // STUDENT VIEW — Ultra-clean, zero clutter, automatic Class Recap takeover!
   // =========================================================================
   if (!isTeacherView) {
+    // Auto-enter In-Class Live Match when teacher starts In-Class Play!
+    if (classroom?.mode === 'play') {
+      return (
+        <InClassMatchStage
+          classId={classDoc.id}
+          profile={profile}
+          isTeacherView={false}
+          games={classGames}
+        />
+      );
+    }
+
     // Auto-enter Class Recap quiz with ZERO clicks when teacher launches it,
     // and automatically return to the teacher's live board as soon as teacher ends recap or pushes a board!
     if (activeWarmup?.active && (!classroom || classroom.mode === 'recap')) {
@@ -1489,7 +1687,18 @@ export function LiveClassroomStage({
 
       {/* Main 2-Column Teaching Stage */}
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_350px] lg:items-start">
-        {/* LEFT COLUMN: Big Synced Board + Compact Teacher-Only Variation Tree Below */}
+        {/* LEFT COLUMN: Live Multi-Board Monitor (in Play mode) OR Big Synced Teaching Board */}
+        {classroom?.mode === 'play' ? (
+          <div ref={boardSectionRef}>
+            <InClassMatchStage
+              classId={classDoc.id}
+              profile={profile}
+              isTeacherView
+              games={classGames}
+              onReviewOnBigBoard={(g) => void handleReviewInClassGameOnBigBoard(g)}
+            />
+          </div>
+        ) : (
         <div
           ref={boardSectionRef}
           className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs"
@@ -1718,15 +1927,16 @@ export function LiveClassroomStage({
               </div>
             )}
         </div>
+        )}
 
         {/* RIGHT COLUMN: Streamlined Teacher Classroom Action Console */}
         <div className="rounded-2xl border border-stone-200 bg-white shadow-xs">
-          {/* 3 Clean Action Mode Tabs */}
-          <div className="grid grid-cols-3 border-b border-stone-200 text-xs font-bold">
+          {/* 4 Clean Action Mode Tabs */}
+          <div className="grid grid-cols-4 border-b border-stone-200 text-[11px] font-bold">
             <button
               type="button"
               onClick={() => setConsoleTab('poll')}
-              className={`relative px-2 py-3 text-center transition ${
+              className={`relative px-1.5 py-3 text-center transition ${
                 consoleTab === 'poll'
                   ? 'border-b-2 border-stone-900 text-stone-900'
                   : 'text-stone-500 hover:text-stone-800'
@@ -1734,13 +1944,13 @@ export function LiveClassroomStage({
             >
               🎯 {ls.tabPoll}
               {isPollActive && (
-                <span className="ml-1 inline-block h-2 w-2 rounded-full bg-amber-500" />
+                <span className="ml-0.5 inline-block h-1.5 w-1.5 rounded-full bg-amber-500" />
               )}
             </button>
             <button
               type="button"
               onClick={() => setConsoleTab('trial')}
-              className={`relative px-2 py-3 text-center transition ${
+              className={`relative px-1.5 py-3 text-center transition ${
                 consoleTab === 'trial'
                   ? 'border-b-2 border-stone-900 text-stone-900'
                   : 'text-stone-500 hover:text-stone-800'
@@ -1748,7 +1958,7 @@ export function LiveClassroomStage({
             >
               ✋ {ls.tabTrial}
               {(classroom?.handRaises.length ?? 0) > 0 && (
-                <span className="ml-1 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] text-white">
+                <span className="ml-0.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] text-white">
                   {classroom?.handRaises.length}
                 </span>
               )}
@@ -1756,7 +1966,7 @@ export function LiveClassroomStage({
             <button
               type="button"
               onClick={() => setConsoleTab('recap')}
-              className={`relative px-2 py-3 text-center transition ${
+              className={`relative px-1.5 py-3 text-center transition ${
                 consoleTab === 'recap'
                   ? 'border-b-2 border-stone-900 text-stone-900'
                   : 'text-stone-500 hover:text-stone-800'
@@ -1764,7 +1974,21 @@ export function LiveClassroomStage({
             >
               ⏱ {ls.tabRecap}
               {activeWarmup?.active && (
-                <span className="ml-1 inline-block h-2 w-2 rounded-full bg-emerald-500" />
+                <span className="ml-0.5 inline-block h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConsoleTab('play')}
+              className={`relative px-1.5 py-3 text-center transition ${
+                consoleTab === 'play'
+                  ? 'border-b-2 border-stone-900 text-stone-900'
+                  : 'text-stone-500 hover:text-stone-800'
+              }`}
+            >
+              ⚔️ {ls.inClassPlay.tabLabel}
+              {classroom?.mode === 'play' && (
+                <span className="ml-0.5 inline-block h-1.5 w-1.5 rounded-full bg-emerald-500" />
               )}
             </button>
           </div>
@@ -2171,6 +2395,152 @@ export function LiveClassroomStage({
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* CONSOLE TAB 4: In-Class Live Play Pairing & Multi-Board Watch */}
+            {consoleTab === 'play' && (
+              <div className="space-y-3">
+                <p className="text-xs text-stone-500">
+                  {ls.inClassPlay.consoleDesc}
+                </p>
+
+                {classroom?.mode === 'play' ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleExitInClassPlay()}
+                    className="w-full cursor-pointer rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100"
+                  >
+                    ⏹ {ls.inClassPlay.endPlayReturnBtn}
+                  </button>
+                ) : (
+                  classGames.some(
+                    (g) =>
+                      g.sessionType === 'in_class' &&
+                      (g.status === 'active' || g.status === 'scoring')
+                  ) && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void ensurePlayModeActive()}
+                      className="w-full cursor-pointer rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+                    >
+                      👁️ {ls.inClassPlay.resumeMonitorBtn}
+                    </button>
+                  )
+                )}
+
+                <div className="space-y-2.5 rounded-xl border border-stone-200 bg-stone-50 p-3 text-xs">
+                  <div className="grid grid-cols-3 gap-1">
+                    {([9, 13, 19] as const).map((sz) => (
+                      <button
+                        key={sz}
+                        type="button"
+                        onClick={() => {
+                          setPlayBoardSize(sz);
+                          if (sz === 9 && playHandicap > 5) setPlayHandicap(0);
+                        }}
+                        className={`cursor-pointer rounded-lg py-1 font-bold ${
+                          playBoardSize === sz
+                            ? 'bg-stone-900 text-white'
+                            : 'border border-stone-300 bg-white text-stone-700'
+                        }`}
+                      >
+                        {sz}×{sz}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={playRuleset}
+                      onChange={(e) =>
+                        setPlayRuleset(e.target.value as GoRuleset)
+                      }
+                      className="rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-[11px]"
+                    >
+                      <option value="chinese">{t.games.rulesetBadgeChinese}</option>
+                      <option value="japanese">{t.games.rulesetBadgeEuropean}</option>
+                    </select>
+                    <select
+                      value={playClock}
+                      onChange={(e) =>
+                        setPlayClock(
+                          e.target.value as 'none' | 'fast' | 'standard'
+                        )
+                      }
+                      className="rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-[11px]"
+                    >
+                      <option value="none">{t.games.clocks.none}</option>
+                      <option value="fast">{t.games.clocks.fast}</option>
+                      <option value="standard">{t.games.clocks.standard}</option>
+                    </select>
+                  </div>
+
+                  <select
+                    value={playHandicap}
+                    onChange={(e) => setPlayHandicap(Number(e.target.value))}
+                    className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-[11px]"
+                  >
+                    {[0, 2, 3, 4, 5, 6, 7, 8, 9]
+                      .filter((h) => h <= (playBoardSize === 9 ? 5 : 9))
+                      .map((h) => (
+                        <option key={h} value={h}>
+                          {h === 0
+                            ? t.games.handicapEven
+                            : fmt(t.games.handicapN, { n: h })}
+                        </option>
+                      ))}
+                  </select>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={playBlackUid}
+                      onChange={(e) => setPlayBlackUid(e.target.value)}
+                      className="rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-[11px]"
+                    >
+                      <option value="">● {t.games.blackPlayer}</option>
+                      {playParticipants.map((p) => (
+                        <option key={p.uid} value={p.uid}>
+                          {p.displayName}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={playWhiteUid}
+                      onChange={(e) => setPlayWhiteUid(e.target.value)}
+                      className="rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-[11px]"
+                    >
+                      <option value="">○ {t.games.whitePlayer}</option>
+                      {playParticipants.map((p) => (
+                        <option key={p.uid} value={p.uid}>
+                          {p.displayName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={busy || !playBlackUid || !playWhiteUid}
+                    onClick={() => void handleStartSingleInClassGame()}
+                    className="w-full cursor-pointer rounded-lg bg-stone-900 px-3 py-2 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40"
+                  >
+                    ⚔️ {ls.inClassPlay.startSingleBtn}
+                  </button>
+
+                  {enrolledStudents.length >= 2 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleAutoPairInClassGames()}
+                      className="w-full cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-40"
+                    >
+                      ✨ {ls.inClassPlay.autoPairClassBtn}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>
