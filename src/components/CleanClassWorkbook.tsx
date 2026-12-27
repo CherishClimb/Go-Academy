@@ -610,10 +610,27 @@ export function CleanClassWorkbook({
           {/* Header Row */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-xs font-bold text-stone-700">
                   {puzzleIndex + 1} / {activeList.length}
                 </span>
+                {currentPoolPuzzle.sourceCategory && (
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                      currentPoolPuzzle.sourceCategory === 'teacher'
+                        ? 'bg-teal-100 text-teal-900'
+                        : currentPoolPuzzle.sourceCategory === 'pro'
+                          ? 'bg-purple-100 text-purple-900'
+                          : 'bg-sky-100 text-sky-900'
+                    }`}
+                  >
+                    {
+                      t.author.tagging.sourceCategories[
+                        currentPoolPuzzle.sourceCategory
+                      ]
+                    }
+                  </span>
+                )}
                 <span className="text-xs font-semibold text-stone-600">
                   {currentPoolPuzzle.toPlay === 'B'
                     ? `● ${cw.blackToPlay}`
@@ -625,11 +642,13 @@ export function CleanClassWorkbook({
                   </span>
                 )}
               </div>
-              <h3 className="mt-1 truncate text-base font-bold text-stone-900">
-                {currentPoolPuzzle.title}
-              </h3>
+              {isTeacherView && (
+                <h3 className="mt-1 truncate text-sm font-bold text-stone-800">
+                  {currentPoolPuzzle.title}
+                </h3>
+              )}
               {currentPoolPuzzle.objective && (
-                <p className="text-xs text-stone-500">
+                <p className="mt-1 text-xs text-stone-500">
                   {currentPoolPuzzle.objective}
                 </p>
               )}

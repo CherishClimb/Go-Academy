@@ -15,6 +15,7 @@ import type {
 } from '../components/AuthorGoBoard';
 import { db } from '../config/firebase';
 import type { StoneColor } from '../types/curriculum';
+import type { PuzzleSourceCategory } from '../types/puzzle';
 
 export type ClassroomMode = 'lecture' | 'poll' | 'trial' | 'recap';
 
@@ -47,6 +48,7 @@ export interface LiveClassroomDoc {
   puzzleIndex: number;
   title: string;
   objective: string;
+  sourceCategory: PuzzleSourceCategory | null;
   boardSize: number;
   toPlay: StoneColor;
   baseStones: BoardStone[];
@@ -90,6 +92,12 @@ function mapClassroomDoc(data: Record<string, unknown>): LiveClassroomDoc {
       : 0,
     title: typeof data.title === 'string' ? data.title : '',
     objective: typeof data.objective === 'string' ? data.objective : '',
+    sourceCategory:
+      data.sourceCategory === 'teacher' ||
+      data.sourceCategory === 'pro' ||
+      data.sourceCategory === 'student'
+        ? data.sourceCategory
+        : null,
     boardSize:
       typeof data.boardSize === 'number' &&
       data.boardSize >= 2 &&
@@ -248,6 +256,7 @@ export async function publishClassroomBoard(params: {
   puzzleIndex?: number;
   title: string;
   objective?: string;
+  sourceCategory?: PuzzleSourceCategory | null;
   boardSize: number;
   toPlay: StoneColor;
   baseStones: readonly BoardStone[];
@@ -263,6 +272,7 @@ export async function publishClassroomBoard(params: {
     puzzleIndex: params.puzzleIndex ?? 0,
     title: params.title.trim(),
     objective: (params.objective ?? '').trim(),
+    sourceCategory: params.sourceCategory ?? null,
     boardSize: params.boardSize,
     toPlay: params.toPlay,
     baseStones: params.baseStones.map((s) => ({

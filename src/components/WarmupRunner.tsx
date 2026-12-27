@@ -585,7 +585,24 @@ export function WarmupRunner({
       {/* Board + Turn Prompt */}
       <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-xs sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {currentPuzzle.sourceCategory && (
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                  currentPuzzle.sourceCategory === 'teacher'
+                    ? 'bg-teal-100 text-teal-900'
+                    : currentPuzzle.sourceCategory === 'pro'
+                      ? 'bg-purple-100 text-purple-900'
+                      : 'bg-sky-100 text-sky-900'
+                }`}
+              >
+                {
+                  t.author.tagging.sourceCategories[
+                    currentPuzzle.sourceCategory
+                  ]
+                }
+              </span>
+            )}
             <span
               className={`inline-block h-3.5 w-3.5 rounded-full border ${
                 currentPuzzle.toPlay === 'B'
@@ -598,9 +615,11 @@ export function WarmupRunner({
                 ? t.author.blackToPlayShort
                 : t.author.whiteToPlayShort}
             </span>
-            <span className="text-xs text-stone-500">
-              · {currentPuzzle.objective}
-            </span>
+            {currentPuzzle.objective && (
+              <span className="text-xs text-stone-500">
+                · {currentPuzzle.objective}
+              </span>
+            )}
           </div>
 
           <span className="text-xs text-stone-400">

@@ -400,6 +400,7 @@ export function LiveClassroomStage({
           puzzleIndex: index,
           title: puzzle.title,
           objective: puzzle.objective,
+          sourceCategory: puzzle.sourceCategory ?? null,
           boardSize: puzzle.boardSize,
           toPlay: overrideToPlay ?? puzzle.toPlay,
           baseStones: overrideStones ?? puzzle.stones,
@@ -1004,6 +1005,7 @@ export function LiveClassroomStage({
           puzzleIndex: 0,
           title: inlineMatch.title,
           objective: inlineMatch.objective,
+          sourceCategory: inlineMatch.sourceCategory ?? null,
           boardSize: inlineMatch.boardSize,
           toPlay: inlineMatch.toPlay,
           baseStones: inlineMatch.stones,
@@ -1188,23 +1190,37 @@ export function LiveClassroomStage({
           </div>
         ) : (
           <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-xs sm:p-5">
-            {/* Minimal top status bar */}
+            {/* Minimal top status bar (Students never see raw SGF filenames — only clean source tag + turn + objective) */}
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
-                <h2 className="truncate text-base font-bold text-stone-900">
-                  {classroom.title || classDoc.name}
-                </h2>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {classroom.sourceCategory && (
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                        classroom.sourceCategory === 'teacher'
+                          ? 'bg-teal-100 text-teal-900'
+                          : classroom.sourceCategory === 'pro'
+                            ? 'bg-purple-100 text-purple-900'
+                            : 'bg-sky-100 text-sky-900'
+                      }`}
+                    >
+                      {t.author.tagging.sourceCategories[classroom.sourceCategory]}
+                    </span>
+                  )}
+                  <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2.5 py-0.5 text-xs font-semibold text-stone-700">
+                    {classroom.toPlay === 'B' ? '●' : '○'}{' '}
+                    {classroom.toPlay === 'B'
+                      ? ls.blackToPlay
+                      : ls.whiteToPlay}
+                  </span>
+                </div>
                 {classroom.objective && (
-                  <p className="text-xs text-stone-500">{classroom.objective}</p>
+                  <p className="mt-1 text-xs text-stone-500">
+                    {classroom.objective}
+                  </p>
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2.5 py-1 text-xs font-semibold text-stone-700">
-                  {classroom.toPlay === 'B' ? '●' : '○'}{' '}
-                  {classroom.toPlay === 'B'
-                    ? ls.blackToPlay
-                    : ls.whiteToPlay}
-                </span>
                 {isPollActive ? (
                   <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-bold text-amber-900">
                     🎯 {ls.studentPollBadge}
@@ -1432,6 +1448,7 @@ export function LiveClassroomStage({
                     puzzleIndex: classroom.puzzleIndex,
                     title: classroom.title,
                     objective: classroom.objective,
+                    sourceCategory: classroom.sourceCategory,
                     boardSize: classroom.boardSize,
                     toPlay: classroom.toPlay,
                     baseStones: classroom.baseStones,

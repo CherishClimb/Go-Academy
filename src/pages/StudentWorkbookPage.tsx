@@ -914,7 +914,10 @@ function InteractiveWorkbookPlayer({
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span className="truncate text-xs font-semibold text-stone-900">
-                      {idx + 1}. {p.title}
+                      #{idx + 1}{' '}
+                      {p.toPlay === 'B'
+                        ? t.author.blackToPlayShort
+                        : t.author.whiteToPlayShort}
                     </span>
                     {isMastered && (
                       <span className="shrink-0 text-[10px] font-bold text-emerald-700">
@@ -962,7 +965,10 @@ function InteractiveWorkbookPlayer({
                 }`}
               />
               <h2 className="text-sm font-bold text-stone-900">
-                {currentPuzzle.title}
+                #{puzzles.indexOf(currentPuzzle) + 1}{' '}
+                {currentPuzzle.toPlay === 'B'
+                  ? t.author.blackToPlayShort
+                  : t.author.whiteToPlayShort}
               </h2>
               {currentPuzzle.sourceCategory && (
                 <span

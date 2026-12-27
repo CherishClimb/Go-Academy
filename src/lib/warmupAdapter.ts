@@ -2,7 +2,7 @@ import { importCandidatePack } from './candidateImport';
 import { opposite } from './goEngine';
 import { parsePuzzlePack } from './packExport';
 import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum';
-import type { PuzzleAnswer } from '../types/puzzle';
+import type { PuzzleAnswer, PuzzleSourceCategory } from '../types/puzzle';
 
 const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
 
@@ -45,6 +45,7 @@ export interface WarmupPuzzle {
   moves: WarmupMoveNode[];
   unlistedPolicy: 'wrong' | 'uncovered';
   explanation?: string;
+  sourceCategory?: PuzzleSourceCategory;
 }
 
 export interface WarmupResultEntry {
@@ -220,6 +221,7 @@ export function fromAcademyPuzzle(puzzle: AuthorDraftPuzzle): WarmupPuzzle {
     moves,
     unlistedPolicy: 'wrong',
     explanation: puzzle.explanation ?? puzzle.aiSummary,
+    ...(puzzle.sourceCategory ? { sourceCategory: puzzle.sourceCategory } : {}),
   };
 }
 
