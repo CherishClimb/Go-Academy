@@ -82,6 +82,8 @@ export interface GameDoc {
   toPlay: StoneColor;
   moves: GameMove[];
   consecutivePasses: number;
+  /** Set when one player requests to end the game early without scoring (saved for teacher verdict). */
+  endRequestedBy?: StoneColor | null;
   result: string | null;
   sgf: string | null;
   reviewRequested: boolean;

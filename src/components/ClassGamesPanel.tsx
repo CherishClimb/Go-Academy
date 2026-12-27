@@ -344,8 +344,16 @@ export function ClassGamesPanel({
               )}
             </div>
             {g.result && (
-              <span className="font-mono text-xs font-extrabold text-stone-900">
-                {g.result}
+              <span
+                className={`text-xs font-extrabold ${
+                  g.result === 'Pending'
+                    ? 'rounded-full bg-amber-100 px-2 py-0.5 text-[10px] text-amber-900'
+                    : 'font-mono text-stone-900'
+                }`}
+              >
+                {g.result === 'Pending'
+                  ? `⚖️ ${t.games.pendingTeacherVerdict}`
+                  : g.result}
               </span>
             )}
           </div>

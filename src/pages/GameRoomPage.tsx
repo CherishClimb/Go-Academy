@@ -17,14 +17,18 @@ import {
 import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
 import { subscribeToClass } from '../services/classService';
 import {
+  agreeMutualEndGame,
   agreeToScoring,
+  cancelMutualEndGame,
   cancelOpenGame,
   claimTimeoutWin,
   computeRemainingClock,
   joinOpenGame,
   markGameReviewed,
+  requestMutualEndGame,
   requestScoringDispute,
   resignGame,
+  resolveTurnStartMs,
   resumeGameFromScoring,
   setGameReviewRequested,
   setScoringEstimateMode,
@@ -190,14 +194,19 @@ export function GameRoomPage() {
     return null;
   }, [game, replayed, showLiveEstimate]);
 
-  // Live clock display calculations
+  // Live clock display calculations (clock starts ticking after both players play move 1 & 2)
   const clockDisplay = useMemo(() => {
     if (!game?.clock || !game?.timeControl) return null;
     const tc = game.timeControl;
     const hasByo = tc.byoYomiSec > 0 && tc.byoYomiPeriods > 0;
+    const clockTicking =
+      game.status === 'active' &&
+      game.moves.length >= 2 &&
+      game.clock.lastMoveAtMs !== null;
+    const refStartMs = resolveTurnStartMs(game.clock, game.updatedAt);
     const blackLive =
-      game.status === 'active' && game.toPlay === 'B'
-        ? computeRemainingClock(game.clock, tc, 'B', nowMs)
+      clockTicking && game.toPlay === 'B'
+        ? computeRemainingClock(game.clock, tc, 'B', nowMs, refStartMs)
         : {
             mainSec: game.clock.blackMainSec,
             periods: game.clock.blackPeriods,
@@ -205,8 +214,8 @@ export function GameRoomPage() {
             expired: false,
           };
     const whiteLive =
-      game.status === 'active' && game.toPlay === 'W'
-        ? computeRemainingClock(game.clock, tc, 'W', nowMs)
+      clockTicking && game.toPlay === 'W'
+        ? computeRemainingClock(game.clock, tc, 'W', nowMs, refStartMs)
         : {
             mainSec: game.clock.whiteMainSec,
             periods: game.clock.whitePeriods,
@@ -351,19 +360,42 @@ export function GameRoomPage() {
 
       {/* Finished Banner */}
       {game.status === 'finished' && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-emerald-300 bg-emerald-50 px-5 py-4 shadow-xs">
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 px-5 py-4 shadow-xs ${
+            game.result === 'Pending'
+              ? 'border-amber-300 bg-amber-50'
+              : 'border-emerald-300 bg-emerald-50'
+          }`}
+        >
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold text-white ${
+                  game.result === 'Pending' ? 'bg-amber-600' : 'bg-emerald-600'
+                }`}
+              >
                 🏁 {t.games.statusFinished}
               </span>
-              <h1 className="text-base font-extrabold text-emerald-950">
-                🏆 {fmt(t.games.finishedHeading, { result: game.result ?? '' })}
+              <h1
+                className={`text-base font-extrabold ${
+                  game.result === 'Pending'
+                    ? 'text-amber-950'
+                    : 'text-emerald-950'
+                }`}
+              >
+                {game.result === 'Pending'
+                  ? `⚖️ ${t.games.pendingTeacherVerdict}`
+                  : `🏆 ${fmt(t.games.finishedHeading, { result: game.result ?? '' })}`}
               </h1>
             </div>
-            <p className="mt-1 text-xs text-emerald-800">
+            <p
+              className={`mt-1 text-xs ${
+                game.result === 'Pending' ? 'text-amber-900' : 'text-emerald-800'
+              }`}
+            >
               ● {game.blackName} vs ○ {game.whiteName ?? 'White'} ·{' '}
               {fmt(t.games.moveCount, { count: game.moves.length })}
+              {game.result === 'Pending' ? ` · ${t.games.pendingVerdictBannerNote}` : ''}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -477,6 +509,64 @@ export function GameRoomPage() {
             </div>
           )}
 
+          {(game.status === 'active' || game.status === 'scoring') &&
+            game.endRequestedBy &&
+            isParticipant && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-sky-300 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-950">
+                <p className="font-semibold">
+                  {(isBlack && game.endRequestedBy === 'B') ||
+                  (isWhite && game.endRequestedBy === 'W')
+                    ? `⏳ ${t.games.endGameRequestedWaiting}`
+                    : `🤝 ${t.games.endGameOpponentAsked}`}
+                </p>
+                <div className="flex items-center gap-1.5">
+                  {(isBlack && game.endRequestedBy === 'B') ||
+                  (isWhite && game.endRequestedBy === 'W') ? (
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() =>
+                        void runAction(() =>
+                          cancelMutualEndGame(game.id, profile.uid)
+                        )
+                      }
+                      className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-45"
+                    >
+                      {t.games.cancelEndRequestBtn}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() =>
+                          void runAction(async () => {
+                            playCorrectChime();
+                            await agreeMutualEndGame(game.id, profile.uid);
+                          })
+                        }
+                        className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-45"
+                      >
+                        {t.games.agreeEndGameBtn}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() =>
+                          void runAction(() =>
+                            cancelMutualEndGame(game.id, profile.uid)
+                          )
+                        }
+                        className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-45"
+                      >
+                        {t.games.declineEndGameBtn}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
           <AuthorGoBoard
             boardSize={game.boardSize}
             stones={boardStones}
@@ -525,6 +615,20 @@ export function GameRoomPage() {
                     className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40"
                   >
                     {t.games.passBtn}
+                  </button>
+                )}
+                {isParticipant && !game.endRequestedBy && (
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() =>
+                      void runAction(() =>
+                        requestMutualEndGame(game.id, profile.uid)
+                      )
+                    }
+                    className="cursor-pointer rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-900 hover:bg-sky-100 disabled:opacity-40"
+                  >
+                    🤝 {t.games.requestEndGameBtn}
                   </button>
                 )}
                 {isParticipant && (
@@ -823,9 +927,11 @@ export function GameRoomPage() {
             </div>
           )}
 
-          {/* TEACHER ADJUDICATION PANEL (Active or Scoring — 2 clear modes!) */}
+          {/* TEACHER ADJUDICATION PANEL (Active, Scoring, or Pending Teacher Verdict!) */}
           {canManage &&
-            (game.status === 'active' || game.status === 'scoring') && (
+            (game.status === 'active' ||
+              game.status === 'scoring' ||
+              (game.status === 'finished' && game.result === 'Pending')) && (
               <div className="space-y-3 rounded-2xl border border-amber-200 bg-amber-50/50 p-4 shadow-xs">
                 <h2 className="text-xs font-extrabold text-amber-950">
                   👨‍🏫 {t.games.teacherPanelTitle}
@@ -836,7 +942,7 @@ export function GameRoomPage() {
                   <p className="text-[11px] font-bold text-stone-800">
                     {t.games.teacherModeProgramLabel}
                   </p>
-                  {game.status === 'active' ? (
+                  {game.status !== 'scoring' ? (
                     <button
                       type="button"
                       disabled={actionBusy}

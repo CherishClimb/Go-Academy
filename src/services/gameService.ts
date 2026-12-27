@@ -33,6 +33,15 @@ import { checkPayloadSize, classAccess, requireActor, requireDb } from './phase3
 
 const gameRef = (id: string) => doc(requireDb(), 'games', id);
 
+export function resolveTurnStartMs(
+  clock: GameClockState | null | undefined,
+  updatedAt?: { toMillis: () => number } | null
+): number | null {
+  if (!clock || clock.lastMoveAtMs === null) return null;
+  // Prefer Firestore server timestamp (immune to opponent's local device clock skew)
+  return updatedAt ? updatedAt.toMillis() : clock.lastMoveAtMs;
+}
+
 /**
  * Computes live remaining clock state after `elapsedSec` seconds for `mover`.
  */
@@ -40,7 +49,8 @@ export function computeRemainingClock(
   clock: GameClockState,
   tc: TimeControlConfig,
   mover: StoneColor,
-  nowMs: number
+  nowMs: number,
+  referenceLastMoveAtMs?: number | null
 ): {
   mainSec: number;
   periods: number;
@@ -49,9 +59,11 @@ export function computeRemainingClock(
 } {
   const prevMain = mover === 'B' ? clock.blackMainSec : clock.whiteMainSec;
   const prevPeriods = mover === 'B' ? clock.blackPeriods : clock.whitePeriods;
+  const startMs =
+    referenceLastMoveAtMs !== undefined ? referenceLastMoveAtMs : clock.lastMoveAtMs;
   const elapsed =
-    clock.lastMoveAtMs !== null
-      ? Math.max(0, (nowMs - clock.lastMoveAtMs) / 1000)
+    startMs !== null
+      ? Math.max(0, (nowMs - startMs) / 1000)
       : 0;
 
   if (prevMain > elapsed) {
@@ -89,10 +101,24 @@ function advanceClockOnMove(
   clock: GameClockState | null | undefined,
   tc: TimeControlConfig | null | undefined,
   mover: StoneColor,
-  nowMs: number
+  nowMs: number,
+  moveCount: number,
+  updatedAt?: { toMillis: () => number } | null
 ): { nextClock: GameClockState | null; expired: boolean } {
   if (!clock || !tc) return { nextClock: clock ?? null, expired: false };
-  const rem = computeRemainingClock(clock, tc, mover, nowMs);
+  // Give both players a grace period on their very first move (moves 0 & 1):
+  // clock starts ticking cleanly once both players have seated and played.
+  if (moveCount < 2 || clock.lastMoveAtMs === null) {
+    return {
+      nextClock: {
+        ...clock,
+        lastMoveAtMs: moveCount >= 1 ? nowMs : null,
+      },
+      expired: false,
+    };
+  }
+  const refStartMs = resolveTurnStartMs(clock, updatedAt);
+  const rem = computeRemainingClock(clock, tc, mover, nowMs, refStartMs);
   const nextClock: GameClockState =
     mover === 'B'
       ? {
@@ -156,12 +182,11 @@ export function subscribeToClassGames(
       const games = snapshot.docs.map(
         (snap) => ({ ...snap.data(), id: snap.id }) as GameDoc
       );
-      games.sort(
-        (a, b) =>
-          ((b.updatedAt ?? b.createdAt)?.toMillis() ?? 0) -
-            ((a.updatedAt ?? a.createdAt)?.toMillis() ?? 0) ||
-          a.id.localeCompare(b.id)
-      );
+      games.sort((a, b) => {
+        const aMs = (a.updatedAt ?? a.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;
+        const bMs = (b.updatedAt ?? b.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;
+        return bMs - aMs || a.id.localeCompare(b.id);
+      });
       onData(games);
     },
     onError
@@ -371,7 +396,7 @@ export async function createInClassGame(input: {
         whiteMainSec: tc.mainSec,
         blackPeriods: tc.byoYomiPeriods,
         whitePeriods: tc.byoYomiPeriods,
-        lastMoveAtMs: Date.now(),
+        lastMoveAtMs: null,
       }
     : null;
 
@@ -445,12 +470,19 @@ export function startScheduledGame(gameId: string, actorUid: string) {
       throw new Error('Game is not in scheduled status.');
     }
     if (!access.teacher) requireParticipant(game, actorUid);
-    const nextClock: GameClockState | null = game.clock
-      ? { ...game.clock, lastMoveAtMs: Date.now() }
+    const tc = game.timeControl;
+    const nextClock: GameClockState | null = tc
+      ? {
+          blackMainSec: tc.mainSec,
+          whiteMainSec: tc.mainSec,
+          blackPeriods: tc.byoYomiPeriods,
+          whitePeriods: tc.byoYomiPeriods,
+          lastMoveAtMs: null,
+        }
       : null;
     return {
       status: 'active',
-      ...(game.clock ? { clock: nextClock } : {}),
+      ...(tc ? { clock: nextClock } : {}),
     };
   });
 }
@@ -516,14 +548,21 @@ export function joinOpenGame(
     if (game.blackUid === joinerUid) {
       throw new Error('Cannot join your own game.');
     }
-    const nextClock: GameClockState | null = game.clock
-      ? { ...game.clock, lastMoveAtMs: Date.now() }
+    const tc = game.timeControl;
+    const nextClock: GameClockState | null = tc
+      ? {
+          blackMainSec: tc.mainSec,
+          whiteMainSec: tc.mainSec,
+          blackPeriods: tc.byoYomiPeriods,
+          whitePeriods: tc.byoYomiPeriods,
+          lastMoveAtMs: null,
+        }
       : null;
     return {
       whiteUid: joinerUid,
       whiteName: joinerName.trim(),
       status: 'active',
-      ...(game.clock ? { clock: nextClock } : {}),
+      ...(tc ? { clock: nextClock } : {}),
     };
   });
 }
@@ -561,7 +600,9 @@ export function submitGameMove(
       game.clock,
       game.timeControl,
       position.toPlay,
-      nowMs
+      nowMs,
+      game.moves.length,
+      game.updatedAt
     );
 
     if (expired) {
@@ -584,6 +625,7 @@ export function submitGameMove(
       moves,
       toPlay: next.toPlay,
       consecutivePasses: next.consecutivePasses,
+      ...(game.endRequestedBy ? { endRequestedBy: null } : {}),
       ...(game.clock ? { clock: nextClock } : {}),
     };
 
@@ -737,7 +779,12 @@ export function resumeGameFromScoring(gameId: string, actorUid: string) {
       consecutivePasses: 0,
       scoring: null,
       ...(game.clock
-        ? { clock: { ...game.clock, lastMoveAtMs: Date.now() } }
+        ? {
+            clock: {
+              ...game.clock,
+              lastMoveAtMs: game.moves.length >= 2 ? Date.now() : null,
+            },
+          }
         : {}),
     };
   });
@@ -745,8 +792,10 @@ export function resumeGameFromScoring(gameId: string, actorUid: string) {
 
 export function teacherEnterScoring(gameId: string, actorUid: string) {
   return changeGame(gameId, actorUid, (game, access) => {
-    if (game.status !== 'active') {
-      throw new Error('Game must be active to enter scoring.');
+    const canScorePending =
+      game.status === 'finished' && game.result === 'Pending';
+    if (game.status !== 'active' && !canScorePending) {
+      throw new Error('Game must be active or awaiting teacher verdict to enter scoring.');
     }
     if (!access.teacher) {
       throw new Error('Only the class teacher or admin can start scoring.');
@@ -770,6 +819,7 @@ export function teacherEnterScoring(gameId: string, actorUid: string) {
     });
     return {
       status: 'scoring',
+      ...(game.endRequestedBy ? { endRequestedBy: null } : {}),
       scoring: {
         deadStones: score.deadStones,
         blackAgreed: false,
@@ -821,19 +871,27 @@ export function teacherManualVerdict(
     throw new Error('Valid result label is required (e.g. B+Adj, W+Adj, Draw, B+3.5).');
   }
   return changeGame(gameId, actorUid, (game, access) => {
-    if (game.status !== 'active' && game.status !== 'scoring') {
-      throw new Error('Only active or scoring games can be adjudicated.');
+    const canAdjudicatePending =
+      game.status === 'finished' && game.result === 'Pending';
+    if (
+      game.status !== 'active' &&
+      game.status !== 'scoring' &&
+      !canAdjudicatePending
+    ) {
+      throw new Error('Only active, scoring, or pending-verdict games can be adjudicated.');
     }
     if (!access.teacher) {
       throw new Error('Only the class teacher or admin can adjudicate.');
     }
     return {
       status: 'finished',
+      ...(game.endRequestedBy ? { endRequestedBy: null } : {}),
       scoring: game.scoring
         ? { ...game.scoring, disputeRequested: false }
         : null,
       ...(game.clock ? { clock: { ...game.clock, lastMoveAtMs: null } } : {}),
       result: cleanResult,
+      reviewRequested: false,
       sgf: exportGameToSgf({ ...game, result: cleanResult }),
     };
   });
@@ -844,12 +902,17 @@ export function claimTimeoutWin(gameId: string, actorUid: string) {
     if (game.status !== 'active' || !game.clock || !game.timeControl) {
       throw new Error('Active timed game required.');
     }
+    if (game.moves.length < 2 || game.clock.lastMoveAtMs === null) {
+      throw new Error('Clock has not started yet.');
+    }
     if (!access.teacher) requireParticipant(game, actorUid);
+    const refStartMs = resolveTurnStartMs(game.clock, game.updatedAt);
     const rem = computeRemainingClock(
       game.clock,
       game.timeControl,
       game.toPlay,
-      Date.now()
+      Date.now(),
+      refStartMs
     );
     if (!rem.expired) {
       throw new Error('Current player still has time remaining.');
@@ -868,6 +931,53 @@ export function claimTimeoutWin(gameId: string, actorUid: string) {
   });
 }
 
+export function requestMutualEndGame(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game) => {
+    if (game.status !== 'active' && game.status !== 'scoring') {
+      throw new Error('Game is not active.');
+    }
+    requireParticipant(game, actorUid);
+    const myColor: StoneColor = actorUid === game.blackUid ? 'B' : 'W';
+    return { endRequestedBy: myColor };
+  });
+}
+
+export function cancelMutualEndGame(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game) => {
+    if (game.status !== 'active' && game.status !== 'scoring') {
+      throw new Error('Game is not active.');
+    }
+    requireParticipant(game, actorUid);
+    return { endRequestedBy: null };
+  });
+}
+
+export function agreeMutualEndGame(gameId: string, actorUid: string) {
+  return changeGame(gameId, actorUid, (game) => {
+    if (game.status !== 'active' && game.status !== 'scoring') {
+      throw new Error('Game is not active.');
+    }
+    requireParticipant(game, actorUid);
+    if (!game.endRequestedBy) {
+      throw new Error('No end-game request is pending.');
+    }
+    const expectedResponder =
+      game.endRequestedBy === 'B' ? game.whiteUid : game.blackUid;
+    if (actorUid !== expectedResponder) {
+      throw new Error('Waiting for the opponent to agree.');
+    }
+    return {
+      status: 'finished',
+      endRequestedBy: null,
+      scoring: null,
+      ...(game.clock ? { clock: { ...game.clock, lastMoveAtMs: null } } : {}),
+      result: 'Pending',
+      reviewRequested: true,
+      sgf: exportGameToSgf({ ...game, result: '?' }),
+    };
+  });
+}
+
 export function resignGame(gameId: string, actorUid: string) {
   return changeGame(gameId, actorUid, (game) => {
     if (game.status !== 'active' && game.status !== 'scoring') {
@@ -877,6 +987,8 @@ export function resignGame(gameId: string, actorUid: string) {
     const result = actorUid === game.blackUid ? 'W+R' : 'B+R';
     return {
       status: 'finished',
+      ...(game.endRequestedBy ? { endRequestedBy: null } : {}),
+      ...(game.clock ? { clock: { ...game.clock, lastMoveAtMs: null } } : {}),
       scoring: null,
       result,
       sgf: exportGameToSgf({ ...game, result }),

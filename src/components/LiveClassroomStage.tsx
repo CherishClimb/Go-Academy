@@ -46,7 +46,9 @@ import {
 } from '../services/classroomService';
 import { assignLectureToClass } from '../services/classService';
 import {
+  cancelOpenGame,
   createInClassGame,
+  markGameReviewed,
   subscribeToClassGames,
 } from '../services/gameService';
 import { updateLecture, type LectureDoc } from '../services/lectureService';
@@ -1117,6 +1119,24 @@ export function LiveClassroomStage({
     }
   };
 
+  const archivePreviousInClassGamesFor = async (uids: readonly string[]) => {
+    const uidSet = new Set(uids);
+    const stale = classGames.filter(
+      (g) =>
+        g.sessionType === 'in_class' &&
+        g.status !== 'cancelled' &&
+        !g.reviewedAt &&
+        (uidSet.has(g.blackUid) || (g.whiteUid ? uidSet.has(g.whiteUid) : false))
+    );
+    await Promise.allSettled(
+      stale.map((g) =>
+        g.status === 'finished'
+          ? markGameReviewed(g.id)
+          : cancelOpenGame(g.id, profile.uid)
+      )
+    );
+  };
+
   const handleStartSingleInClassGame = async () => {
     const black = playParticipants.find((p) => p.uid === playBlackUid);
     const white = playParticipants.find((p) => p.uid === playWhiteUid);
@@ -1128,6 +1148,7 @@ export function LiveClassroomStage({
     setError(null);
     setNotice(null);
     try {
+      await archivePreviousInClassGamesFor([black.uid, white.uid]);
       await createInClassGame({
         classId: classDoc.id,
         actorUid: profile.uid,
@@ -1166,6 +1187,7 @@ export function LiveClassroomStage({
     setError(null);
     setNotice(null);
     try {
+      await archivePreviousInClassGamesFor(enrolledStudents.map((s) => s.uid));
       const shuffled = [...enrolledStudents].sort(() => Math.random() - 0.5);
       let count = 0;
       for (let i = 0; i + 1 < shuffled.length; i += 2) {

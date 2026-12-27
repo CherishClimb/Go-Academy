@@ -302,7 +302,7 @@ service cloud.firestore {
       return data.keys().hasOnly(['id', 'classId', 'boardSize', 'ruleset', 'handicap', 'komi',
           'timeControl', 'clock', 'scoring', 'status', 'sessionType', 'scheduledTime', 'pairedByTeacher',
           'blackUid', 'blackName', 'whiteUid', 'whiteName', 'toPlay', 'moves',
-          'consecutivePasses', 'result', 'sgf', 'reviewRequested', 'reviewedAt',
+          'consecutivePasses', 'endRequestedBy', 'result', 'sgf', 'reviewRequested', 'reviewedAt',
           'version', 'createdAt', 'updatedAt', 'finishedAt'])
         && data.id == gameId && data.classId is string
         && data.boardSize in [9, 13, 19] && validHandicap(data.boardSize, data.handicap)
@@ -317,6 +317,7 @@ service cloud.firestore {
         && (data.whiteName == null || data.whiteName is string)
         && data.toPlay in ['B', 'W'] && data.moves is list && data.moves.size() <= 1500
         && data.consecutivePasses is int && data.consecutivePasses >= 0 && data.consecutivePasses <= 2
+        && (!('endRequestedBy' in data) || data.endRequestedBy == null || data.endRequestedBy in ['B', 'W'])
         && (data.result == null || data.result is string)
         && (data.sgf == null || (data.sgf is string && data.sgf.size() <= 750000))
         && data.reviewRequested is bool
@@ -376,14 +377,36 @@ service cloud.firestore {
           || (after.consecutivePasses < 2 && after.status == 'active'
             && after.result == null && after.sgf == null && after.finishedAt == null))
         && after.diff(before).affectedKeys().hasOnly(['moves', 'toPlay', 'consecutivePasses',
-          'status', 'clock', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
+          'endRequestedBy', 'status', 'clock', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
+    }
+
+    function endGameMutual(before, after) {
+      return before.status in ['active', 'scoring']
+        && gameParticipant(before)
+        && (
+          (after.status == before.status
+            && (after.endRequestedBy == null
+              || after.endRequestedBy == (request.auth.uid == before.blackUid ? 'B' : 'W'))
+            && after.diff(before).affectedKeys().hasOnly(['endRequestedBy', 'version', 'updatedAt']))
+          || (after.status == 'finished'
+            && ('endRequestedBy' in before) && before.endRequestedBy in ['B', 'W']
+            && request.auth.uid == (before.endRequestedBy == 'B' ? before.whiteUid : before.blackUid)
+            && after.endRequestedBy == null
+            && after.result == 'Pending'
+            && after.reviewRequested == true
+            && after.sgf is string && after.finishedAt == request.time
+            && after.diff(before).affectedKeys().hasOnly([
+              'status', 'endRequestedBy', 'scoring', 'clock', 'result', 'sgf',
+              'reviewRequested', 'finishedAt', 'version', 'updatedAt'
+            ]))
+        );
     }
 
     function resignGame(before, after) {
       return before.status in ['active', 'scoring'] && after.status == 'finished' && gameParticipant(before)
         && after.result == (request.auth.uid == before.blackUid ? 'W+R' : 'B+R')
         && after.sgf is string && after.finishedAt == request.time
-        && after.diff(before).affectedKeys().hasOnly(['status', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
+        && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'clock', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
     }
 
     function scoringPhaseUpdate(before, after) {
@@ -400,14 +423,16 @@ service cloud.firestore {
     }
 
     function teacherAdjudicateGame(before, after) {
-      return before.status in ['active', 'scoring']
+      return (before.status in ['active', 'scoring']
+          || (before.status == 'finished' && before.result == 'Pending'))
         && phase3Teacher(before.classId)
         && (
           (after.status == 'scoring' && after.scoring is map
-            && after.diff(before).affectedKeys().hasOnly(['status', 'scoring', 'clock', 'version', 'updatedAt']))
+            && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'scoring', 'clock', 'version', 'updatedAt']))
           || (after.status == 'finished' && after.result is string && after.result.size() > 0
-            && after.sgf is string && after.finishedAt == request.time
-            && after.diff(before).affectedKeys().hasOnly(['status', 'scoring', 'result', 'sgf', 'clock', 'finishedAt', 'version', 'updatedAt']))
+            && after.sgf is string
+            && (after.finishedAt == request.time || (before.status == 'finished' && after.finishedAt == before.finishedAt))
+            && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'scoring', 'result', 'sgf', 'clock', 'reviewRequested', 'finishedAt', 'version', 'updatedAt']))
         );
     }
 
@@ -462,6 +487,7 @@ service cloud.firestore {
         && (cancelGame(resource.data, request.resource.data)
           || scheduledGameUpdate(resource.data, request.resource.data)
           || joinGame(resource.data, request.resource.data)
+          || endGameMutual(resource.data, request.resource.data)
           || resignGame(resource.data, request.resource.data)
           || scoringPhaseUpdate(resource.data, request.resource.data)
           || teacherAdjudicateGame(resource.data, request.resource.data)

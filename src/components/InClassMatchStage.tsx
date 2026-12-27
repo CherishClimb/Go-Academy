@@ -12,12 +12,16 @@ import {
 } from '../lib/goScoring';
 import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
 import {
+  agreeMutualEndGame,
   agreeToScoring,
+  cancelMutualEndGame,
   cancelOpenGame,
   computeRemainingClock,
   markGameReviewed,
+  requestMutualEndGame,
   requestScoringDispute,
   resignGame,
+  resolveTurnStartMs,
   resumeGameFromScoring,
   submitGameMove,
   toggleScoringDeadGroup,
@@ -96,17 +100,22 @@ function LiveMiniGameCard({
     if (!game.clock || !game.timeControl) return null;
     const tc = game.timeControl;
     const hasByo = tc.byoYomiSec > 0 && tc.byoYomiPeriods > 0;
+    const clockTicking =
+      game.status === 'active' &&
+      game.moves.length >= 2 &&
+      game.clock.lastMoveAtMs !== null;
+    const refStartMs = resolveTurnStartMs(game.clock, game.updatedAt);
     const b =
-      game.status === 'active' && game.toPlay === 'B'
-        ? computeRemainingClock(game.clock, tc, 'B', nowMs)
+      clockTicking && game.toPlay === 'B'
+        ? computeRemainingClock(game.clock, tc, 'B', nowMs, refStartMs)
         : {
             mainSec: game.clock.blackMainSec,
             periods: game.clock.blackPeriods,
             byoYomiLeftSec: tc.byoYomiSec,
           };
     const w =
-      game.status === 'active' && game.toPlay === 'W'
-        ? computeRemainingClock(game.clock, tc, 'W', nowMs)
+      clockTicking && game.toPlay === 'W'
+        ? computeRemainingClock(game.clock, tc, 'W', nowMs, refStartMs)
         : {
             mainSec: game.clock.whiteMainSec,
             periods: game.clock.whitePeriods,
@@ -130,7 +139,9 @@ function LiveMiniGameCard({
       ? t.games.statusActive
       : game.status === 'scoring'
         ? t.games.statusScoring
-        : game.result || t.games.statusFinished;
+        : game.result === 'Pending'
+          ? t.games.pendingTeacherVerdict
+          : game.result || t.games.statusFinished;
 
   return (
     <div className="flex flex-col gap-2.5 rounded-2xl border border-stone-200 bg-white p-3.5 shadow-xs">
@@ -168,9 +179,19 @@ function LiveMiniGameCard({
       </div>
 
       {game.status === 'finished' && (
-        <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-extrabold text-emerald-900">
+        <div
+          className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-extrabold ${
+            game.result === 'Pending'
+              ? 'border-amber-200 bg-amber-50 text-amber-900'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+          }`}
+        >
           <span>🏁 {t.games.statusFinished}</span>
-          <span className="font-mono">{game.result}</span>
+          <span className="font-mono">
+            {game.result === 'Pending'
+              ? t.games.pendingTeacherVerdict
+              : game.result}
+          </span>
         </div>
       )}
 
@@ -357,17 +378,22 @@ export function InClassMatchStage({
     if (!myGame?.clock || !myGame?.timeControl) return null;
     const tc = myGame.timeControl;
     const hasByo = tc.byoYomiSec > 0 && tc.byoYomiPeriods > 0;
+    const clockTicking =
+      myGame.status === 'active' &&
+      myGame.moves.length >= 2 &&
+      myGame.clock.lastMoveAtMs !== null;
+    const refStartMs = resolveTurnStartMs(myGame.clock, myGame.updatedAt);
     const b =
-      myGame.status === 'active' && myGame.toPlay === 'B'
-        ? computeRemainingClock(myGame.clock, tc, 'B', nowMs)
+      clockTicking && myGame.toPlay === 'B'
+        ? computeRemainingClock(myGame.clock, tc, 'B', nowMs, refStartMs)
         : {
             mainSec: myGame.clock.blackMainSec,
             periods: myGame.clock.blackPeriods,
             byoYomiLeftSec: tc.byoYomiSec,
           };
     const w =
-      myGame.status === 'active' && myGame.toPlay === 'W'
-        ? computeRemainingClock(myGame.clock, tc, 'W', nowMs)
+      clockTicking && myGame.toPlay === 'W'
+        ? computeRemainingClock(myGame.clock, tc, 'W', nowMs, refStartMs)
         : {
             mainSec: myGame.clock.whiteMainSec,
             periods: myGame.clock.whitePeriods,
@@ -508,12 +534,32 @@ export function InClassMatchStage({
       </div>
 
       {myGame.status === 'finished' && (
-        <div className="space-y-1 rounded-xl border-2 border-emerald-300 bg-emerald-50 px-4 py-3 text-center">
-          <p className="text-sm font-extrabold text-emerald-950">
+        <div
+          className={`space-y-1 rounded-xl border-2 px-4 py-3 text-center ${
+            myGame.result === 'Pending'
+              ? 'border-amber-300 bg-amber-50'
+              : 'border-emerald-300 bg-emerald-50'
+          }`}
+        >
+          <p
+            className={`text-sm font-extrabold ${
+              myGame.result === 'Pending' ? 'text-amber-950' : 'text-emerald-950'
+            }`}
+          >
             🏁 {t.games.statusFinished} ·{' '}
-            {fmt(t.games.finishedHeading, { result: myGame.result ?? '' })}
+            {myGame.result === 'Pending'
+              ? t.games.pendingTeacherVerdict
+              : fmt(t.games.finishedHeading, { result: myGame.result ?? '' })}
           </p>
-          <p className="text-[11px] text-emerald-800">{ic.finishedSavedNote}</p>
+          <p
+            className={`text-[11px] ${
+              myGame.result === 'Pending' ? 'text-amber-800' : 'text-emerald-800'
+            }`}
+          >
+            {myGame.result === 'Pending'
+              ? t.games.pendingVerdictBannerNote
+              : ic.finishedSavedNote}
+          </p>
         </div>
       )}
 
@@ -522,6 +568,63 @@ export function InClassMatchStage({
           {t.games.passNotice}
         </div>
       )}
+
+      {(myGame.status === 'active' || myGame.status === 'scoring') &&
+        myGame.endRequestedBy && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-sky-300 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-950">
+            <p className="font-semibold">
+              {(isBlack && myGame.endRequestedBy === 'B') ||
+              (isWhite && myGame.endRequestedBy === 'W')
+                ? `⏳ ${t.games.endGameRequestedWaiting}`
+                : `🤝 ${t.games.endGameOpponentAsked}`}
+            </p>
+            <div className="flex items-center gap-1.5">
+              {(isBlack && myGame.endRequestedBy === 'B') ||
+              (isWhite && myGame.endRequestedBy === 'W') ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(() =>
+                      cancelMutualEndGame(myGame.id, profile.uid)
+                    )
+                  }
+                  className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-45"
+                >
+                  {t.games.cancelEndRequestBtn}
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        playCorrectChime();
+                        await agreeMutualEndGame(myGame.id, profile.uid);
+                      })
+                    }
+                    className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-45"
+                  >
+                    {t.games.agreeEndGameBtn}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(() =>
+                        cancelMutualEndGame(myGame.id, profile.uid)
+                      )
+                    }
+                    className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-45"
+                  >
+                    {t.games.declineEndGameBtn}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
 
       {/* Playable Go Board */}
       <div className="mx-auto max-w-[540px]">
@@ -560,6 +663,20 @@ export function InClassMatchStage({
                 className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1.5 font-bold text-white hover:bg-stone-800 disabled:opacity-40"
               >
                 {t.games.passBtn}
+              </button>
+            )}
+            {!myGame.endRequestedBy && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(() =>
+                    requestMutualEndGame(myGame.id, profile.uid)
+                  )
+                }
+                className="cursor-pointer rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 font-semibold text-sky-900 hover:bg-sky-100 disabled:opacity-40"
+              >
+                🤝 {t.games.requestEndGameBtn}
               </button>
             )}
             <button
