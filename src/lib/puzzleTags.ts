@@ -25,6 +25,32 @@ export function normalizeTaughtLevel(value: unknown): TaughtLevel | undefined {
   if (!mapped || mapped === '4d+') return undefined;
   return mapped;
 }
+
+/** Returns all normalized levels for a puzzle in canonical order (supports legacy single `level` & multi `levels`). */
+export function getPuzzleLevels(item: {
+  level?: PuzzleLevel;
+  levels?: readonly PuzzleLevel[];
+}): PuzzleLevel[] {
+  const set = new Set<PuzzleLevel>();
+  if (item.levels) {
+    for (const raw of item.levels) {
+      const mapped = normalizeLegacyLevel(raw);
+      if (mapped) set.add(mapped);
+    }
+  }
+  if (item.level) {
+    const mapped = normalizeLegacyLevel(item.level);
+    if (mapped) set.add(mapped);
+  }
+  return PUZZLE_LEVELS.filter((lvl) => set.has(lvl));
+}
+
+export function puzzleHasLevel(
+  item: { level?: PuzzleLevel; levels?: readonly PuzzleLevel[] },
+  target: PuzzleLevel
+): boolean {
+  return getPuzzleLevels(item).includes(target);
+}
 export const PUZZLE_TOPICS = ['死活', '对杀', '手筋', '形状', '方向', '定式', '官子', '厚薄/攻防'] as const satisfies readonly DefaultPuzzleTopic[];
 export const AI_HIGHLIGHTS = ['妙手', '恶手', '官子亏目'] as const satisfies readonly AiHighlight[];
 
@@ -57,19 +83,37 @@ function topicArray(value: unknown, path: string): PuzzleTopic[] {
 
 /** Missing legacy level/stage stay absent: a board position alone cannot determine them. */
 export function normalizePuzzleTags(value: {
-  level?: unknown; stage?: unknown; topic?: unknown; aiHighlight?: unknown;
-}, path = 'puzzle'): Omit<PuzzleTags, 'stage'> & { level?: PuzzleLevel; stage?: PuzzleStage } {
+  level?: unknown; levels?: unknown; stage?: unknown; topic?: unknown; aiHighlight?: unknown;
+}, path = 'puzzle'): Omit<PuzzleTags, 'stage'> & { level?: PuzzleLevel; levels?: PuzzleLevel[]; stage?: PuzzleStage } {
+  const levelSet = new Set<PuzzleLevel>();
   const rawLevel = value.level;
-  const level = rawLevel === undefined ? undefined : normalizeLegacyLevel(rawLevel);
-  if (rawLevel !== undefined && level === undefined) {
-    throw new Error(`${path}.level: expected one of ${PUZZLE_LEVELS.join(', ')}`);
+  if (rawLevel !== undefined) {
+    const mapped = normalizeLegacyLevel(rawLevel);
+    if (mapped === undefined) {
+      throw new Error(`${path}.level: expected one of ${PUZZLE_LEVELS.join(', ')}`);
+    }
+    levelSet.add(mapped);
   }
+  const rawLevels = value.levels;
+  if (rawLevels !== undefined) {
+    if (!Array.isArray(rawLevels)) {
+      throw new Error(`${path}.levels: expected an array`);
+    }
+    for (const entry of rawLevels) {
+      const mapped = normalizeLegacyLevel(entry);
+      if (mapped === undefined) {
+        throw new Error(`${path}.levels: invalid level ${JSON.stringify(entry)}`);
+      }
+      levelSet.add(mapped);
+    }
+  }
+  const levels = PUZZLE_LEVELS.filter((lvl) => levelSet.has(lvl));
   const stage = value.stage;
   if (stage !== undefined && !PUZZLE_STAGES.includes(stage as PuzzleStage)) {
     throw new Error(`${path}.stage: expected 布局, 中盘 or 收官`);
   }
   return {
-    ...(level === undefined ? {} : { level }),
+    ...(levels.length > 0 ? { level: levels[0], levels } : {}),
     ...(stage === undefined ? {} : { stage: stage as PuzzleStage }),
     topic: topicArray(value.topic, `${path}.topic`),
     aiHighlight: tagArray(value.aiHighlight, AI_HIGHLIGHTS, `${path}.aiHighlight`),

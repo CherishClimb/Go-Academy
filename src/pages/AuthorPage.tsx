@@ -29,11 +29,12 @@ import { importCandidatePack } from '../lib/candidateImport';
 import { getNodePosition, type BoardNode, type GameMove } from '../lib/goEngine';
 import { exportDraftPack, parsePuzzlePack } from '../lib/packExport';
 import {
-  normalizeLegacyLevel,
+  getPuzzleLevels,
   PUZZLE_LEVELS,
   PUZZLE_SOURCE_CATEGORIES,
   PUZZLE_STAGES,
   PUZZLE_TOPICS,
+  puzzleHasLevel,
 } from '../lib/puzzleTags';
 import { parseSgf, type ParsedSgf } from '../lib/sgf';
 import {
@@ -68,6 +69,7 @@ import type {
 const STORAGE_KEY = 'fwga_author_drafts_v1';
 const CUSTOM_TOPICS_KEY = 'fwga_author_custom_topics_v1';
 const AI_QUEUE_KEY = 'fwga_author_ai_queue_v1';
+const JOSEKI_QUEUE_KEY = 'fwga_author_joseki_queue_v1';
 const BOARD_PRESETS = [9, 13, 19] as const;
 const PRIMARY_AI_HIGHLIGHTS: readonly AiHighlight[] = ['妙手', '恶手'];
 
@@ -95,9 +97,9 @@ function loadSavedDrafts(): AuthorDraftPuzzle[] {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return (parsed as AuthorDraftPuzzle[]).map((item) => {
-      if (item.level === undefined) return item;
-      const mapped = normalizeLegacyLevel(item.level);
-      return mapped ? { ...item, level: mapped } : item;
+      const normalizedLevels = getPuzzleLevels(item);
+      if (normalizedLevels.length === 0) return item;
+      return { ...item, level: normalizedLevels[0], levels: normalizedLevels };
     });
   } catch {
     return [];
@@ -139,9 +141,9 @@ function loadSavedCustomTopics(
   return Array.from(collected);
 }
 
-function loadSavedAiQueue(): string[] {
+function loadSavedIdQueue(storageKey: string): string[] {
   try {
-    const raw = window.localStorage.getItem(AI_QUEUE_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed)
@@ -225,7 +227,10 @@ export function AuthorPage() {
     loadSavedDrafts()
   );
   const [aiQueueIds, setAiQueueIds] = useState<string[]>(() =>
-    loadSavedAiQueue()
+    loadSavedIdQueue(AI_QUEUE_KEY)
+  );
+  const [josekiQueueIds, setJosekiQueueIds] = useState<string[]>(() =>
+    loadSavedIdQueue(JOSEKI_QUEUE_KEY)
   );
   const [dirtyReadyIds, setDirtyReadyIds] = useState<string[]>([]);
   const [customTopics, setCustomTopics] = useState<string[]>(() =>
@@ -299,8 +304,8 @@ export function AuthorPage() {
           initialFirst?.gameDate
       )
   );
-  const [level, setLevel] = useState<PuzzleLevel | undefined>(
-    () => initialFirst?.level
+  const [levels, setLevels] = useState<PuzzleLevel[]>(() =>
+    initialFirst ? getPuzzleLevels(initialFirst) : []
   );
   const [stage, setStage] = useState<PuzzleStage | undefined>(
     () => initialFirst?.stage
@@ -378,6 +383,17 @@ export function AuthorPage() {
       // Ignore storage quota errors
     }
   }, [aiQueueIds]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        JOSEKI_QUEUE_KEY,
+        JSON.stringify(josekiQueueIds)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [josekiQueueIds]);
 
   const activeDraft =
     editingIndex !== null ? drafts[editingIndex] ?? null : null;
@@ -689,11 +705,11 @@ export function AuthorPage() {
         ) {
           return false;
         }
-        if (levelFilter === 'unset' && item.level !== undefined) return false;
+        if (levelFilter === 'unset' && getPuzzleLevels(item).length > 0) return false;
         if (
           levelFilter !== 'all' &&
           levelFilter !== 'unset' &&
-          item.level !== levelFilter
+          !puzzleHasLevel(item, levelFilter)
         ) {
           return false;
         }
@@ -770,7 +786,10 @@ export function AuthorPage() {
           if (clearGameEvent) delete next.gameEvent;
           if (clearGameDate) delete next.gameDate;
           if (clearStage) delete next.stage;
-          if (clearLevel) delete next.level;
+          if (clearLevel) {
+            delete next.level;
+            delete next.levels;
+          }
           if (clearMoves) delete next.moves;
           if (clearFocusBox) delete next.focusBox;
           if (clearAnalysis) {
@@ -832,7 +851,7 @@ export function AuthorPage() {
             item.gameDate
         )
       );
-      setLevel(item.level);
+      setLevels(getPuzzleLevels(item));
       setStage(item.stage);
       setAiHighlight(item.aiHighlight ? [...item.aiHighlight] : []);
       setTopic(item.topic ? [...item.topic] : []);
@@ -899,7 +918,7 @@ export function AuthorPage() {
     setGameEvent('');
     setGameDate('');
     setShowGameMetaFields(false);
-    setLevel(undefined);
+    setLevels([]);
     setStage(undefined);
     setAiHighlight([]);
     setTopic([]);
@@ -1151,17 +1170,19 @@ export function AuthorPage() {
     });
   }
 
-  const handleSelectLevel = useCallback(
-    (nextLevel: PuzzleLevel) => {
-      const resolved = level === nextLevel ? undefined : nextLevel;
-      setLevel(resolved);
-      if (resolved === undefined) {
+  const handleToggleLevel = useCallback(
+    (targetLevel: PuzzleLevel) => {
+      const next = levels.includes(targetLevel)
+        ? levels.filter((l) => l !== targetLevel)
+        : PUZZLE_LEVELS.filter((l) => l === targetLevel || levels.includes(l));
+      setLevels(next);
+      if (next.length === 0) {
         syncFieldsToActiveDraft({ clearLevel: true });
       } else {
-        syncFieldsToActiveDraft({ level: resolved });
+        syncFieldsToActiveDraft({ level: next[0], levels: next });
       }
     },
-    [level, syncFieldsToActiveDraft]
+    [levels, syncFieldsToActiveDraft]
   );
 
   const handleSelectStage = useCallback(
@@ -1502,8 +1523,22 @@ export function AuthorPage() {
     [drafts, aiQueueSet]
   );
 
+  const josekiQueueSet = useMemo(() => new Set(josekiQueueIds), [josekiQueueIds]);
+  const queuedJosekiDrafts = useMemo(
+    () => drafts.filter((d) => josekiQueueSet.has(d.id)),
+    [drafts, josekiQueueSet]
+  );
+
   function toggleQueueForAi(puzzleId: string) {
     setAiQueueIds((prev) =>
+      prev.includes(puzzleId)
+        ? prev.filter((item) => item !== puzzleId)
+        : [...prev, puzzleId]
+    );
+  }
+
+  function toggleQueueForJoseki(puzzleId: string) {
+    setJosekiQueueIds((prev) =>
       prev.includes(puzzleId)
         ? prev.filter((item) => item !== puzzleId)
         : [...prev, puzzleId]
@@ -1562,8 +1597,13 @@ export function AuthorPage() {
     if (gameDate.trim()) candidate.gameDate = gameDate.trim();
     else delete candidate.gameDate;
 
-    if (level !== undefined) candidate.level = level;
-    else delete candidate.level;
+    if (levels.length > 0) {
+      candidate.level = levels[0];
+      candidate.levels = [...levels];
+    } else {
+      delete candidate.level;
+      delete candidate.levels;
+    }
 
     if (stage !== undefined) candidate.stage = stage;
     else delete candidate.stage;
@@ -1597,6 +1637,7 @@ export function AuthorPage() {
     const nextDrafts = drafts.filter((_, idx) => idx !== index);
     setDrafts(nextDrafts);
     setAiQueueIds((prev) => prev.filter((item) => item !== target.id));
+    setJosekiQueueIds((prev) => prev.filter((item) => item !== target.id));
     setDirtyReadyIds((prev) => prev.filter((item) => item !== target.id));
     if (nextDrafts.length === 0) {
       startNewDraft([]);
@@ -1907,8 +1948,10 @@ export function AuthorPage() {
       const blob = new Blob([json], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
+      const now = new Date();
+      const stamp = `${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
       link.href = url;
-      link.download = 'for_ai_variations.json';
+      link.download = `task2_variations_${stamp}.json`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
@@ -1916,6 +1959,39 @@ export function AuthorPage() {
       setStatusMessage(
         fmt(t.author.tagging.studio.exportForAiDoneMsg, {
           count: queuedDrafts.length,
+        })
+      );
+    } catch (err: unknown) {
+      setValidationError(
+        err instanceof Error ? err.message : 'Failed to export JSON.'
+      );
+    }
+  }
+
+  function handleExportForJoseki() {
+    setValidationError(null);
+    setStatusMessage(null);
+    if (queuedJosekiDrafts.length === 0) {
+      setValidationError(t.author.tagging.studio.exportForJosekiEmpty);
+      return;
+    }
+
+    try {
+      const json = exportDraftPack(queuedJosekiDrafts);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const now = new Date();
+      const stamp = `${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
+      link.href = url;
+      link.download = `task3_joseki_${stamp}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setStatusMessage(
+        fmt(t.author.tagging.studio.exportForJosekiDoneMsg, {
+          count: queuedJosekiDrafts.length,
         })
       );
     } catch (err: unknown) {
@@ -2088,6 +2164,16 @@ export function AuthorPage() {
           >
             {fmt(t.author.tagging.studio.exportForAiBtn, {
               count: queuedDrafts.length,
+            })}
+          </button>
+          <button
+            type="button"
+            disabled={queuedJosekiDrafts.length === 0}
+            onClick={handleExportForJoseki}
+            className="cursor-pointer rounded-lg bg-indigo-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-800 disabled:opacity-40"
+          >
+            {fmt(t.author.tagging.studio.exportForJosekiBtn, {
+              count: queuedJosekiDrafts.length,
             })}
           </button>
 
@@ -2306,6 +2392,11 @@ export function AuthorPage() {
                               ⚡ {t.author.tagging.studio.aiQueuedBadge}
                             </span>
                           )}
+                          {josekiQueueSet.has(item.id) && (
+                            <span className="rounded bg-indigo-600 px-1 py-0.5 text-[10px] font-bold text-white">
+                              📐 {t.author.tagging.studio.josekiQueuedBadge}
+                            </span>
+                          )}
                           {item.sourceCategory && (
                             <span
                               className={`rounded px-1 py-0.5 text-[10px] font-semibold ${
@@ -2319,11 +2410,14 @@ export function AuthorPage() {
                               {sourceCategoryLabel(item.sourceCategory)}
                             </span>
                           )}
-                          {item.level && (
-                            <span className="rounded bg-indigo-100 px-1 py-0.5 text-[10px] font-semibold text-indigo-900">
-                              {levelLabel(item.level)}
+                          {getPuzzleLevels(item).map((lvl) => (
+                            <span
+                              key={lvl}
+                              className="rounded bg-indigo-100 px-1 py-0.5 text-[10px] font-semibold text-indigo-900"
+                            >
+                              {levelLabel(lvl)}
                             </span>
-                          )}
+                          ))}
                           {item.stage && (
                             <span className="rounded bg-stone-800 px-1 py-0.5 text-[10px] font-medium text-white">
                               {stageLabel(item.stage)}
@@ -2383,6 +2477,7 @@ export function AuthorPage() {
                 onClick={() => {
                   setDrafts([]);
                   setAiQueueIds([]);
+                  setJosekiQueueIds([]);
                   setDirtyReadyIds([]);
                   startNewDraft([]);
                   setStatusMessage(t.author.clearedAllMsg);
@@ -3054,7 +3149,7 @@ export function AuthorPage() {
                             {s.fileName}
                             {s.parsed.metadata.blackName ||
                             s.parsed.metadata.whiteName
-                              ? ` (${s.parsed.metadata.blackName || 'B'} vs ${s.parsed.metadata.whiteName || 'W'})`
+                              ? ` (● ${s.parsed.metadata.blackName || 'B'} vs ○ ${s.parsed.metadata.whiteName || 'W'})`
                               : ''}
                           </option>
                         ))}
@@ -3175,7 +3270,7 @@ export function AuthorPage() {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
                       <span className="truncate">
-                        {matchedSgf?.parsed.metadata.blackName || 'B'} vs{' '}
+                        ● {matchedSgf?.parsed.metadata.blackName || 'B'} vs ○{' '}
                         {matchedSgf?.parsed.metadata.whiteName || 'W'}
                         {matchedSgf?.parsed.metadata.result
                           ? ` · ${matchedSgf.parsed.metadata.result}`
@@ -3509,27 +3604,27 @@ export function AuthorPage() {
                 )}
               </div>
 
-              {/* 1. Level Range (6-tier Guojuan IGS taxonomy) */}
+              {/* 1. Level Range (multi-select 6-tier Guojuan IGS taxonomy) */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-stone-800">
                     1. {t.author.tagging.levelLabel}
                   </span>
-                  {level === undefined && (
-                    <span className="text-[11px] text-stone-400">
-                      {t.author.tagging.levelUnset}
-                    </span>
-                  )}
+                  <span className="text-[10px] text-stone-400">
+                    {levels.length === 0
+                      ? t.author.tagging.levelUnset
+                      : `${levels.length} ✓`}
+                  </span>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   {PUZZLE_LEVELS.map((option) => {
-                    const selected = level === option;
+                    const selected = levels.includes(option);
                     return (
                       <button
                         key={option}
                         type="button"
                         aria-pressed={selected}
-                        onClick={() => handleSelectLevel(option)}
+                        onClick={() => handleToggleLevel(option)}
                         className={`cursor-pointer rounded-lg px-2 py-1 text-[11px] font-semibold transition ${
                           selected
                             ? 'bg-indigo-700 text-white shadow-xs'
@@ -3784,15 +3879,30 @@ export function AuthorPage() {
               <div className="sticky bottom-0 mt-auto space-y-2 border-t border-stone-100 bg-white pt-3 pb-1">
                 {editingIndex !== null && activeDraft ? (
                   <>
-                    <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-2 text-[11px] font-semibold text-amber-950 hover:bg-amber-100/70">
-                      <input
-                        type="checkbox"
-                        checked={aiQueueSet.has(activeDraft.id)}
-                        onChange={() => toggleQueueForAi(activeDraft.id)}
-                        className="h-3.5 w-3.5 rounded border-amber-400 accent-amber-600"
-                      />
-                      <span>{t.author.tagging.studio.queueForAiLabel}</span>
-                    </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/70 px-2 py-2 text-[11px] font-semibold text-amber-950 hover:bg-amber-100/70">
+                        <input
+                          type="checkbox"
+                          checked={aiQueueSet.has(activeDraft.id)}
+                          onChange={() => toggleQueueForAi(activeDraft.id)}
+                          className="h-3.5 w-3.5 shrink-0 rounded border-amber-400 accent-amber-600"
+                        />
+                        <span className="truncate">
+                          {t.author.tagging.studio.queueForAiLabel}
+                        </span>
+                      </label>
+                      <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2 py-2 text-[11px] font-semibold text-indigo-950 hover:bg-indigo-100/70">
+                        <input
+                          type="checkbox"
+                          checked={josekiQueueSet.has(activeDraft.id)}
+                          onChange={() => toggleQueueForJoseki(activeDraft.id)}
+                          className="h-3.5 w-3.5 shrink-0 rounded border-indigo-400 accent-indigo-600"
+                        />
+                        <span className="truncate">
+                          {t.author.tagging.studio.queueForJosekiLabel}
+                        </span>
+                      </label>
+                    </div>
                     {(() => {
                       const isReadyInPool =
                         isConfigured && Boolean(profile) && puzzleStatus === 'ready';

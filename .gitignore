@@ -26,3 +26,4 @@ __pycache__/
 # Downloaded local SGF study library (commercial-safe pro & classic games)
 sgf_library_commercial_safe/
 sgf_1000_batches/
+katago_outputs/

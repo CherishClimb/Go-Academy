@@ -222,8 +222,11 @@ def plan_task(
 
     # Detect orphan outputs from previously processed files that were removed/archived
     active_input_names = {p.name for p in input_files}
+    history_dir = input_dir / "history"
     for rec_input_name, rec in recorded_files.items():
         if rec_input_name not in active_input_names and isinstance(rec, dict):
+            if (history_dir / rec_input_name).is_file():
+                continue
             old_out = rec.get("outputFile")
             if (
                 old_out
@@ -266,6 +269,23 @@ def append_error_log(output_dir: Path, input_name: str, error_msg: str) -> None:
     ts = datetime.now(timezone.utc).isoformat()
     with log_path.open("a", encoding="utf-8") as f:
         f.write(f"[{ts}] {input_name}: {error_msg}\n")
+
+
+def move_to_input_history(input_path: Path) -> Path | None:
+    """Move a successfully processed input file into `<task>/input/history/`."""
+    if not input_path.exists() or not input_path.is_file():
+        return None
+    history_dir = input_path.parent / "history"
+    history_dir.mkdir(parents=True, exist_ok=True)
+    dest = history_dir / input_path.name
+    try:
+        if dest.exists():
+            dest.unlink()
+        shutil.move(str(input_path), str(dest))
+        return dest
+    except Exception as exc:
+        print(f"  ⚠️ Could not move {input_path.name} to history/: {exc}", flush=True)
+        return None
 
 
 def restore_opencl_tuning_cache(base_dir: Path) -> int:
@@ -589,6 +609,9 @@ def run_all_tasks(
                     output_file=batch_out.name,
                     extra={"candidates": cand_count},
                 )
+                moved = move_to_input_history(sgf_path)
+                if moved is not None:
+                    print(f"  📦 Moved {sgf_path.name} -> input/history/", flush=True)
 
             def _on_miner_err(sgf_path: Path, err_msg: str) -> None:
                 append_error_log(plan.output_dir, sgf_path.name, err_msg)
@@ -639,6 +662,9 @@ def run_all_tasks(
                             output_file=fp.output_name,
                             extra={"puzzles": puzzle_count},
                         )
+                        moved = move_to_input_history(fp.input_path)
+                        if moved is not None:
+                            print(f"  📦 Moved {fp.input_path.name} -> input/history/", flush=True)
                         succeeded += 1
                     except Exception as exc:
                         failed += 1
@@ -677,6 +703,9 @@ def run_all_tasks(
                             output_file=fp.output_name,
                             extra={"puzzles": puzzle_count},
                         )
+                        moved = move_to_input_history(fp.input_path)
+                        if moved is not None:
+                            print(f"  📦 Moved {fp.input_path.name} -> input/history/", flush=True)
                         succeeded += 1
                     except Exception as exc:
                         failed += 1

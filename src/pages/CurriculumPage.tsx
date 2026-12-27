@@ -31,6 +31,7 @@ import {
 import { getNodePosition, type BoardNode, type GameMove } from '../lib/goEngine';
 import { parsePuzzlePack } from '../lib/packExport';
 import {
+  getPuzzleLevels,
   PUZZLE_LEVELS,
   PUZZLE_SOURCE_CATEGORIES,
   PUZZLE_STAGES,
@@ -1784,7 +1785,7 @@ function LecturePlayer({
                     <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/40 p-3">
                       <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
                         <span className="font-bold text-stone-900">
-                          📖 {origSgf.parsed.metadata.blackName || 'B'} vs{' '}
+                          📖 ● {origSgf.parsed.metadata.blackName || 'B'} vs ○{' '}
                           {origSgf.parsed.metadata.whiteName || 'W'}
                           {origSgf.parsed.metadata.result
                             ? ` · ${origSgf.parsed.metadata.result}`
@@ -2574,11 +2575,14 @@ function ProblemPoolView({
                       {t.author.tagging.sourceCategories[p.sourceCategory]}
                     </span>
                   )}
-                  {p.level && (
-                    <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-900">
-                      {t.common.puzzleLevels[p.level]}
+                  {getPuzzleLevels(p).map((lvl) => (
+                    <span
+                      key={lvl}
+                      className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-900"
+                    >
+                      {t.common.puzzleLevels[lvl]}
                     </span>
-                  )}
+                  ))}
                   {p.stage && (
                     <span className="rounded bg-stone-900 px-1.5 py-0.5 text-[10px] font-semibold text-white">
                       {t.author.tagging.stages[p.stage]}
@@ -2797,11 +2801,14 @@ function ProblemPoolView({
                     }
                   </span>
                 )}
-                {previewPuzzle.level && (
-                  <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-900">
-                    {t.common.puzzleLevels[previewPuzzle.level]}
+                {getPuzzleLevels(previewPuzzle).map((lvl) => (
+                  <span
+                    key={lvl}
+                    className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-900"
+                  >
+                    {t.common.puzzleLevels[lvl]}
                   </span>
-                )}
+                ))}
                 {previewPuzzle.stage && (
                   <span className="rounded bg-stone-900 px-1.5 py-0.5 text-[10px] font-semibold text-white">
                     {t.author.tagging.stages[previewPuzzle.stage]}

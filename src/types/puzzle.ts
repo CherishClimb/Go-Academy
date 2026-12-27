@@ -9,7 +9,10 @@ export type PuzzleTopic = DefaultPuzzleTopic | (string & {});
 export type AiHighlight = '妙手' | '恶手' | '官子亏目';
 
 export interface PuzzleTags {
+  /** Primary (first) selected level for backward compatibility. */
   level?: PuzzleLevel;
+  /** All selected levels (multi-select supported in Author & Problem Pool). */
+  levels?: PuzzleLevel[];
   stage: PuzzleStage;
   topic: PuzzleTopic[];
   aiHighlight: AiHighlight[];

@@ -14,6 +14,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import { normalizeDraftPuzzle } from '../lib/packExport';
+import { puzzleHasLevel } from '../lib/puzzleTags';
 import type { AuthorDraftPuzzle } from '../types/curriculum';
 import type {
   PuzzleKind,
@@ -227,21 +228,7 @@ export async function queryProblemPool(filters?: {
   const max = filters?.maxResults ?? 200;
 
   let q;
-  if (filters?.level) {
-    const matchValues =
-      filters.level === '1d-3d'
-        ? ['1d-3d', '1d-2d', 'dan']
-        : filters.level === '4d+'
-          ? ['4d+', '3d+']
-          : [filters.level];
-    q = query(
-      col,
-      matchValues.length > 1
-        ? where('level', 'in', matchValues)
-        : where('level', '==', filters.level),
-      limit(max)
-    );
-  } else if (filters?.stage) {
+  if (filters?.stage) {
     q = query(col, where('stage', '==', filters.stage), limit(max));
   } else if (filters?.kind === 'study') {
     q = query(col, where('kind', '==', 'study'), limit(max));
@@ -264,7 +251,7 @@ export async function queryProblemPool(filters?: {
       ) {
         continue;
       }
-      if (filters?.level && mapped.level !== filters.level) continue;
+      if (filters?.level && !puzzleHasLevel(mapped, filters.level)) continue;
       if (filters?.stage && mapped.stage !== filters.stage) continue;
       items.push(mapped);
     } catch {
