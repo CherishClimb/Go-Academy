@@ -485,7 +485,11 @@ async function changeGame(
 
 export function cancelOpenGame(gameId: string, actorUid: string) {
   return changeGame(gameId, actorUid, (game, access) => {
-    if (game.status === 'scheduled' || game.status === 'active') {
+    if (
+      game.status === 'scheduled' ||
+      game.status === 'active' ||
+      game.status === 'scoring'
+    ) {
       if (!access.teacher) {
         throw new Error('Only class teacher or admin can cancel this match.');
       }

@@ -15,6 +15,7 @@ import {
   agreeToScoring,
   cancelOpenGame,
   computeRemainingClock,
+  markGameReviewed,
   requestScoringDispute,
   resignGame,
   resumeGameFromScoring,
@@ -148,17 +149,30 @@ function LiveMiniGameCard({
             </span>
           )}
         </div>
-        {canManage && game.status === 'active' && (
+        {canManage && (
           <button
             type="button"
-            onClick={() => void cancelOpenGame(game.id, actorUid)}
-            className="cursor-pointer text-[11px] font-semibold text-stone-400 hover:text-rose-600"
-            title={t.games.cancelBtn}
+            onClick={() => {
+              if (game.status === 'finished') {
+                void markGameReviewed(game.id);
+              } else {
+                void cancelOpenGame(game.id, actorUid);
+              }
+            }}
+            className="cursor-pointer rounded-md border border-stone-200 bg-stone-50 px-2 py-0.5 text-[11px] font-semibold text-stone-600 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+            title={t.games.teacherCloseGameBtn}
           >
-            ✕
+            ✕ {t.games.closeShortBtn}
           </button>
         )}
       </div>
+
+      {game.status === 'finished' && (
+        <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-extrabold text-emerald-900">
+          <span>🏁 {t.games.statusFinished}</span>
+          <span className="font-mono">{game.result}</span>
+        </div>
+      )}
 
       {/* Black vs White pills */}
       <div className="grid grid-cols-2 gap-1.5 text-xs">
@@ -242,9 +256,17 @@ export function InClassMatchStage({
   const inClassGames = useMemo(
     () =>
       games.filter(
-        (g) => g.sessionType === 'in_class' && g.status !== 'cancelled'
+        (g) =>
+          g.sessionType === 'in_class' &&
+          g.status !== 'cancelled' &&
+          !g.reviewedAt
       ),
     [games]
+  );
+
+  const finishedInClassGames = useMemo(
+    () => inClassGames.filter((g) => g.status === 'finished'),
+    [inClassGames]
   );
 
   const hasActiveTimed = useMemo(
@@ -271,6 +293,19 @@ export function InClassMatchStage({
             </h2>
             <p className="text-xs text-emerald-800">{ic.teacherMonitorDesc}</p>
           </div>
+          {finishedInClassGames.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                void Promise.allSettled(
+                  finishedInClassGames.map((g) => markGameReviewed(g.id))
+                );
+              }}
+              className="cursor-pointer rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
+            >
+              ✕ {ic.closeAllFinishedBtn} ({finishedInClassGames.length})
+            </button>
+          )}
         </div>
 
         {inClassGames.length === 0 ? (
@@ -473,8 +508,12 @@ export function InClassMatchStage({
       </div>
 
       {myGame.status === 'finished' && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-center text-sm font-extrabold text-emerald-900">
-          🏆 {fmt(t.games.finishedHeading, { result: myGame.result ?? '' })}
+        <div className="space-y-1 rounded-xl border-2 border-emerald-300 bg-emerald-50 px-4 py-3 text-center">
+          <p className="text-sm font-extrabold text-emerald-950">
+            🏁 {t.games.statusFinished} ·{' '}
+            {fmt(t.games.finishedHeading, { result: myGame.result ?? '' })}
+          </p>
+          <p className="text-[11px] text-emerald-800">{ic.finishedSavedNote}</p>
         </div>
       )}
 

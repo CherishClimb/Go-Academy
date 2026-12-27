@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AuthorGoBoard,
   type BoardPoint,
@@ -18,9 +18,11 @@ import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
 import { subscribeToClass } from '../services/classService';
 import {
   agreeToScoring,
+  cancelOpenGame,
   claimTimeoutWin,
   computeRemainingClock,
   joinOpenGame,
+  markGameReviewed,
   requestScoringDispute,
   resignGame,
   resumeGameFromScoring,
@@ -68,6 +70,7 @@ function downloadSgf(sgf: string, fileName: string) {
 
 export function GameRoomPage() {
   const { classId, gameId } = useParams<{ classId: string; gameId: string }>();
+  const navigate = useNavigate();
   const { profile } = useAuth();
   const { t } = useI18n();
 
@@ -157,7 +160,7 @@ export function GameRoomPage() {
 
   // Compute live Scoring Phase OR optional mid-game Estimate overlay
   const activeScore = useMemo<ScoreResult | null>(() => {
-    if (!game || !replayed) return null;
+    if (!game || !replayed || game.status === 'finished') return null;
     if (game.status === 'scoring' && game.scoring) {
       return scoreGoPosition({
         board: replayed.board,
@@ -348,17 +351,39 @@ export function GameRoomPage() {
 
       {/* Finished Banner */}
       {game.status === 'finished' && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-emerald-300 bg-emerald-50 px-5 py-4 shadow-xs">
           <div>
-            <h1 className="text-base font-extrabold text-emerald-950">
-              🏆 {fmt(t.games.finishedHeading, { result: game.result ?? '' })}
-            </h1>
-            <p className="text-xs text-emerald-800">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                🏁 {t.games.statusFinished}
+              </span>
+              <h1 className="text-base font-extrabold text-emerald-950">
+                🏆 {fmt(t.games.finishedHeading, { result: game.result ?? '' })}
+              </h1>
+            </div>
+            <p className="mt-1 text-xs text-emerald-800">
               ● {game.blackName} vs ○ {game.whiteName ?? 'White'} ·{' '}
               {fmt(t.games.moveCount, { count: game.moves.length })}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {canManage && (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() =>
+                  void runAction(async () => {
+                    if (!game.reviewedAt) {
+                      await markGameReviewed(game.id);
+                    }
+                    navigate(`/academy/class/${classId}`);
+                  })
+                }
+                className="cursor-pointer rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50"
+              >
+                ✕ {t.games.teacherCloseGameBtn}
+              </button>
+            )}
             {game.sgf && (
               <button
                 type="button"
@@ -929,6 +954,24 @@ export function GameRoomPage() {
                     ))}
                   </div>
                 </div>
+              </div>
+            )}
+          {canManage &&
+            (game.status === 'active' || game.status === 'scoring') && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() =>
+                    void runAction(async () => {
+                      await cancelOpenGame(game.id, profile.uid);
+                      navigate(`/academy/class/${classId}`);
+                    })
+                  }
+                  className="cursor-pointer rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                >
+                  ✕ {t.games.teacherCloseGameBtn}
+                </button>
               </div>
             )}
         </aside>

@@ -329,7 +329,7 @@ service cloud.firestore {
     function cancelGame(before, after) {
       return ((before.status == 'open'
           && (request.auth.uid == before.blackUid || phase3Teacher(before.classId)))
-        || (before.status in ['scheduled', 'active'] && phase3Teacher(before.classId)))
+        || (before.status in ['scheduled', 'active', 'scoring'] && phase3Teacher(before.classId)))
         && after.status == 'cancelled'
         && after.diff(before).affectedKeys().hasOnly(['status', 'version', 'updatedAt']);
     }

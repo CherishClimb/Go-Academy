@@ -506,6 +506,8 @@ export const en = {
         openFullRoomBtn: 'Full Room',
         studentWaitingPairTitle: 'In-Class Play Time!',
         studentWaitingPairDesc: 'Waiting for your teacher to pair you — or watch your classmates play live below.',
+        closeAllFinishedBtn: 'Close Finished',
+        finishedSavedNote: 'Game ended & SGF saved automatically for teacher review.',
       },
     },
     cleanWorkbook: {
@@ -683,6 +685,8 @@ export const en = {
     joinBtn: 'Join as White',
     enterBtn: 'Enter Room →',
     cancelBtn: 'Cancel',
+    closeShortBtn: 'Close',
+    teacherCloseGameBtn: 'Close Match',
     downloadSgfBtn: 'SGF',
     backToClass: '← Back to Class Hub',
     blackPlayer: 'Black',

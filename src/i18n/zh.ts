@@ -499,6 +499,8 @@ export const zh: TranslationDict = {
         openFullRoomBtn: '全屏棋室',
         studentWaitingPairTitle: '课上对弈时间！',
         studentWaitingPairDesc: '等待老师为你分配对手，也可以先在下方观看同学们的实时对局。',
+        closeAllFinishedBtn: '关闭全部已结束',
+        finishedSavedNote: '本局已自动结束并保存棋谱，等待老师讲评或关闭。',
       },
     },
     cleanWorkbook: {
@@ -676,6 +678,8 @@ export const zh: TranslationDict = {
     joinBtn: '执白应战',
     enterBtn: '进入棋室 →',
     cancelBtn: '取消',
+    closeShortBtn: '关闭',
+    teacherCloseGameBtn: '关闭对局',
     downloadSgfBtn: '下载 SGF',
     backToClass: '← 返回班级主页',
     blackPlayer: '黑方',

@@ -509,6 +509,8 @@ export const de: TranslationDict = {
         openFullRoomBtn: 'Vollbild',
         studentWaitingPairTitle: 'Unterrichts-Spielzeit!',
         studentWaitingPairDesc: 'Warte auf deine Paarung oder schaue unten live bei den Partien zu.',
+        closeAllFinishedBtn: 'Beendete schließen',
+        finishedSavedNote: 'Partie beendet & SGF automatisch für die Besprechung gespeichert.',
       },
     },
     cleanWorkbook: {
@@ -686,6 +688,8 @@ export const de: TranslationDict = {
     joinBtn: 'Als Weiß beitreten',
     enterBtn: 'Raum öffnen →',
     cancelBtn: 'Abbrechen',
+    closeShortBtn: 'Schließen',
+    teacherCloseGameBtn: 'Partie schließen',
     downloadSgfBtn: 'SGF',
     backToClass: '← Zurück zur Klasse',
     blackPlayer: 'Schwarz',
