@@ -376,6 +376,15 @@ export function CleanClassWorkbook({
     }
   }, [initialLectureId]);
 
+  // Default to the latest released lesson so students IMMEDIATELY see teacher notes & today's boards
+  const hasAutoPickedLatestRef = useRef(Boolean(initialLectureId));
+  useEffect(() => {
+    if (hasAutoPickedLatestRef.current || assignedLectures.length === 0) return;
+    hasAutoPickedLatestRef.current = true;
+    const latest = assignedLectures[assignedLectures.length - 1];
+    if (latest) setLectureFilter(latest.id);
+  }, [assignedLectures]);
+
   const handleAssignLecture = async () => {
     if (!addLectureId) return;
     setBusy(true);

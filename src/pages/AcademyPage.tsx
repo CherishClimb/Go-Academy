@@ -1,5 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { collection, getDocs, query, where } from 'firebase/firestore';
+import { db } from '../config/firebase';
+import type { GameDoc } from '../types/phase3';
 import { FirebaseSetupBanner } from '../components/FirebaseSetupBanner';
 import { StudentGrowthCard } from '../components/StudentGrowthCard';
 import { useAuth } from '../context/AuthContext';
@@ -416,6 +419,11 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
     setEditRank(profile.rank);
   }, [profile.displayName, profile.rank]);
 
+  const [studentGameStats, setStudentGameStats] = useState({
+    played: 0,
+    won: 0,
+  });
+
   useEffect(() => {
     setClassesError(null);
     return subscribeToClassesForUser(
@@ -424,6 +432,54 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
       (err) => setClassesError(err.message)
     );
   }, [profile]);
+
+  const activeClassIdsKey = useMemo(
+    () =>
+      classes
+        .filter((c) => !c.archived)
+        .map((c) => c.id)
+        .sort()
+        .join(','),
+    [classes]
+  );
+
+  useEffect(() => {
+    if (isStaff || !db) return;
+    const ids = classes
+      .filter((c) => !c.archived)
+      .map((c) => c.id)
+      .slice(0, 30);
+    if (ids.length === 0) {
+      setStudentGameStats({ played: 0, won: 0 });
+      return;
+    }
+    let cancelled = false;
+    getDocs(query(collection(db, 'games'), where('classId', 'in', ids)))
+      .then((snap) => {
+        if (cancelled) return;
+        let played = 0;
+        let won = 0;
+        for (const d of snap.docs) {
+          const g = d.data() as GameDoc;
+          if (g.status !== 'finished') continue;
+          const isB = g.blackUid === profile.uid;
+          const isW = g.whiteUid === profile.uid;
+          if (!isB && !isW) continue;
+          played += 1;
+          if (
+            (isB && g.result?.startsWith('B+')) ||
+            (isW && g.result?.startsWith('W+'))
+          ) {
+            won += 1;
+          }
+        }
+        setStudentGameStats({ played, won });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isStaff, profile.uid, activeClassIdsKey]);
 
   function notify(msg: string, isErr = false) {
     setActionMessage(msg);
@@ -595,7 +651,16 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
         </form>
       )}
 
-      {!isStaff && <StudentGrowthCard uid={profile.uid} />}
+      {!isStaff && (
+        <StudentGrowthCard
+          uid={profile.uid}
+          gamesPlayed={studentGameStats.played}
+          gamesWon={studentGameStats.won}
+          lessonsCount={
+            new Set(activeClasses.flatMap((c) => c.assignedLectureIds)).size
+          }
+        />
+      )}
 
       {/* Classes section */}
       <section className="space-y-4">
@@ -608,10 +673,11 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
                   ? t.academy.dashboard.myClassesHeading
                   : t.academy.dashboard.enrolledClassesHeading}
             </h2>
-            <p className="text-xs text-stone-500">
-              {t.academy.dashboard.enrollmentHint}{' '}
-              <code>classes/{'{classId}'}.studentIds[]</code>.
-            </p>
+            {isStaff && (
+              <p className="text-xs text-stone-500">
+                {t.academy.dashboard.enrollmentHint}
+              </p>
+            )}
           </div>
 
           {isStaff && (

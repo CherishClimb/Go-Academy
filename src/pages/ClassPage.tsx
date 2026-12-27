@@ -48,7 +48,21 @@ export function ClassPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [subRetry, setSubRetry] = useState(0);
 
-  const [activeTab, setActiveTab] = useState<ClassTab>('live');
+  const initialTabParam = searchParams.get('tab');
+  const [activeTab, setActiveTab] = useState<ClassTab>(() => {
+    if (
+      initialTabParam === 'live' ||
+      initialTabParam === 'workbook' ||
+      initialTabParam === 'games' ||
+      initialTabParam === 'fourth'
+    ) {
+      return initialTabParam;
+    }
+    return 'live';
+  });
+  const [didAutoSelectTab, setDidAutoSelectTab] = useState(
+    Boolean(initialTabParam)
+  );
   const [workbookFocusLectureId, setWorkbookFocusLectureId] = useState<
     string | null
   >(null);
@@ -164,6 +178,29 @@ export function ClassPage() {
       cancelled = true;
     };
   }, [profile, assignedLecturesKey, lecturesReloadKey]);
+
+  // Smart default tab for students: if class is offline and no ?tab= was specified, open Lesson Recaps & Homework directly!
+  useEffect(() => {
+    if (!classDoc || canManage || didAutoSelectTab) return;
+    setDidAutoSelectTab(true);
+    if (!classDoc.isLive) {
+      setActiveTab('workbook');
+    }
+  }, [classDoc, canManage, didAutoSelectTab]);
+
+  // Keep ?tab=... deep links in sync when navigating from HomePage or GameRoomPage
+  const tabQueryParam = searchParams.get('tab');
+  useEffect(() => {
+    if (
+      tabQueryParam === 'live' ||
+      tabQueryParam === 'workbook' ||
+      tabQueryParam === 'games' ||
+      tabQueryParam === 'fourth'
+    ) {
+      setActiveTab(tabQueryParam);
+      setDidAutoSelectTab(true);
+    }
+  }, [tabQueryParam]);
 
   // Deep-link from Student SGF Library (`?reviewGameId=<gameId>`) -> auto-open on Live Big Board
   const reviewGameIdParam = searchParams.get('reviewGameId');
@@ -680,6 +717,7 @@ export function ClassPage() {
             uid={profile.uid}
             gamesPlayed={studentGameStats.played}
             gamesWon={studentGameStats.won}
+            lessonsCount={classDoc.assignedLectureIds.length}
           />
           <StudentClassCurriculum
             classDoc={classDoc}

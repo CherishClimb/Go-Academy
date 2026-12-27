@@ -397,8 +397,26 @@ export function GameRoomPage() {
               {fmt(t.games.moveCount, { count: game.moves.length })}
               {game.result === 'Pending' ? ` · ${t.games.pendingVerdictBannerNote}` : ''}
             </p>
+            {isParticipant && (
+              <p className="mt-1.5 text-xs font-bold text-stone-800">
+                {game.result === 'Pending'
+                  ? t.games.finishPraisePending
+                  : (isBlack && game.result?.startsWith('B+')) ||
+                      (isWhite && game.result?.startsWith('W+'))
+                    ? t.games.finishPraiseWin
+                    : t.games.finishPraisePlayed}
+              </p>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {isParticipant && !canManage && (
+              <Link
+                to={`/academy/class/${classId}?tab=fourth`}
+                className="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-extrabold text-white shadow-xs hover:bg-amber-600"
+              >
+                {t.games.viewMyGrowthBtn}
+              </Link>
+            )}
             {canManage && (
               <button
                 type="button"
@@ -503,6 +521,30 @@ export function GameRoomPage() {
       <div className="grid gap-5 lg:grid-cols-[minmax(0,620px)_minmax(0,1fr)]">
         {/* LEFT: Go Board */}
         <section className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
+          {game.status === 'active' && isParticipant && (
+            <div
+              className={`rounded-xl px-3.5 py-2 text-center text-xs font-extrabold ${
+                isMyTurn
+                  ? 'border border-emerald-300 bg-emerald-50 text-emerald-900'
+                  : 'border border-stone-200 bg-stone-50 text-stone-600'
+              }`}
+            >
+              {isMyTurn
+                ? fmt(t.games.turnBannerMine, {
+                    color:
+                      game.toPlay === 'B'
+                        ? t.games.blackPlayer
+                        : t.games.whitePlayer,
+                  })
+                : fmt(t.games.turnBannerOpponent, {
+                    color:
+                      game.toPlay === 'B'
+                        ? t.games.blackPlayer
+                        : t.games.whitePlayer,
+                  })}
+            </div>
+          )}
+
           {game.status === 'active' && game.consecutivePasses === 1 && (
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
               {t.games.passNotice}
@@ -587,19 +629,21 @@ export function GameRoomPage() {
 
             {game.status === 'active' && (
               <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setShowLiveEstimate((s) => !s)}
-                  className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-semibold ${
-                    showLiveEstimate
-                      ? 'border-indigo-600 bg-indigo-600 text-white'
-                      : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
-                  }`}
-                >
-                  {showLiveEstimate
-                    ? t.games.hideEstimateBtn
-                    : t.games.estimateBtn}
-                </button>
+                {canManage && (
+                  <button
+                    type="button"
+                    onClick={() => setShowLiveEstimate((s) => !s)}
+                    className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                      showLiveEstimate
+                        ? 'border-indigo-600 bg-indigo-600 text-white'
+                        : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                    }`}
+                  >
+                    {showLiveEstimate
+                      ? t.games.hideEstimateBtn
+                      : t.games.estimateBtn}
+                  </button>
+                )}
                 {isMyTurn && (
                   <button
                     type="button"
@@ -686,7 +730,7 @@ export function GameRoomPage() {
                 )}
               </div>
               <p className="mt-1 text-[11px] opacity-75">
-                Captures: {replayed.blackCaptures}
+                {fmt(t.games.capturesLabel, { count: replayed.blackCaptures })}
               </p>
             </div>
 
@@ -723,7 +767,7 @@ export function GameRoomPage() {
                 )}
               </div>
               <p className="mt-1 text-[11px] text-stone-500">
-                Captures: {replayed.whiteCaptures}
+                {fmt(t.games.capturesLabel, { count: replayed.whiteCaptures })}
               </p>
             </div>
           </div>

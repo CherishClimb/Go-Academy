@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { useI18n } from '../context/LanguageContext';
+import { useEffect, useMemo, useState } from 'react';
+import { fmt, useI18n } from '../context/LanguageContext';
 import type { WarmupPrizeId } from '../lib/warmupAdapter';
 import {
   emptyProgress,
@@ -20,14 +20,77 @@ const BADGE_ORDER: readonly WarmupPrizeId[] = [
   'lightning',
 ];
 
+export type GrowthLadderKey = 'sprout' | 'risingStar' | 'fighter' | 'master' | 'sage';
+
+const LADDER_TIERS: readonly { key: GrowthLadderKey; threshold: number }[] = [
+  { key: 'sprout', threshold: 0 },
+  { key: 'risingStar', threshold: 25 },
+  { key: 'fighter', threshold: 75 },
+  { key: 'master', threshold: 160 },
+  { key: 'sage', threshold: 300 },
+];
+
+/**
+ * Computes a warm, kid-visible growth score & ladder progress combining
+ * classroom stars, finished games, class recaps, and award points.
+ */
+export function computeGrowthLadder(input: {
+  stars: number;
+  gamesPlayed: number;
+  recaps: number;
+  points: number;
+}): {
+  growthScore: number;
+  currentKey: GrowthLadderKey;
+  nextKey: GrowthLadderKey | null;
+  pct: number;
+  remainingToNext: number;
+} {
+  const growthScore =
+    input.points +
+    input.stars * 5 +
+    input.gamesPlayed * 12 +
+    input.recaps * 10;
+
+  let idx = 0;
+  for (let i = 0; i < LADDER_TIERS.length; i += 1) {
+    if (growthScore >= LADDER_TIERS[i].threshold) idx = i;
+  }
+  const current = LADDER_TIERS[idx];
+  const next = LADDER_TIERS[idx + 1] ?? null;
+  if (!next) {
+    return {
+      growthScore,
+      currentKey: current.key,
+      nextKey: null,
+      pct: 100,
+      remainingToNext: 0,
+    };
+  }
+  const span = Math.max(1, next.threshold - current.threshold);
+  const pct = Math.min(
+    100,
+    Math.round(((growthScore - current.threshold) / span) * 100)
+  );
+  return {
+    growthScore,
+    currentKey: current.key,
+    nextKey: next.key,
+    pct,
+    remainingToNext: Math.max(1, next.threshold - growthScore),
+  };
+}
+
 export function StudentGrowthCard({
   uid,
-  gamesPlayed,
-  gamesWon,
+  gamesPlayed = 0,
+  gamesWon = 0,
+  lessonsCount,
 }: {
   uid: string;
   gamesPlayed?: number;
   gamesWon?: number;
+  lessonsCount?: number;
 }) {
   const { t } = useI18n();
   const [progress, setProgress] = useState<AcademyProgressDoc>(emptyProgress);
@@ -44,60 +107,104 @@ export function StudentGrowthCard({
     (b) => (progress.badgeCounts[b] ?? 0) > 0
   );
 
+  const ladder = useMemo(
+    () =>
+      computeGrowthLadder({
+        stars: progress.classroomStars,
+        gamesPlayed,
+        recaps: progress.stats.recapsCompleted,
+        points: progress.totalPoints,
+      }),
+    [progress.classroomStars, gamesPlayed, progress.stats.recapsCompleted, progress.totalPoints]
+  );
+
   return (
-    <section className="rounded-2xl border border-amber-200/80 bg-gradient-to-br from-amber-50/60 via-white to-stone-50 p-6 shadow-xs">
+    <section className="rounded-2xl border border-amber-200/80 bg-gradient-to-br from-amber-50/70 via-white to-emerald-50/40 p-6 shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-base font-bold text-stone-900">
-          🏅 {t.growth.cardTitle}
-        </h2>
+        <div>
+          <h2 className="text-base font-extrabold text-stone-900">
+            🏅 {t.growth.cardTitle}
+          </h2>
+          <p className="mt-0.5 text-xs text-stone-500">
+            {t.growth.encouragingFooter}
+          </p>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-900">
-            ⭐ {progress.classroomStars} {t.growth.classroomStarsUnit}
+          <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-950">
+            {t.growth.ladder[ladder.currentKey]}
           </span>
           <span className="rounded-full bg-stone-900 px-3 py-1 text-xs font-extrabold text-white">
-            ✨ {progress.totalPoints} {t.growth.pointsUnit}
+            ✨ {ladder.growthScore} {t.growth.pointsUnit}
           </span>
         </div>
       </div>
 
-      {/* Key Metrics */}
-      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
-        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3">
-          <p className="text-[11px] font-semibold text-amber-900">
+      {/* Encouraging Growth Ladder Bar */}
+      <div className="mt-4 rounded-xl border border-amber-200/70 bg-white/80 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
+          <span className="text-amber-950">
+            {t.growth.ladder[ladder.currentKey]}
+          </span>
+          <span className="text-stone-600">
+            {ladder.nextKey
+              ? fmt(t.growth.ladder.nextTarget, {
+                  next: t.growth.ladder[ladder.nextKey],
+                  left: ladder.remainingToNext,
+                })
+              : t.growth.ladder.maxReached}
+          </span>
+        </div>
+        <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-amber-100">
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-amber-400 via-amber-500 to-emerald-500 transition-all duration-500"
+            style={{ width: `${Math.max(8, ladder.pct)}%` }}
+          />
+        </div>
+      </div>
+
+      {/* 4 Meaningful, Encouraging Kid Metrics (Zero Dead Drill Stats!) */}
+      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5">
+          <p className="text-[11px] font-bold text-amber-900">
             ⭐ {t.growth.classroomStarsLabel}
           </p>
-          <p className="mt-0.5 text-lg font-extrabold text-amber-900">
+          <p className="mt-1 text-xl font-extrabold text-amber-800">
             {progress.classroomStars}
+            <span className="ml-1 text-xs font-semibold">
+              {t.growth.classroomStarsUnit}
+            </span>
           </p>
         </div>
-        <div className="rounded-xl border border-stone-200 bg-white p-3">
-          <p className="text-[11px] text-stone-500">{t.growth.recapsDone}</p>
-          <p className="mt-0.5 text-lg font-extrabold text-stone-900">
+
+        <div className="rounded-xl border border-emerald-200 bg-white p-3.5">
+          <p className="text-[11px] font-bold text-emerald-900">
+            ⚔️ {t.growth.classGamesRecord}
+          </p>
+          <p className="mt-1 text-xl font-extrabold text-emerald-700">
+            {fmt(t.growth.gamesCompletedText, { count: gamesPlayed })}
+          </p>
+          {gamesWon > 0 && (
+            <p className="mt-0.5 text-[11px] font-semibold text-emerald-600">
+              🏆 {fmt(t.growth.gamesWonSub, { won: gamesWon })}
+            </p>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-sky-200 bg-white p-3.5">
+          <p className="text-[11px] font-bold text-sky-900">
+            📚 {t.growth.lessonsLearnedLabel}
+          </p>
+          <p className="mt-1 text-xl font-extrabold text-sky-700">
+            {lessonsCount ?? progress.stats.recapsCompleted}
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-indigo-200 bg-white p-3.5">
+          <p className="text-[11px] font-bold text-indigo-900">
+            🏆 {t.growth.recapsDone}
+          </p>
+          <p className="mt-1 text-xl font-extrabold text-indigo-700">
             {progress.stats.recapsCompleted}
-          </p>
-        </div>
-        <div className="rounded-xl border border-stone-200 bg-white p-3">
-          <p className="text-[11px] text-stone-500">{t.growth.vaultPending}</p>
-          <p className="mt-0.5 text-lg font-extrabold text-rose-700">
-            {progress.vaultPuzzleIds.length}
-          </p>
-        </div>
-        <div className="rounded-xl border border-stone-200 bg-white p-3">
-          <p className="text-[11px] text-stone-500">{t.growth.vaultMastered}</p>
-          <p className="mt-0.5 text-lg font-extrabold text-emerald-700">
-            {progress.masteredPuzzleIds.length}
-          </p>
-        </div>
-        <div className="rounded-xl border border-stone-200 bg-white p-3">
-          <p className="text-[11px] text-stone-500">
-            {gamesPlayed !== undefined
-              ? t.growth.classGamesRecord
-              : t.growth.rushBest}
-          </p>
-          <p className="mt-0.5 text-lg font-extrabold text-indigo-700">
-            {gamesPlayed !== undefined
-              ? `${gamesWon ?? 0}W / ${gamesPlayed}`
-              : progress.stats.rushBestScore}
           </p>
         </div>
       </div>
@@ -106,7 +213,7 @@ export function StudentGrowthCard({
       <div className="mt-4 grid gap-4 sm:grid-cols-2">
         <div className="rounded-xl border border-stone-200 bg-white p-3.5">
           <p className="text-xs font-bold text-stone-700">
-            {t.growth.trophyCabinet}
+            🏅 {t.growth.trophyCabinet}
           </p>
           {earnedBadges.length === 0 ? (
             <p className="mt-2 text-xs text-stone-400">
@@ -131,7 +238,7 @@ export function StudentGrowthCard({
 
         <div className="rounded-xl border border-stone-200 bg-white p-3.5">
           <p className="text-xs font-bold text-stone-700">
-            {t.growth.recentAwardsTitle}
+            🌟 {t.growth.recentAwardsTitle}
           </p>
           {progress.recentAwards.length === 0 ? (
             <p className="mt-2 text-xs text-stone-400">

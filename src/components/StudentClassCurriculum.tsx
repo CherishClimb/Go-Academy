@@ -1,11 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { fmt, useI18n } from '../context/LanguageContext';
 import type { LectureDoc } from '../services/lectureService';
-import {
-  emptyProgress,
-  subscribeToStudentProgress,
-  type AcademyProgressDoc,
-} from '../services/progressService';
 import type { ClassDoc } from '../types/models';
 
 interface StudentClassCurriculumProps {
@@ -17,18 +12,12 @@ interface StudentClassCurriculumProps {
 
 export function StudentClassCurriculum({
   classDoc,
-  uid,
   lectures,
   onReviewLesson,
 }: StudentClassCurriculumProps) {
   const { t, tierLabel } = useI18n();
   const sc = t.growth.curriculum;
-  const [progress, setProgress] = useState<AcademyProgressDoc>(emptyProgress);
   const [expandedId, setExpandedId] = useState<string | null>(null);
-
-  useEffect(() => {
-    return subscribeToStudentProgress(uid, setProgress, () => {});
-  }, [uid]);
 
   const releasedLessons = useMemo(() => {
     const byId = new Map(lectures.map((l) => [l.id, l]));
@@ -37,35 +26,22 @@ export function StudentClassCurriculum({
       .filter((l): l is LectureDoc => l !== undefined);
   }, [classDoc.assignedLectureIds, lectures]);
 
-  const masteredSet = useMemo(
-    () => new Set(progress.masteredPuzzleIds),
-    [progress.masteredPuzzleIds]
+  const totalPositions = useMemo(
+    () =>
+      Array.from(new Set(releasedLessons.flatMap((l) => l.puzzleIds))).length,
+    [releasedLessons]
   );
-  const vaultSet = useMemo(
-    () => new Set(progress.vaultPuzzleIds),
-    [progress.vaultPuzzleIds]
-  );
-
-  const overallStats = useMemo(() => {
-    const allIds = Array.from(
-      new Set(releasedLessons.flatMap((l) => l.puzzleIds))
-    );
-    const mastered = allIds.filter((id) => masteredSet.has(id)).length;
-    const pct =
-      allIds.length > 0 ? Math.round((mastered / allIds.length) * 100) : 0;
-    return { totalPuzzles: allIds.length, mastered, pct };
-  }, [releasedLessons, masteredSet]);
 
   return (
     <section className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 shadow-xs sm:p-6">
-      {/* Header + Progress Bar */}
+      {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-bold text-stone-900">
+            <h2 className="text-base font-extrabold text-stone-900">
               📚 {sc.sectionTitle}
             </h2>
-            <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[11px] font-semibold text-stone-700">
+            <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-800">
               {tierLabel(classDoc.tier)}
             </span>
           </div>
@@ -76,28 +52,15 @@ export function StudentClassCurriculum({
           <p className="text-xs font-bold text-stone-900">
             {fmt(sc.lessonsReleasedCount, { count: releasedLessons.length })}
           </p>
-          {overallStats.totalPuzzles > 0 && (
-            <p className="text-[11px] text-emerald-700">
-              {fmt(sc.masterySummary, {
-                mastered: overallStats.mastered,
-                total: overallStats.totalPuzzles,
-                pct: overallStats.pct,
-              })}
+          {totalPositions > 0 && (
+            <p className="text-[11px] font-medium text-emerald-700">
+              {fmt(sc.masterySummary, { total: totalPositions })}
             </p>
           )}
         </div>
       </div>
 
-      {overallStats.totalPuzzles > 0 && (
-        <div className="h-2 w-full overflow-hidden rounded-full bg-stone-100">
-          <div
-            className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-            style={{ width: `${overallStats.pct}%` }}
-          />
-        </div>
-      )}
-
-      {/* Released Lesson List */}
+      {/* Released Lesson Footprint List */}
       {releasedLessons.length === 0 ? (
         <div className="rounded-xl border border-dashed border-stone-200 bg-stone-50/50 px-4 py-10 text-center">
           <p className="text-2xl">📖</p>
@@ -110,23 +73,13 @@ export function StudentClassCurriculum({
         <ol className="space-y-2.5">
           {releasedLessons.map((lesson, idx) => {
             const total = lesson.puzzleIds.length;
-            const done = lesson.puzzleIds.filter((id) =>
-              masteredSet.has(id)
-            ).length;
-            const pendingVault = lesson.puzzleIds.filter((id) =>
-              vaultSet.has(id)
-            ).length;
-            const isComplete = total > 0 && done === total;
             const isExpanded = expandedId === lesson.id;
+            const hasNotes = lesson.teacherNotes.trim().length > 0;
 
             return (
               <li
                 key={lesson.id}
-                className={`rounded-xl border transition ${
-                  isComplete
-                    ? 'border-emerald-200 bg-emerald-50/30'
-                    : 'border-stone-200 bg-stone-50/50'
-                }`}
+                className="rounded-xl border border-stone-200 bg-stone-50/50 transition hover:border-amber-300"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                   <button
@@ -138,32 +91,26 @@ export function StudentClassCurriculum({
                     }
                     className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 text-left"
                   >
-                    <span
-                      className={`mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-extrabold ${
-                        isComplete
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-stone-900 text-white'
-                      }`}
-                    >
-                      {isComplete ? '✓' : idx + 1}
+                    <span className="mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-xs font-extrabold text-white">
+                      {idx + 1}
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-600 border border-stone-200">
+                        <span className="rounded border border-stone-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
                           {lesson.moduleName}
                         </span>
                         <span className="text-[11px] font-medium text-stone-500">
-                          {fmt(sc.lessonMasteredCount, { done, total })}
+                          {fmt(sc.lessonMasteredCount, { total })}
                         </span>
-                        {pendingVault > 0 && (
-                          <span className="rounded-full bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
-                            {fmt(sc.needsReviewBadge, { count: pendingVault })}
-                          </span>
-                        )}
                       </div>
                       <p className="mt-1 truncate text-sm font-bold text-stone-900">
                         {lesson.title}
                       </p>
+                      {hasNotes && !isExpanded && (
+                        <p className="mt-0.5 line-clamp-1 text-xs text-stone-500">
+                          📝 {lesson.teacherNotes}
+                        </p>
+                      )}
                     </div>
                   </button>
 
@@ -188,29 +135,28 @@ export function StudentClassCurriculum({
                   </div>
                 </div>
 
-                {/* Expandable Teacher Lesson Notes / Summary */}
-                {(isExpanded || lesson.teacherNotes.trim().length > 0) &&
-                  (isExpanded ? (
-                    <div className="border-t border-stone-200/70 px-4 py-3 text-xs text-stone-700">
-                      {lesson.teacherNotes.trim() ? (
-                        <div>
-                          <p className="font-bold text-stone-800">
-                            📝 {sc.lessonNotesTitle}
-                          </p>
-                          <p className="mt-1 whitespace-pre-line leading-relaxed text-stone-600">
-                            {lesson.teacherNotes}
-                          </p>
-                        </div>
-                      ) : (
-                        <p className="text-stone-400">{sc.noNotesHint}</p>
-                      )}
-                      {lesson.igsHomeworkNote.trim() && (
-                        <p className="mt-2 rounded-lg bg-indigo-50 px-3 py-1.5 text-indigo-900">
-                          🧠 {lesson.igsHomeworkNote}
+                {/* Expandable Full Teacher Lesson Notes */}
+                {isExpanded && (
+                  <div className="border-t border-stone-200/70 bg-white/70 px-4 py-3 text-xs text-stone-700">
+                    {hasNotes ? (
+                      <div>
+                        <p className="font-bold text-stone-800">
+                          📝 {sc.lessonNotesTitle}
                         </p>
-                      )}
-                    </div>
-                  ) : null)}
+                        <p className="mt-1 whitespace-pre-line leading-relaxed text-stone-600">
+                          {lesson.teacherNotes}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-stone-400">{sc.noNotesHint}</p>
+                    )}
+                    {lesson.igsHomeworkNote.trim() && (
+                      <p className="mt-2 rounded-lg bg-indigo-50 px-3 py-1.5 text-indigo-900">
+                        🌐 {lesson.igsHomeworkNote}
+                      </p>
+                    )}
+                  </div>
+                )}
               </li>
             );
           })}

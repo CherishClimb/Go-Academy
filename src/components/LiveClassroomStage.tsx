@@ -1678,6 +1678,13 @@ export function LiveClassroomStage({
                   </p>
                 </div>
               </div>
+              <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs font-bold text-amber-950">
+                {myWarmupResult.accuracyPct >= 80
+                  ? t.classPage.warmup.runner.praiseHigh
+                  : myWarmupResult.accuracyPct >= 50
+                    ? t.classPage.warmup.runner.praiseGood
+                    : t.classPage.warmup.runner.praiseTry}
+              </div>
               <WarmupLeaderboard
                 results={warmupResults}
                 durationSec={activeWarmup.durationSec}
