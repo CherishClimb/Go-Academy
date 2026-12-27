@@ -42,6 +42,7 @@ export function ClassPage() {
   const [classDoc, setClassDoc] = useState<ClassDoc | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [subRetry, setSubRetry] = useState(0);
 
   const [activeTab, setActiveTab] = useState<ClassTab>('live');
   const [workbookFocusLectureId, setWorkbookFocusLectureId] = useState<
@@ -80,10 +81,11 @@ export function ClassPage() {
       (profile.role === 'teacher' && classDoc.teacherId === profile.uid));
 
   useEffect(() => {
-    if (!classId) return;
+    if (!classId || !profile?.uid) return;
     setLoading(true);
     setLoadError(null);
-    return subscribeToClass(
+    let retryTimer: number | null = null;
+    const unsub = subscribeToClass(
       classId,
       (docData) => {
         setClassDoc(docData);
@@ -97,11 +99,19 @@ export function ClassPage() {
         setLoading(false);
       },
       (err) => {
+        if (subRetry < 1) {
+          retryTimer = window.setTimeout(() => setSubRetry((n) => n + 1), 650);
+          return;
+        }
         setLoadError(err.message);
         setLoading(false);
       }
     );
-  }, [classId]);
+    return () => {
+      unsub();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [classId, profile?.uid, subRetry]);
 
   useEffect(() => {
     if (!profile || (profile.role !== 'teacher' && profile.role !== 'admin')) {

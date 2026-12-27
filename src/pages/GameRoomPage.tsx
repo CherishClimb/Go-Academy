@@ -75,6 +75,7 @@ export function GameRoomPage() {
   const [game, setGame] = useState<GameDoc | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [subRetry, setSubRetry] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [showLiveEstimate, setShowLiveEstimate] = useState(false);
@@ -91,21 +92,30 @@ export function GameRoomPage() {
   }, [classId]);
 
   useEffect(() => {
-    if (!gameId) return;
+    if (!gameId || !profile?.uid) return;
     setLoading(true);
     setError(null);
-    return subscribeToGame(
+    let retryTimer: number | null = null;
+    const unsub = subscribeToGame(
       gameId,
       (docData) => {
         setGame(docData);
         setLoading(false);
       },
       (err) => {
+        if (subRetry < 1) {
+          retryTimer = window.setTimeout(() => setSubRetry((n) => n + 1), 650);
+          return;
+        }
         setError(err.message);
         setLoading(false);
       }
     );
-  }, [gameId]);
+    return () => {
+      unsub();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [gameId, profile?.uid, subRetry]);
 
   // 1-second local UI clock tick (zero Firestore writes!)
   useEffect(() => {
@@ -236,8 +246,23 @@ export function GameRoomPage() {
   if (error || !game || !replayed) {
     return (
       <main className="mx-auto max-w-2xl px-4 py-12">
-        <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-xs text-red-900">
-          {error || 'Game not found.'}
+        <div className="space-y-3 rounded-xl border border-red-200 bg-red-50 p-6 text-xs text-red-900">
+          <p>{error || 'Game not found.'}</p>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setSubRetry((n) => n + 1)}
+              className="cursor-pointer rounded-md bg-stone-900 px-3 py-1.5 font-semibold text-white hover:bg-stone-800"
+            >
+              Retry
+            </button>
+            <Link
+              to={`/academy/class/${classId}`}
+              className="font-semibold underline"
+            >
+              {t.games.backToClass}
+            </Link>
+          </div>
         </div>
       </main>
     );

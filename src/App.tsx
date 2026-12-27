@@ -1,4 +1,11 @@
-import { lazy, Suspense } from 'react';
+import {
+  Component,
+  lazy,
+  Suspense,
+  type ComponentType,
+  type ErrorInfo,
+  type ReactNode,
+} from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { Navbar } from './components/Navbar';
 import { ProtectedRoute } from './components/ProtectedRoute';
@@ -6,42 +13,113 @@ import { AuthProvider } from './context/AuthContext';
 import { LanguageProvider, useI18n } from './context/LanguageContext';
 import { HomePage } from './pages/HomePage';
 
-const AcademyPage = lazy(() =>
+/**
+ * Wraps React.lazy so transient network hiccups or post-deploy chunk hash rotations
+ * retry once cleanly instead of leaving the user on a broken blank screen.
+ */
+function lazyWithRetry<T extends ComponentType<unknown>>(
+  importer: () => Promise<{ default: T }>
+) {
+  return lazy(async () => {
+    try {
+      return await importer();
+    } catch (firstErr) {
+      // Retry once after a short delay (handles brief network blips)
+      await new Promise((r) => window.setTimeout(r, 350));
+      try {
+        return await importer();
+      } catch {
+        // Likely stale HTML referencing old chunk hashes after a new deploy -> reload once
+        const key = 'fwga_chunk_reload_at';
+        const last = Number(sessionStorage.getItem(key) || '0');
+        if (Date.now() - last > 15_000) {
+          sessionStorage.setItem(key, String(Date.now()));
+          window.location.reload();
+          // Return a never-resolving promise while the browser navigates so React doesn't flash an error
+          return new Promise<{ default: T }>(() => {});
+        }
+        throw firstErr;
+      }
+    }
+  });
+}
+
+class RouteErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('Route error caught by boundary:', error, info);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <main className="mx-auto max-w-lg px-4 py-16 text-center">
+          <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
+            <h1 className="text-base font-bold text-stone-900">
+              Page updated or connection interrupted
+            </h1>
+            <p className="mt-2 text-xs text-stone-500">
+              {this.state.error.message}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-4 cursor-pointer rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800"
+            >
+              Reload Page
+            </button>
+          </div>
+        </main>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const AcademyPage = lazyWithRetry(() =>
   import('./pages/AcademyPage').then((m) => ({ default: m.AcademyPage }))
 );
-const ClassPage = lazy(() =>
+const ClassPage = lazyWithRetry(() =>
   import('./pages/ClassPage').then((m) => ({ default: m.ClassPage }))
 );
-const WarmupPage = lazy(() =>
+const WarmupPage = lazyWithRetry(() =>
   import('./pages/WarmupPage').then((m) => ({ default: m.WarmupPage }))
 );
-const StudentWorkbookPage = lazy(() =>
+const StudentWorkbookPage = lazyWithRetry(() =>
   import('./pages/StudentWorkbookPage').then((m) => ({
     default: m.StudentWorkbookPage,
   }))
 );
-const ClassReviewPage = lazy(() =>
+const ClassReviewPage = lazyWithRetry(() =>
   import('./pages/ClassReviewPage').then((m) => ({
     default: m.ClassReviewPage,
   }))
 );
-const GameRoomPage = lazy(() =>
+const GameRoomPage = lazyWithRetry(() =>
   import('./pages/GameRoomPage').then((m) => ({
     default: m.GameRoomPage,
   }))
 );
-const LivePickPage = lazy(() =>
+const LivePickPage = lazyWithRetry(() =>
   import('./pages/LivePickPage').then((m) => ({
     default: m.LivePickPage,
   }))
 );
-const CurriculumPage = lazy(() =>
+const CurriculumPage = lazyWithRetry(() =>
   import('./pages/CurriculumPage').then((m) => ({ default: m.CurriculumPage }))
 );
-const AuthorPage = lazy(() =>
+const AuthorPage = lazyWithRetry(() =>
   import('./pages/AuthorPage').then((m) => ({ default: m.AuthorPage }))
 );
-const AdminPage = lazy(() =>
+const AdminPage = lazyWithRetry(() =>
   import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }))
 );
 
@@ -61,44 +139,46 @@ export function App() {
         <BrowserRouter>
           <div className="min-h-screen bg-stone-50 text-stone-900">
             <Navbar />
-            <Suspense fallback={<RouteLoadingFallback />}>
-              <Routes>
-                {/* Auth entry point (Sign-In / Register when signed out; Academy Hub when active) */}
-                <Route path="/academy" element={<AcademyPage />} />
+            <RouteErrorBoundary>
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <Routes>
+                  {/* Auth entry point (Sign-In / Register when signed out; Academy Hub when active) */}
+                  <Route path="/academy" element={<AcademyPage />} />
 
-                {/* Gated routes: entire website requires active signed-in member */}
-                <Route element={<ProtectedRoute />}>
-                  <Route path="/" element={<HomePage />} />
-                  <Route path="/academy/class/:classId" element={<ClassPage />} />
-                  <Route path="/academy/class/:classId/warmup" element={<WarmupPage />} />
-                  <Route path="/academy/class/:classId/practice" element={<StudentWorkbookPage />} />
-                  <Route path="/academy/class/:classId/review" element={<ClassReviewPage />} />
-                  <Route path="/academy/class/:classId/game/:gameId" element={<GameRoomPage />} />
-                  <Route path="/academy/class/:classId/live-pick" element={<LivePickPage />} />
-                  <Route path="/class/:classId" element={<ClassPage />} />
-                  <Route path="/class/:classId/warmup" element={<WarmupPage />} />
-                  <Route path="/class/:classId/practice" element={<StudentWorkbookPage />} />
-                  <Route path="/class/:classId/review" element={<ClassReviewPage />} />
-                  <Route path="/class/:classId/game/:gameId" element={<GameRoomPage />} />
-                  <Route path="/class/:classId/live-pick" element={<LivePickPage />} />
-                  <Route path="/academy/*" element={<Navigate to="/academy" replace />} />
-                </Route>
+                  {/* Gated routes: entire website requires active signed-in member */}
+                  <Route element={<ProtectedRoute />}>
+                    <Route path="/" element={<HomePage />} />
+                    <Route path="/academy/class/:classId" element={<ClassPage />} />
+                    <Route path="/academy/class/:classId/warmup" element={<WarmupPage />} />
+                    <Route path="/academy/class/:classId/practice" element={<StudentWorkbookPage />} />
+                    <Route path="/academy/class/:classId/review" element={<ClassReviewPage />} />
+                    <Route path="/academy/class/:classId/game/:gameId" element={<GameRoomPage />} />
+                    <Route path="/academy/class/:classId/live-pick" element={<LivePickPage />} />
+                    <Route path="/class/:classId" element={<ClassPage />} />
+                    <Route path="/class/:classId/warmup" element={<WarmupPage />} />
+                    <Route path="/class/:classId/practice" element={<StudentWorkbookPage />} />
+                    <Route path="/class/:classId/review" element={<ClassReviewPage />} />
+                    <Route path="/class/:classId/game/:gameId" element={<GameRoomPage />} />
+                    <Route path="/class/:classId/live-pick" element={<LivePickPage />} />
+                    <Route path="/academy/*" element={<Navigate to="/academy" replace />} />
+                  </Route>
 
-                {/* Gated routes: active teachers & admins only */}
-                <Route element={<ProtectedRoute allowedRoles={['teacher', 'admin']} />}>
-                  <Route path="/curriculum" element={<CurriculumPage />} />
-                  <Route path="/author" element={<AuthorPage />} />
-                </Route>
+                  {/* Gated routes: active teachers & admins only */}
+                  <Route element={<ProtectedRoute allowedRoles={['teacher', 'admin']} />}>
+                    <Route path="/curriculum" element={<CurriculumPage />} />
+                    <Route path="/author" element={<AuthorPage />} />
+                  </Route>
 
-                {/* Gated routes: active admins only */}
-                <Route element={<ProtectedRoute allowedRoles={['admin']} />}>
-                  <Route path="/admin" element={<AdminPage />} />
-                </Route>
+                  {/* Gated routes: active admins only */}
+                  <Route element={<ProtectedRoute allowedRoles={['admin']} />}>
+                    <Route path="/admin" element={<AdminPage />} />
+                  </Route>
 
-                {/* Fallback */}
-                <Route path="*" element={<Navigate to="/academy" replace />} />
-              </Routes>
-            </Suspense>
+                  {/* Fallback */}
+                  <Route path="*" element={<Navigate to="/academy" replace />} />
+                </Routes>
+              </Suspense>
+            </RouteErrorBoundary>
           </div>
         </BrowserRouter>
       </AuthProvider>
