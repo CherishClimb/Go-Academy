@@ -9,8 +9,10 @@ import {
   subscribeToUsers,
 } from '../services/authService';
 import {
+  addStudentToClass,
   createClass,
   deleteClass,
+  removeStudentFromClass,
   subscribeToClassesForUser,
   transferStudentBetweenClasses,
   updateClass,
@@ -68,6 +70,9 @@ export function AdminPage() {
   const [transferStudentUid, setTransferStudentUid] = useState('');
   const [transferFromClassId, setTransferFromClassId] = useState('');
   const [transferToClassId, setTransferToClassId] = useState('');
+  const [rowClassSelect, setRowClassSelect] = useState<Record<string, string>>(
+    {}
+  );
 
   useEffect(() => {
     if (!profile) return;
@@ -104,16 +109,32 @@ export function AdminPage() {
     [users]
   );
 
-  const enrollmentCountByUid = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const cls of classes) {
-      if (cls.archived) continue;
+  const activeClassesList = useMemo(
+    () => classes.filter((c) => !c.archived),
+    [classes]
+  );
+
+  const studentClassesByUid = useMemo(() => {
+    const map = new Map<string, ClassDoc[]>();
+    for (const cls of activeClassesList) {
       for (const uid of cls.studentIds) {
-        counts.set(uid, (counts.get(uid) ?? 0) + 1);
+        const list = map.get(uid) ?? [];
+        list.push(cls);
+        map.set(uid, list);
       }
     }
-    return counts;
-  }, [classes]);
+    return map;
+  }, [activeClassesList]);
+
+  const taughtClassesByUid = useMemo(() => {
+    const map = new Map<string, ClassDoc[]>();
+    for (const cls of activeClassesList) {
+      const list = map.get(cls.teacherId) ?? [];
+      list.push(cls);
+      map.set(cls.teacherId, list);
+    }
+    return map;
+  }, [activeClassesList]);
 
   const kpis = useMemo(() => {
     const pendingCount = users.filter((u) => u.status === 'pending').length;
@@ -360,6 +381,66 @@ export function AdminPage() {
     }
   }
 
+  async function handleAssignUserToClass(u: UserProfile) {
+    const targetClassId = rowClassSelect[u.uid];
+    if (!targetClassId) return;
+    const cls = activeClassesList.find((c) => c.id === targetClassId);
+    if (!cls) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      if (u.role === 'student') {
+        await addStudentToClass(cls.id, u.uid);
+        notify(
+          fmt(t.admin.addedStudentToClassMsg, {
+            name: u.displayName,
+            className: cls.name,
+          })
+        );
+      } else {
+        await updateClass(cls.id, { teacherId: u.uid });
+        notify(
+          fmt(t.admin.reassignedMsg, {
+            className: cls.name,
+            teacherName: u.displayName,
+          })
+        );
+      }
+      setRowClassSelect((prev) => ({ ...prev, [u.uid]: '' }));
+    } catch (err: unknown) {
+      notify(
+        `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to assign class.'}`,
+        true
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRemoveStudentFromClassRow(
+    u: UserProfile,
+    cls: ClassDoc
+  ) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await removeStudentFromClass(cls.id, u.uid);
+      notify(
+        fmt(t.admin.removedStudentFromClassMsg, {
+          name: u.displayName,
+          className: cls.name,
+        })
+      );
+    } catch (err: unknown) {
+      notify(
+        `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to remove from class.'}`,
+        true
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleCrossTeacherTransfer(e: FormEvent) {
     e.preventDefault();
     if (!transferStudentUid || !transferFromClassId || !transferToClassId) return;
@@ -555,7 +636,16 @@ export function AdminPage() {
                   filteredUsers.map((u) => {
                     const isSelf = u.uid === profile.uid;
                     const isEditing = editingUid === u.uid;
-                    const classCount = enrollmentCountByUid.get(u.uid) ?? 0;
+                    const assignedClasses =
+                      u.role === 'student'
+                        ? (studentClassesByUid.get(u.uid) ?? [])
+                        : (taughtClassesByUid.get(u.uid) ?? []);
+                    const assignedIdSet = new Set(
+                      assignedClasses.map((c) => c.id)
+                    );
+                    const availableClasses = activeClassesList.filter(
+                      (c) => !assignedIdSet.has(c.id)
+                    );
 
                     return (
                       <tr key={u.uid}>
@@ -594,7 +684,79 @@ export function AdminPage() {
                           )}
                         </td>
                         <td className="px-4 py-3 text-xs text-stone-600">
-                          {u.role === 'student' ? classCount : '—'}
+                          <div className="flex flex-col gap-1.5">
+                            {assignedClasses.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {assignedClasses.map((cls) => (
+                                  <span
+                                    key={cls.id}
+                                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                      u.role === 'student'
+                                        ? 'border border-stone-200 bg-stone-100 text-stone-800'
+                                        : 'border border-indigo-200 bg-indigo-50 text-indigo-900'
+                                    }`}
+                                  >
+                                    {u.role !== 'student' ? '🎓 ' : ''}
+                                    {cls.name}
+                                    {u.role === 'student' && (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          void handleRemoveStudentFromClassRow(
+                                            u,
+                                            cls
+                                          )
+                                        }
+                                        className="ml-0.5 cursor-pointer text-stone-400 hover:text-rose-600"
+                                        title={t.common.remove}
+                                      >
+                                        ×
+                                      </button>
+                                    )}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {availableClasses.length > 0 && (
+                              <div className="flex items-center gap-1">
+                                <select
+                                  aria-label={`Assign class for ${u.displayName}`}
+                                  value={rowClassSelect[u.uid] ?? ''}
+                                  disabled={busy}
+                                  onChange={(e) =>
+                                    setRowClassSelect((prev) => ({
+                                      ...prev,
+                                      [u.uid]: e.target.value,
+                                    }))
+                                  }
+                                  className="max-w-[140px] rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] text-stone-700"
+                                >
+                                  <option value="">
+                                    {u.role === 'student'
+                                      ? t.admin.assignClassPlaceholder
+                                      : t.admin.assignTeacherClassPlaceholder}
+                                  </option>
+                                  {availableClasses.map((cls) => (
+                                    <option key={cls.id} value={cls.id}>
+                                      {cls.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={busy || !rowClassSelect[u.uid]}
+                                  onClick={() => void handleAssignUserToClass(u)}
+                                  className="cursor-pointer rounded bg-stone-900 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
+                                >
+                                  {u.role === 'student'
+                                    ? t.admin.addToClassBtn
+                                    : t.admin.assignTeachBtn}
+                                </button>
+                              </div>
+                            )}
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-xs">
                           <select

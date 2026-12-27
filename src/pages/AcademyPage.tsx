@@ -7,12 +7,9 @@ import { fmt, useI18n } from '../context/LanguageContext';
 import {
   registerWithEmail,
   sendPasswordReset,
-  setStudentStatus,
-  setUserRole,
   signInWithEmail,
   signInWithGoogle,
   signOutUser,
-  subscribeToUsers,
   updateOwnProfile,
 } from '../services/authService';
 import {
@@ -23,7 +20,6 @@ import type {
   ClassDoc,
   CurriculumTier,
   UserProfile,
-  UserRole,
 } from '../types/models';
 
 const TIER_OPTIONS: CurriculumTier[] = [
@@ -400,8 +396,6 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
 
   const [classes, setClasses] = useState<ClassDoc[]>([]);
   const [classesError, setClassesError] = useState<string | null>(null);
-  const [users, setUsers] = useState<UserProfile[]>([]);
-  const [usersError, setUsersError] = useState<string | null>(null);
 
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [className, setClassName] = useState('');
@@ -430,16 +424,6 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
       (err) => setClassesError(err.message)
     );
   }, [profile]);
-
-  useEffect(() => {
-    if (!isStaff) return;
-    setUsersError(null);
-    return subscribeToUsers(
-      (list) => setUsers(list),
-      (err) => setUsersError(err.message),
-      isAdmin ? undefined : 'student'
-    );
-  }, [isStaff, isAdmin]);
 
   function notify(msg: string, isErr = false) {
     setActionMessage(msg);
@@ -497,50 +481,6 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
     }
   }
 
-  async function handleToggleStatus(target: UserProfile) {
-    setActionBusy(true);
-    setActionMessage(null);
-    try {
-      const next = target.status === 'active' ? 'pending' : 'active';
-      await setStudentStatus(target.uid, next);
-      notify(
-        fmt(t.academy.dashboard.statusChanged, {
-          name: target.displayName,
-          status: statusLabel(next),
-        })
-      );
-    } catch (err: unknown) {
-      notify(
-        `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to update status.'}`,
-        true
-      );
-    } finally {
-      setActionBusy(false);
-    }
-  }
-
-  async function handleRoleChange(target: UserProfile, role: UserRole) {
-    setActionBusy(true);
-    setActionMessage(null);
-    try {
-      await setUserRole(target.uid, role);
-      notify(
-        fmt(t.academy.dashboard.roleChanged, {
-          name: target.displayName,
-          role: roleLabel(role),
-        })
-      );
-    } catch (err: unknown) {
-      notify(
-        `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to update role.'}`,
-        true
-      );
-    } finally {
-      setActionBusy(false);
-    }
-  }
-
-  const pendingUsers = users.filter((u) => u.status === 'pending');
   const activeClasses = classes.filter((c) => !c.archived);
   const archivedClasses = classes.filter((c) => c.archived);
 
@@ -858,126 +798,6 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
           </div>
         )}
       </section>
-
-      {/* Teacher / Admin Approvals & User Directory */}
-      {isStaff && (
-        <section className="space-y-4">
-          <div className="flex items-baseline justify-between">
-            <h2 className="text-lg font-bold text-stone-900">
-              {isAdmin
-                ? t.academy.dashboard.accountsAdminHeading
-                : t.academy.dashboard.accountsTeacherHeading}
-            </h2>
-            {pendingUsers.length > 0 && (
-              <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
-                {fmt(t.academy.dashboard.pendingCount, {
-                  count: pendingUsers.length,
-                })}
-              </span>
-            )}
-          </div>
-
-          {usersError && (
-            <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-              {t.academy.dashboard.failedUsers} {usersError}
-            </div>
-          )}
-
-          <div className="overflow-x-auto rounded-xl border border-stone-200 bg-white shadow-xs">
-            <table className="min-w-full divide-y divide-stone-200 text-left text-sm">
-              <thead className="bg-stone-50 text-xs font-semibold uppercase tracking-wide text-stone-500">
-                <tr>
-                  <th className="px-4 py-3">{t.academy.dashboard.colName}</th>
-                  <th className="px-4 py-3">{t.academy.dashboard.colEmail}</th>
-                  <th className="px-4 py-3">{t.academy.dashboard.colRank}</th>
-                  <th className="px-4 py-3">{t.academy.dashboard.colRole}</th>
-                  <th className="px-4 py-3">{t.academy.dashboard.colStatus}</th>
-                  <th className="px-4 py-3 text-right">
-                    {t.academy.dashboard.colActions}
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-100">
-                {users.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={6}
-                      className="px-4 py-6 text-center text-xs text-stone-500"
-                    >
-                      {t.academy.dashboard.noAccounts}
-                    </td>
-                  </tr>
-                ) : (
-                  users.map((u) => (
-                    <tr key={u.uid}>
-                      <td className="px-4 py-3 font-medium text-stone-900">
-                        {u.displayName}
-                      </td>
-                      <td className="px-4 py-3 text-xs text-stone-600">
-                        {u.email}
-                      </td>
-                      <td className="px-4 py-3 text-xs text-stone-600">
-                        {u.rank}
-                      </td>
-                      <td className="px-4 py-3 text-xs">
-                        {isAdmin && u.uid !== profile.uid ? (
-                          <select
-                            aria-label={`Role for ${u.displayName}`}
-                            value={u.role}
-                            disabled={actionBusy}
-                            onChange={(e) =>
-                              void handleRoleChange(u, e.target.value as UserRole)
-                            }
-                            className="rounded border border-stone-300 bg-white px-2 py-1 text-xs"
-                          >
-                            <option value="student">{roleLabel('student')}</option>
-                            <option value="teacher">{roleLabel('teacher')}</option>
-                            <option value="admin">{roleLabel('admin')}</option>
-                          </select>
-                        ) : (
-                          <span className="uppercase text-stone-700">
-                            {roleLabel(u.role)}
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase ${
-                            u.status === 'active'
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-amber-100 text-amber-900'
-                          }`}
-                        >
-                          {statusLabel(u.status)}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        {u.uid !== profile.uid &&
-                          (isAdmin || u.role === 'student') && (
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() => void handleToggleStatus(u)}
-                              className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-semibold disabled:opacity-50 ${
-                                u.status === 'pending'
-                                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                  : 'border border-stone-300 text-stone-700 hover:bg-stone-100'
-                              }`}
-                            >
-                              {u.status === 'pending'
-                                ? t.academy.dashboard.approveBtn
-                                : t.academy.dashboard.setPendingBtn}
-                            </button>
-                          )}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
     </main>
   );
 }
