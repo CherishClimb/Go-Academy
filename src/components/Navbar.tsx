@@ -21,14 +21,14 @@ export function Navbar() {
 
   async function handleSignOut() {
     await signOutUser();
-    navigate('/');
+    navigate('/academy', { replace: true });
   }
 
   return (
     <header className="border-b border-stone-200 bg-white/95 backdrop-blur">
       <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
         <div className="flex flex-wrap items-center gap-4 sm:gap-6">
-          <Link to="/" className="flex items-center gap-2.5">
+          <Link to={isActiveMember ? '/' : '/academy'} className="flex items-center gap-2.5">
             <span
               aria-hidden="true"
               className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-stone-900 text-xs font-bold text-amber-200 shadow-inner"
@@ -40,29 +40,29 @@ export function Navbar() {
             </span>
           </Link>
 
-          <nav className="flex flex-wrap items-center gap-1" aria-label="Main Navigation">
-            <NavLink to="/" end className={navLinkClass}>
-              {t.nav.home}
-            </NavLink>
-            <NavLink to="/academy" className={navLinkClass}>
-              {t.nav.goCourse}
-            </NavLink>
-            {isActiveMember && (
+          {isActiveMember && (
+            <nav className="flex flex-wrap items-center gap-1" aria-label="Main Navigation">
+              <NavLink to="/" end className={navLinkClass}>
+                {t.nav.home}
+              </NavLink>
+              <NavLink to="/academy" className={navLinkClass}>
+                {t.nav.goCourse}
+              </NavLink>
               <NavLink to="/curriculum" className={navLinkClass}>
                 {t.nav.curriculum}
               </NavLink>
-            )}
-            {isStaff && (
-              <NavLink to="/author" className={navLinkClass}>
-                {t.nav.author}
-              </NavLink>
-            )}
-            {isAdmin && (
-              <NavLink to="/admin" className={navLinkClass}>
-                {t.nav.admin}
-              </NavLink>
-            )}
-          </nav>
+              {isStaff && (
+                <NavLink to="/author" className={navLinkClass}>
+                  {t.nav.author}
+                </NavLink>
+              )}
+              {isAdmin && (
+                <NavLink to="/admin" className={navLinkClass}>
+                  {t.nav.admin}
+                </NavLink>
+              )}
+            </nav>
+          )}
         </div>
 
         <div className="flex items-center gap-2.5 sm:gap-3">

@@ -63,14 +63,12 @@ export function App() {
             <Navbar />
             <Suspense fallback={<RouteLoadingFallback />}>
               <Routes>
-                {/* Public Fun with Go platform shell */}
-                <Route path="/" element={<HomePage />} />
-
-                {/* Fun with Go Academy entry (Auth screen when signed out; Hub when active) */}
+                {/* Auth entry point (Sign-In / Register when signed out; Academy Hub when active) */}
                 <Route path="/academy" element={<AcademyPage />} />
 
-                {/* Gated routes: active registered users only (student / teacher / admin) */}
+                {/* Gated routes: entire website requires active signed-in member */}
                 <Route element={<ProtectedRoute />}>
+                  <Route path="/" element={<HomePage />} />
                   <Route path="/academy/class/:classId" element={<ClassPage />} />
                   <Route path="/academy/class/:classId/warmup" element={<WarmupPage />} />
                   <Route path="/academy/class/:classId/practice" element={<StudentWorkbookPage />} />
@@ -98,7 +96,7 @@ export function App() {
                 </Route>
 
                 {/* Fallback */}
-                <Route path="*" element={<Navigate to="/" replace />} />
+                <Route path="*" element={<Navigate to="/academy" replace />} />
               </Routes>
             </Suspense>
           </div>
