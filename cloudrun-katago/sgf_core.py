@@ -37,11 +37,43 @@ def _sgf_coord_to_xy(coord: str, board_size: int) -> tuple[int, int] | None:
     c = coord.strip()
     if len(c) != 2:
         return None
+    if board_size == 19 and c.lower() == "tt":
+        return None
     x = ord(c[0]) - ord("a")
     y = ord(c[1]) - ord("a")
     if 0 <= x < board_size and 0 <= y < board_size:
         return (x, y)
     return None
+
+
+def normalize_komi(raw_komi: float, rules: str, handicap: int) -> float:
+    """
+    Normalizes SGF komi values (including Fox Weiqi / 野狐 KM[375], KM[650], KM[3.75])
+    into KataGo-valid half-integer komi in [-150, 150].
+    """
+    val = float(raw_komi)
+    # Fox Weiqi / Yike integer-hundredths format: 375 = 3.75 zi = 7.5 pts; 650 = 6.5 pts; 750 = 7.5 pts
+    if val >= 100:
+        if abs(val - 375.0) < 0.5:
+            val = 7.5
+        elif abs(val - 275.0) < 0.5:
+            val = 5.5
+        elif abs(val - 325.0) < 0.5:
+            val = 6.5
+        else:
+            val = val / 100.0
+    # Chinese zi (子) notation like 3.75 or 2.75 (half-stone = 2 points)
+    if abs(val - 3.75) < 0.01:
+        val = 7.5
+    elif abs(val - 2.75) < 0.01:
+        val = 5.5
+    elif abs(val - 3.25) < 0.01:
+        val = 6.5
+
+    # Clamp to KataGo's allowed range [-150, 150] and round to nearest 0.5
+    if val < -150.0 or val > 150.0:
+        val = 0.5 if handicap >= 2 else (6.5 if rules == "japanese" else 7.5)
+    return round(val * 2.0) / 2.0
 
 
 def _parse_mainline_nodes(sgf: str) -> list[dict[str, list[str]]]:
@@ -198,18 +230,18 @@ def parse_sgf_mainline(sgf_text: str) -> dict[str, Any]:
         except ValueError:
             handicap = 0
 
-    komi = 0.5 if handicap >= 2 else 7.5
-    if "KM" in root:
-        try:
-            komi = float(root["KM"][0].strip())
-        except ValueError:
-            pass
-
     rules = "chinese"
     if "RU" in root:
         ru = root["RU"][0].strip().lower()
         if "japan" in ru or "egf" in ru:
             rules = "japanese"
+
+    komi = 0.5 if handicap >= 2 else (6.5 if rules == "japanese" else 7.5)
+    if "KM" in root:
+        try:
+            komi = normalize_komi(float(root["KM"][0].strip()), rules, handicap)
+        except ValueError:
+            pass
 
     initial_stones: list[tuple[str, int, int]] = []
     for prop, col in (("AB", "B"), ("AW", "W")):

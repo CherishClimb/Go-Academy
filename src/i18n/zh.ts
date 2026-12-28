@@ -819,7 +819,12 @@ export const zh: TranslationDict = {
     viewBoardBtn: '查看棋谱',
     quickTagPoolBtn: '题库打标',
     autoAnalyzeBtn: '一键复盘（5 处）',
-    autoAnalyzingBtn: '复盘计算中…',
+    autoAnalyzingBtn: '计算中…',
+    autoAnalyzeRetryBtn: '重新复盘',
+    autoAnalyzeFailedBadge: '计算失败',
+    autoAnalyzeRunningBanner: '正在云端计算《{title}》的关键手与最佳变化… 已用时 {sec} 秒（首次冷启动约需 20～40 秒，完成后会自动显示结果）',
+    autoAnalyzeCompletedBanner: '复盘完成！《{title}》已标出 {count} 处关键手与最佳变化！',
+    autoAnalyzeZeroMomentsNotice: '计算已完成，但本局手数较少或局势非常平稳，未检出明显问题手/妙手。',
     autoAnalyzeDoneNotice: '自动复盘完成！已为本局标出 {count} 处关键手与最佳变化，现在可直接查看编辑或去题库打标。',
     autoAnalyzeSetupHint: '「一键复盘」云端加速服务待接通：领完每月 10 欧 Google Developer 额度并部署 Cloud Run GPU 后，点击这里即可 20 秒自动标出 5 处问题手与最佳下法！目前可先用「批量导出 ZIP」或「补导未审 JSON」。',
     editor: {

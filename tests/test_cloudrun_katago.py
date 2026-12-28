@@ -8,10 +8,21 @@ CLOUDRUN_DIR = Path(__file__).resolve().parent.parent / "cloudrun-katago"
 sys.path.insert(0, str(CLOUDRUN_DIR))
 
 from analyzer import build_key_moment_from_deep, select_key_turns_from_pass1
-from sgf_core import build_board_snapshots, parse_sgf_mainline
+from sgf_core import build_board_snapshots, normalize_komi, parse_sgf_mainline
 
 
 class CloudRunKataGoTests(unittest.TestCase):
+    def test_fox_weiqi_komi_and_tt_pass(self) -> None:
+        self.assertEqual(normalize_komi(375, "chinese", 0), 7.5)
+        self.assertEqual(normalize_komi(650, "japanese", 0), 6.5)
+        self.assertEqual(normalize_komi(3.75, "chinese", 0), 7.5)
+        self.assertEqual(normalize_komi(7.5, "chinese", 0), 7.5)
+        sgf = "(;FF[4]GM[1]SZ[19]KM[375]RU[Chinese];B[pd];W[dp];B[tt];W[pp])"
+        game = parse_sgf_mainline(sgf)
+        self.assertEqual(game["komi"], 7.5)
+        self.assertTrue(game["moves"][2]["pass"])
+        self.assertEqual(game["moves"][2]["gtp"], "pass")
+
     def test_parse_sgf_and_capture_snapshots(self) -> None:
         # 9x9 corner capture: Black surrounds White at (0,0) and captures on move 4
         sgf = "(;FF[4]GM[1]SZ[9]KM[7.5]RU[Chinese];W[aa];B[ba];W[ee];B[ab])"

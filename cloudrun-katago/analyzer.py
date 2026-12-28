@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import os
+import select
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +56,9 @@ class KataGoGpuEngine:
         def _drain_stderr() -> None:
             assert self.proc and self.proc.stderr
             for line in self.proc.stderr:
-                self.stderr_tail.append(line.rstrip())
+                cleaned = line.rstrip()
+                self.stderr_tail.append(cleaned)
+                print(f"[katago] {cleaned}", file=sys.stderr, flush=True)
 
         threading.Thread(target=_drain_stderr, daemon=True).start()
 
@@ -72,12 +78,24 @@ class KataGoGpuEngine:
             finally:
                 self.proc = None
 
+    def _readline_with_timeout(self, deadline: float) -> str:
+        assert self.proc and self.proc.stdout
+        if os.name == "posix":
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for KataGo response.")
+            ready, _, _ = select.select([self.proc.stdout], [], [], remaining)
+            if not ready:
+                raise TimeoutError("Timed out waiting for KataGo response.")
+        return self.proc.stdout.readline()
+
     def query_turns(
         self,
         *,
         game: dict[str, Any],
         analyze_turns: list[int],
         max_visits: int,
+        timeout_sec: float = 180.0,
     ) -> dict[int, dict[str, Any]]:
         """Runs a single batched KataGo analysis query for `analyze_turns` (0-based)."""
         if not analyze_turns:
@@ -94,6 +112,7 @@ class KataGoGpuEngine:
                 [col, xy_to_gtp(x, y, size)] for col, x, y in game["initialStones"]
             ]
             moves = [[m["color"], m["gtp"]] for m in game["moves"]]
+            initial_player = game["moves"][0]["color"] if game["moves"] else "B"
 
             req: dict[str, Any] = {
                 "id": qid,
@@ -101,6 +120,7 @@ class KataGoGpuEngine:
                 "komi": game["komi"],
                 "boardXSize": size,
                 "boardYSize": size,
+                "initialPlayer": initial_player,
                 "initialStones": initial_stones,
                 "moves": moves,
                 "analyzeTurns": analyze_turns,
@@ -116,23 +136,43 @@ class KataGoGpuEngine:
 
             results: dict[int, dict[str, Any]] = {}
             expected = set(analyze_turns)
+            deadline = time.monotonic() + timeout_sec
 
             while len(results) < len(expected):
-                line = self.proc.stdout.readline()
+                try:
+                    line = self._readline_with_timeout(deadline)
+                except TimeoutError as exc:
+                    tail = "\n".join(list(self.stderr_tail)[-20:])
+                    self.close()
+                    raise RuntimeError(
+                        f"KataGo timed out after {int(timeout_sec)}s "
+                        f"({len(results)}/{len(expected)} turns done).\n{tail}"
+                    ) from exc
+
                 if not line:
-                    tail = "\n".join(list(self.stderr_tail)[-15:])
+                    tail = "\n".join(list(self.stderr_tail)[-20:])
+                    self.close()
                     raise RuntimeError(f"KataGo process terminated unexpectedly:\n{tail}")
                 line = line.strip()
                 if not line:
                     continue
-                resp = json.loads(line)
-                if resp.get("id") != qid:
+                try:
+                    resp = json.loads(line)
+                except json.JSONDecodeError:
+                    print(f"[katago-stdout] {line[:200]}", file=sys.stderr, flush=True)
                     continue
+
                 if "error" in resp:
                     raise RuntimeError(f"KataGo error: {resp['error']}")
+                if resp.get("id") != qid:
+                    continue
+                if resp.get("isDuringSearch"):
+                    continue
                 turn_num = resp.get("turnNumber")
                 if isinstance(turn_num, int) and turn_num in expected:
                     results[turn_num] = resp
+                elif resp.get("noResults"):
+                    break
 
             return results
 
@@ -515,12 +555,15 @@ def analyze_sgf_game(
     total_moves = len(game["moves"])
 
     # Pass 1: fast full-game scan
+    t0 = time.monotonic()
     all_turns = list(range(0, total_moves + 1))
     pass1 = engine.query_turns(
         game=game,
         analyze_turns=all_turns,
         max_visits=fast_visits,
+        timeout_sec=150.0,
     )
+    t1 = time.monotonic()
 
     picked = select_key_turns_from_pass1(
         game=game,
@@ -529,6 +572,11 @@ def analyze_sgf_game(
         max_moments=max(1, min(10, max_moments)),
     )
     if not picked:
+        print(
+            f"[analyze] id={analysis_id} moves={total_moves} pass1={t1 - t0:.1f}s picked=0",
+            file=sys.stderr,
+            flush=True,
+        )
         return []
 
     # Pass 2: deep analysis on selected key turns (+ turn+1 for played-move refutation PV)
@@ -542,6 +590,14 @@ def analyze_sgf_game(
         game=game,
         analyze_turns=sorted(deep_turns_set),
         max_visits=deep_visits,
+        timeout_sec=120.0,
+    )
+    t2 = time.monotonic()
+    print(
+        f"[analyze] id={analysis_id} moves={total_moves} pass1={t1 - t0:.1f}s "
+        f"pass2={t2 - t1:.1f}s picked={len(picked)}",
+        file=sys.stderr,
+        flush=True,
     )
 
     moments: list[dict[str, Any]] = []

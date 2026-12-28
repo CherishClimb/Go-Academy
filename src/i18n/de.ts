@@ -829,7 +829,12 @@ export const de: TranslationDict = {
     viewBoardBtn: 'Partie ansehen',
     quickTagPoolBtn: 'Pool taggen',
     autoAnalyzeBtn: '1-Klick-Analyse (5)',
-    autoAnalyzingBtn: 'Analysiert…',
+    autoAnalyzingBtn: 'Berechnet…',
+    autoAnalyzeRetryBtn: 'Erneut versuchen',
+    autoAnalyzeFailedBadge: 'Fehlgeschlagen',
+    autoAnalyzeRunningBanner: 'Berechne Schlüsselzüge & Bestzüge für „{title}“… ({sec}s vergangen, meist 20–40s)',
+    autoAnalyzeCompletedBanner: 'Analyse fertig! „{title}“ hat jetzt {count} Schlüsselzüge!',
+    autoAnalyzeZeroMomentsNotice: 'Analyse abgeschlossen, aber diese Partie war zu kurz oder ausgeglichen für größere Fehler.',
     autoAnalyzeDoneNotice: 'Auto-Analyse fertig! {count} Schlüsselzüge mit Bestzug-Varianten sind bereit.',
     autoAnalyzeSetupHint: 'Die 1-Klick-Cloud-Analyse ist vorbereitet: Sobald Cloud Run GPU mit deinem monatlichen Google-Developer-Guthaben verbunden ist, werden hier in ~20 Sek. automatisch 5 Schlüsselzüge markiert!',
     editor: {

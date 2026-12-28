@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+import traceback
 from pathlib import Path
 from typing import Literal
 
@@ -78,13 +81,38 @@ def verify_staff_caller(authorization: str | None) -> str:
 
 
 @app.get("/health")
-def health() -> dict[str, object]:
-    return {
+def health(check_engine: bool = False) -> dict[str, object]:
+    info: dict[str, object] = {
         "ok": True,
         "engine": "katago-l4",
         "binaryExists": KATAGO_BIN.exists(),
         "modelExists": KATAGO_MODEL.exists(),
     }
+    if check_engine:
+        try:
+            ver = subprocess.run(
+                [str(KATAGO_BIN), "version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            info["katagoExitCode"] = ver.returncode
+            info["katagoVersion"] = (ver.stdout or ver.stderr).strip()[:300]
+        except Exception as exc:
+            info["katagoError"] = str(exc)[:300]
+        try:
+            gpu = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            info["gpu"] = (gpu.stdout or gpu.stderr).strip()[:200]
+        except Exception as exc:
+            info["gpuError"] = str(exc)[:200]
+    return info
 
 
 @app.post("/analyze")
@@ -146,6 +174,11 @@ def analyze_endpoint(
             "momentsCount": len(moments),
         }
     except Exception as exc:
+        print(
+            f"[analyze-error] id={payload.analysisId} err={exc}\n{traceback.format_exc()}",
+            file=sys.stderr,
+            flush=True,
+        )
         doc_ref.set(
             {
                 "status": "error",

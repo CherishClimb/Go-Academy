@@ -826,7 +826,12 @@ export const en = {
     viewBoardBtn: 'View Game',
     quickTagPoolBtn: 'Tag to Pool',
     autoAnalyzeBtn: '1-Click Review (5)',
-    autoAnalyzingBtn: 'Reviewing…',
+    autoAnalyzingBtn: 'Computing…',
+    autoAnalyzeRetryBtn: 'Retry Review',
+    autoAnalyzeFailedBadge: 'Failed',
+    autoAnalyzeRunningBanner: 'Computing key moves & best lines for "{title}"… ({sec}s elapsed, usually 20–40s on cold start)',
+    autoAnalyzeCompletedBanner: 'Review complete! "{title}" now has {count} key move(s) ready!',
+    autoAnalyzeZeroMomentsNotice: 'Review completed, but this game was too short or even to flag major mistakes.',
     autoAnalyzeDoneNotice: 'Auto-review complete! Found {count} key move(s) with best-move variations ready to inspect or tag.',
     autoAnalyzeSetupHint: '1-Click Cloud Review is ready to connect: once your Cloud Run GPU endpoint is deployed with your monthly Google Developer credit, clicking here will auto-mark 5 key moves in ~20s! Meanwhile you can export ZIP or use Quick JSON Import.',
     editor: {

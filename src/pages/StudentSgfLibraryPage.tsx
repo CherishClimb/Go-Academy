@@ -132,7 +132,17 @@ export function StudentSgfLibraryPage() {
   // Standalone Replay Viewer/Editor & Quick Pool Tagging Modals
   const [editingRow, setEditingRow] = useState<UnifiedGameRow | null>(null);
   const [taggingRow, setTaggingRow] = useState<UnifiedGameRow | null>(null);
-  const [analyzingRowKey, setAnalyzingRowKey] = useState<string | null>(null);
+  const [analyzingRows, setAnalyzingRows] = useState<
+    Record<string, { startedAtMs: number; title: string }>
+  >({});
+  const [localRowErrors, setLocalRowErrors] = useState<Record<string, string>>(
+    {}
+  );
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+  const [lastAnalyzedSuccess, setLastAnalyzedSuccess] = useState<{
+    row: UnifiedGameRow;
+    momentsCount: number;
+  } | null>(null);
 
   useEffect(() => {
     if (!profile) return;
@@ -159,6 +169,55 @@ export function StudentSgfLibraryPage() {
             .join(','),
     [profile?.role, classes]
   );
+
+  const silentReloadAnalyses = async () => {
+    try {
+      const mergedRes = await listMergedGameAnalyses();
+      setAnalyses(mergedRes.analyses);
+    } catch {
+      // keep existing state on transient poll hiccup
+    }
+  };
+
+  // Live 1-second timer while any game is actively computing in this browser tab
+  const activeAnalyzingCount = Object.keys(analyzingRows).length;
+  useEffect(() => {
+    if (activeAnalyzingCount === 0) return;
+    setNowTickMs(Date.now());
+    const id = window.setInterval(() => setNowTickMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [activeAnalyzingCount]);
+
+  // Treat remote Firestore status === 'running' as stale after 4 minutes so a crashed job never locks the button forever
+  const STALE_RUNNING_MS = 240_000;
+  const isDocRemotelyRunning = (docItem: GameAnalysisDoc | undefined): boolean => {
+    if (!docItem || docItem.status !== 'running') return false;
+    const updatedMs = docItem.updatedAt?.toMillis();
+    if (!updatedMs) return true;
+    return Date.now() - updatedMs < STALE_RUNNING_MS;
+  };
+  const isDocStaleRunning = (docItem: GameAnalysisDoc | undefined): boolean => {
+    if (!docItem || docItem.status !== 'running') return false;
+    const updatedMs = docItem.updatedAt?.toMillis();
+    if (!updatedMs) return false;
+    return Date.now() - updatedMs >= STALE_RUNNING_MS;
+  };
+
+  // Auto-poll Firestore analyses every 4s if any game has active remote status === 'running' (survives refresh!)
+  const hasRemoteRunning = useMemo(() => {
+    for (const docItem of analyses.values()) {
+      if (isDocRemotelyRunning(docItem)) return true;
+    }
+    return false;
+  }, [analyses]);
+
+  useEffect(() => {
+    if (!hasRemoteRunning || activeAnalyzingCount > 0) return;
+    const id = window.setInterval(() => {
+      void silentReloadAnalyses();
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [hasRemoteRunning, activeAnalyzingCount]);
 
   const reloadLibrary = async () => {
     if (!profile) return;
@@ -646,13 +705,27 @@ export function StudentSgfLibraryPage() {
     if (!profile) return;
     setError(null);
     setNotice(null);
+    setLastAnalyzedSuccess(null);
 
     if (!isCloudAutoAnalysisConfigured()) {
       setNotice(lib.autoAnalyzeSetupHint);
       return;
     }
 
-    setAnalyzingRowKey(row.rowKey);
+    const rowTitle = getRowTitle(row);
+    const startedAtMs = Date.now();
+    setNowTickMs(startedAtMs);
+    setLocalRowErrors((prev) => {
+      if (!(row.rowKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[row.rowKey];
+      return next;
+    });
+    setAnalyzingRows((prev) => ({
+      ...prev,
+      [row.rowKey]: { startedAtMs, title: rowTitle },
+    }));
+
     try {
       const idToken = await auth?.currentUser?.getIdToken();
       if (!idToken) {
@@ -670,14 +743,24 @@ export function StudentSgfLibraryPage() {
         setNotice(lib.autoAnalyzeSetupHint);
         return;
       }
-      await reloadLibrary();
-      setNotice(
-        fmt(lib.autoAnalyzeDoneNotice, { count: res.momentsCount ?? 5 })
-      );
+      await silentReloadAnalyses();
+      const found = res.momentsCount ?? 0;
+      if (found > 0) {
+        setLastAnalyzedSuccess({ row, momentsCount: found });
+      } else {
+        setNotice(lib.autoAnalyzeZeroMomentsNotice);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      await silentReloadAnalyses();
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      setLocalRowErrors((prev) => ({ ...prev, [row.rowKey]: msg }));
     } finally {
-      setAnalyzingRowKey(null);
+      setAnalyzingRows((prev) => {
+        const next = { ...prev };
+        delete next[row.rowKey];
+        return next;
+      });
     }
   };
 
@@ -913,9 +996,69 @@ export function StudentSgfLibraryPage() {
         </section>
       )}
 
+      {/* Prominent Live Auto-Review Progress Banner */}
+      {Object.entries(analyzingRows).map(([rk, info]) => {
+        const sec = Math.max(0, Math.floor((nowTickMs - info.startedAtMs) / 1000));
+        return (
+          <div
+            key={rk}
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-sky-300 bg-sky-50 px-4 py-3 text-xs font-bold text-sky-950 shadow-xs"
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-sky-600 border-t-transparent" />
+              <span>
+                {fmt(lib.autoAnalyzeRunningBanner, {
+                  title: info.title,
+                  sec,
+                })}
+              </span>
+            </div>
+            <span className="rounded-full bg-sky-200/80 px-2.5 py-0.5 font-mono text-[11px] text-sky-900">
+              {sec}s
+            </span>
+          </div>
+        );
+      })}
+
+      {/* Prominent Auto-Review Completion Banner with Direct 1-Click Actions */}
+      {lastAnalyzedSuccess && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-emerald-300 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-950 shadow-xs">
+          <span>
+            ✅{' '}
+            {fmt(lib.autoAnalyzeCompletedBanner, {
+              title: getRowTitle(lastAnalyzedSuccess.row),
+              count: lastAnalyzedSuccess.momentsCount,
+            })}
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setEditingRow(lastAnalyzedSuccess.row)}
+              className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
+            >
+              🔍 {lib.viewEditReplayBtn}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTaggingRow(lastAnalyzedSuccess.row)}
+              className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+            >
+              🏷️ {lib.quickTagPoolBtn}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLastAnalyzedSuccess(null)}
+              className="cursor-pointer text-emerald-700 hover:underline"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-900">
-          {error}
+          ⚠ {error}
         </div>
       )}
       {notice && (
@@ -1060,15 +1203,33 @@ export function StudentSgfLibraryPage() {
               const momentsCount = analysis?.moments.length ?? 0;
               const hiddenCount = analysis?.hiddenMoveNumbers?.length ?? 0;
               const isSelected = selectedKeys.has(row.rowKey);
+              const localRun = analyzingRows[row.rowKey];
               const isAnalyzing =
-                analyzingRowKey === row.rowKey ||
-                analysis?.status === 'running';
+                Boolean(localRun) || isDocRemotelyRunning(analysis);
+              const staleTimedOut = !localRun && isDocStaleRunning(analysis);
+              const rowErrMsg =
+                localRowErrors[row.rowKey] ||
+                analysis?.errorMessage ||
+                (staleTimedOut ? 'Previous run timed out. Please retry.' : '');
+              const isFailed =
+                !isAnalyzing &&
+                momentsCount === 0 &&
+                (Boolean(localRowErrors[row.rowKey]) ||
+                  analysis?.status === 'error' ||
+                  staleTimedOut);
+              const elapsedSec = localRun
+                ? Math.max(0, Math.floor((nowTickMs - localRun.startedAtMs) / 1000))
+                : null;
 
               return (
                 <div
                   key={row.rowKey}
                   className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition ${
-                    isSelected ? 'bg-amber-50/50' : 'hover:bg-stone-50/70'
+                    isAnalyzing
+                      ? 'bg-sky-50/60'
+                      : isSelected
+                        ? 'bg-amber-50/50'
+                        : 'hover:bg-stone-50/70'
                   }`}
                 >
                   <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -1097,9 +1258,23 @@ export function StudentSgfLibraryPage() {
                         >
                           {row.resultLabel}
                         </span>
-                        {momentsCount > 0 ? (
+                        {isAnalyzing ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-sky-100 px-2.5 py-0.5 text-[10px] font-bold text-sky-900">
+                            <span className="inline-block h-2.5 w-2.5 animate-spin rounded-full border-2 border-sky-600 border-t-transparent" />
+                            {elapsedSec !== null
+                              ? `${lib.autoAnalyzingBtn} (${elapsedSec}s)`
+                              : lib.autoAnalyzingBtn}
+                          </span>
+                        ) : momentsCount > 0 ? (
                           <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-900">
                             ✨ {fmt(lib.momentsReadyBadge, { count: momentsCount })}
+                          </span>
+                        ) : isFailed ? (
+                          <span
+                            title={rowErrMsg}
+                            className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800"
+                          >
+                            ⚠ {lib.autoAnalyzeFailedBadge}
                           </span>
                         ) : (
                           <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[10px] font-medium text-stone-500">
@@ -1123,6 +1298,11 @@ export function StudentSgfLibraryPage() {
                           </>
                         )}
                       </p>
+                      {isFailed && rowErrMsg && (
+                        <p className="mt-0.5 break-all text-[11px] font-medium text-rose-600">
+                          ⚠ {rowErrMsg}
+                        </p>
+                      )}
                     </div>
                   </div>
 
@@ -1161,11 +1341,28 @@ export function StudentSgfLibraryPage() {
                         type="button"
                         disabled={busy || isAnalyzing}
                         onClick={() => void handleOneClickAutoAnalyze(row)}
-                        className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold text-white disabled:cursor-wait ${
+                          isAnalyzing
+                            ? 'bg-sky-600'
+                            : isFailed
+                              ? 'bg-rose-600 hover:bg-rose-700'
+                              : 'bg-emerald-600 hover:bg-emerald-700'
+                        }`}
                       >
-                        {isAnalyzing
-                          ? `⏳ ${lib.autoAnalyzingBtn}`
-                          : `⚡ ${lib.autoAnalyzeBtn}`}
+                        {isAnalyzing ? (
+                          <>
+                            <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                            <span>
+                              {elapsedSec !== null
+                                ? `${lib.autoAnalyzingBtn} ${elapsedSec}s`
+                                : lib.autoAnalyzingBtn}
+                            </span>
+                          </>
+                        ) : isFailed ? (
+                          `↻ ${lib.autoAnalyzeRetryBtn}`
+                        ) : (
+                          `⚡ ${lib.autoAnalyzeBtn}`
+                        )}
                       </button>
                     ) : (
                       <button
