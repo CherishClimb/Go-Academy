@@ -99,10 +99,20 @@ class CloudRunKataGoTests(unittest.TestCase):
         self.assertEqual(puzzle["toPlay"], "W")
         self.assertEqual(len(puzzle["rightMoves"]), 2)
         self.assertGreaterEqual(len(puzzle["wrongMoves"]), 2)
-        # Variation tree has green right roots + red wrong roots
-        outcomes = [n["outcome"] for n in puzzle["moves"]]
-        self.assertIn("right", outcomes)
-        self.assertIn("wrong", outcomes)
+        # Ensure Firestore nesting depth stays well below Firestore's 20-level limit (no nested moves.children)
+        self.assertNotIn("moves", puzzle)
+
+        def max_depth(obj, depth=0):
+            if isinstance(obj, dict):
+                return max((max_depth(v, depth + 1) for v in obj.values()), default=depth + 1)
+            if isinstance(obj, list):
+                for item in obj:
+                    self.assertFalse(isinstance(item, list), "Firestore forbids arrays inside arrays")
+                return max((max_depth(v, depth + 1) for v in obj), default=depth + 1)
+            return depth
+
+        doc_shape = {"moments": [moment]}
+        self.assertLessEqual(max_depth(doc_shape), 10)
 
 
 if __name__ == "__main__":

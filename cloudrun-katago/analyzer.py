@@ -383,10 +383,13 @@ def build_key_moment_from_deep(
 
     right_moves: list[dict[str, Any]] = []
     wrong_moves: list[dict[str, Any]] = []
-    variation_roots: list[dict[str, Any]] = []
     seen_coords: set[tuple[int, int]] = set()
 
     # 1) Best move(s) -> Green A..E (up to 5 within 3% winrate & 1.5 pts of top1)
+    # Note: Full 20-move PVs are stored flat in rightMoves[].pv / wrongMoves[].pv
+    # (Firestore max nesting depth is 20, so deep recursive `moves.children` chains
+    # > 7 ply are rejected by Firestore with 400 Invalid Nested Entity; the Academy UI's
+    # buildUnifiedMoveTree() builds the full 20-move tree directly from rightMoves/wrongMoves.)
     for info in move_infos:
         if len(right_moves) >= 5:
             break
@@ -399,8 +402,6 @@ def build_key_moment_from_deep(
         if len(right_moves) > 0 and (top1_wr - wr_m > 0.03 or top1_sc - sc_m > 1.5):
             break
         seen_coords.add(xy)
-        b_wr = float(info.get("winrate", 0.5))
-        b_sc = float(info.get("scoreLead", 0.0))
         pv = list(info.get("pv") or [gtp])
         right_moves.append(
             {
@@ -412,17 +413,6 @@ def build_key_moment_from_deep(
                 "pv": pv[:20],
             }
         )
-        tree = _pv_to_variation_tree(
-            pv=pv,
-            start_color=mover,
-            board_size=board_size,
-            outcome="right",
-            max_len=20,
-            black_winrate=b_wr,
-            black_score_lead=b_sc,
-        )
-        if tree:
-            variation_roots.append(tree)
 
     if not right_moves:
         return None
@@ -455,17 +445,6 @@ def build_key_moment_from_deep(
                 "note": "实战问题手",
             }
         )
-        tree = _pv_to_variation_tree(
-            pv=ref_pv,
-            start_color=mover,
-            board_size=board_size,
-            outcome="wrong",
-            max_len=14,
-            black_winrate=b_wr_after,
-            black_score_lead=b_sc_after,
-        )
-        if tree:
-            variation_roots.append(tree)
 
     # 3) Up to 3 tempting alternative bad variations -> Red
     alt_wrong_added = 0
@@ -482,8 +461,6 @@ def build_key_moment_from_deep(
             continue
         seen_coords.add(xy)
         alt_wrong_added += 1
-        b_wr = float(info.get("winrate", 0.5))
-        b_sc = float(info.get("scoreLead", 0.0))
         pv = list(info.get("pv") or [gtp])
         wrong_moves.append(
             {
@@ -496,17 +473,6 @@ def build_key_moment_from_deep(
                 "pv": pv[:14],
             }
         )
-        tree = _pv_to_variation_tree(
-            pv=pv,
-            start_color=mover,
-            board_size=board_size,
-            outcome="wrong",
-            max_len=14,
-            black_winrate=b_wr,
-            black_score_lead=b_sc,
-        )
-        if tree:
-            variation_roots.append(tree)
 
     kind_cn = "妙手" if kind == "brilliant" else "问题手"
     stage = _stage_for_move(move_number, len(game["moves"]), board_size)
@@ -522,7 +488,6 @@ def build_key_moment_from_deep(
         "stones": stones_before,
         "rightMoves": right_moves,
         "wrongMoves": wrong_moves,
-        "moves": variation_roots,
         "moveNumber": move_number,
         "sourceCategory": category,
         "stage": stage,
