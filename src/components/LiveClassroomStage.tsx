@@ -2863,34 +2863,79 @@ export function LiveClassroomStage({
                 </div>
               </div>
 
-              {/* Right-Side Compact Teacher Tools Rail (Stones, Markers, Move Numbers) */}
-              <div className="w-full shrink-0 space-y-2.5 rounded-xl border border-stone-200 bg-stone-50/80 p-2.5 md:w-[186px]">
-                {/* Section 1: Stone Placement */}
+              {/* Right-Side Compact MultiGo Teacher Tools Rail (Stones, B↔W Toggle, Markers, Move Numbers) */}
+              <div className="w-full shrink-0 space-y-2 rounded-xl border border-stone-200 bg-stone-50/80 p-2 md:w-[178px]">
+                {/* Section 1: MultiGo Stone Placement (●○ / ● / ○ / ⇄ / 🧽) */}
                 <div className="space-y-1.5">
-                  <p className="text-[11px] font-bold text-stone-500">
-                    {ls.teacherStoneToolLabel}
-                  </p>
-                  <div className="grid grid-cols-4 gap-1 md:grid-cols-2">
-                    {(['auto', 'B', 'W', 'erase'] as const).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => setTeacherStoneMode(mode)}
-                        className={`cursor-pointer rounded-md px-2 py-1.5 text-xs font-semibold transition ${
-                          teacherStoneMode === mode
-                            ? 'bg-stone-900 text-white shadow-2xs'
-                            : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
-                        }`}
-                      >
-                        {mode === 'auto'
-                          ? ls.stoneModeAuto
-                          : mode === 'B'
-                            ? `● ${ls.playBlack}`
-                            : mode === 'W'
-                              ? `○ ${ls.playWhite}`
-                              : `🧽 ${ls.eraseStoneBtn}`}
-                      </button>
-                    ))}
+                  <div className="flex items-center justify-between">
+                    <p className="text-[11px] font-bold text-stone-500">
+                      {ls.teacherStoneToolLabel}
+                    </p>
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-bold text-stone-700 border border-stone-200">
+                      {effectiveTeacherPlayColor === 'B' ? '● 黑' : '○ 白'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1">
+                    <button
+                      type="button"
+                      title={ls.stoneModeAuto}
+                      onClick={() => setTeacherStoneMode('auto')}
+                      className={`cursor-pointer rounded-md py-1.5 text-xs font-bold transition ${
+                        teacherStoneMode === 'auto'
+                          ? 'bg-stone-900 text-white shadow-2xs'
+                          : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                      }`}
+                    >
+                      ●○
+                    </button>
+                    <button
+                      type="button"
+                      title={ls.playBlack}
+                      onClick={() => setTeacherStoneMode('B')}
+                      className={`cursor-pointer rounded-md py-1.5 text-xs font-bold transition ${
+                        teacherStoneMode === 'B'
+                          ? 'bg-stone-900 text-white shadow-2xs'
+                          : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                      }`}
+                    >
+                      ●
+                    </button>
+                    <button
+                      type="button"
+                      title={ls.playWhite}
+                      onClick={() => setTeacherStoneMode('W')}
+                      className={`cursor-pointer rounded-md py-1.5 text-xs font-bold transition ${
+                        teacherStoneMode === 'W'
+                          ? 'bg-amber-600 text-white shadow-2xs'
+                          : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                      }`}
+                    >
+                      ○
+                    </button>
+                    <button
+                      type="button"
+                      title="黑白互换 / Toggle Black ↔ White"
+                      onClick={() =>
+                        setTeacherStoneMode(
+                          effectiveTeacherPlayColor === 'B' ? 'W' : 'B'
+                        )
+                      }
+                      className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 py-1.5 text-xs font-bold text-amber-950 transition hover:bg-amber-100"
+                    >
+                      ⇄
+                    </button>
+                    <button
+                      type="button"
+                      title={ls.eraseStoneBtn}
+                      onClick={() => setTeacherStoneMode('erase')}
+                      className={`cursor-pointer rounded-md py-1.5 text-xs font-bold transition ${
+                        teacherStoneMode === 'erase'
+                          ? 'bg-stone-900 text-white shadow-2xs'
+                          : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                      }`}
+                    >
+                      🧽
+                    </button>
                   </div>
                   <div className="grid grid-cols-2 gap-1">
                     <button
@@ -2920,37 +2965,38 @@ export function LiveClassroomStage({
                   </div>
                 </div>
 
-                {/* Section 2: Synced Teaching Markers */}
+                {/* Section 2: Synced MultiGo Teaching Markers (compact 3x2 icon grid) */}
                 <div className="space-y-1.5 border-t border-stone-200 pt-2">
                   <p className="text-[11px] font-bold text-stone-500">
                     {ls.markerToolsLabel}
                   </p>
-                  <div className="grid grid-cols-3 gap-1 md:grid-cols-2">
+                  <div className="grid grid-cols-3 gap-1">
                     {(
                       [
-                        { id: 'triangle' as const, label: `△ ${ls.markerTriangle}` },
-                        { id: 'square' as const, label: `□ ${ls.markerSquare}` },
-                        { id: 'circle' as const, label: `○ ${ls.markerCircle}` },
-                        { id: 'cross' as const, label: `✕ ${ls.markerCross}` },
-                        { id: 'letter' as const, label: `A ${ls.markerLetter}` },
-                        { id: 'number' as const, label: `1 ${ls.markerNumber}` },
+                        { id: 'triangle' as const, sym: '△', tip: ls.markerTriangle },
+                        { id: 'square' as const, sym: '□', tip: ls.markerSquare },
+                        { id: 'circle' as const, sym: '○', tip: ls.markerCircle },
+                        { id: 'cross' as const, sym: '✕', tip: ls.markerCross },
+                        { id: 'letter' as const, sym: 'A', tip: ls.markerLetter },
+                        { id: 'number' as const, sym: '1', tip: ls.markerNumber },
                       ] as const
                     ).map((tool) => (
                       <button
                         key={tool.id}
                         type="button"
+                        title={tool.tip}
                         onClick={() =>
                           setTeacherStoneMode((prev) =>
                             prev === tool.id ? 'auto' : tool.id
                           )
                         }
-                        className={`cursor-pointer rounded-md px-1.5 py-1 text-[11px] font-bold transition ${
+                        className={`cursor-pointer rounded-md py-1 text-xs font-bold transition ${
                           teacherStoneMode === tool.id
                             ? 'bg-indigo-600 text-white shadow-2xs'
                             : 'border border-indigo-200 bg-white text-indigo-950 hover:bg-indigo-50'
                         }`}
                       >
-                        {tool.label}
+                        {tool.sym}
                       </button>
                     ))}
                   </div>

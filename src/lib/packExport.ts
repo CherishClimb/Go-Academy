@@ -2,10 +2,14 @@ import type { AuthorDraftPuzzle, PuzzlePack } from '../types/curriculum.ts';
 import type {
   FocusBox,
   MoveAnalysisMeta,
+  MoveAnnotationTag,
   PuzzleAnswer,
   VariationMoveNode,
 } from '../types/puzzle.ts';
+import { MOVE_ANNOTATIONS } from './moveAnnotations.ts';
 import { normalizePuzzleTags } from './puzzleTags.ts';
+
+const VALID_ANNOTATIONS = new Set<string>(MOVE_ANNOTATIONS.map((m) => m.id));
 
 function record(value: unknown, path: string): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -312,6 +316,12 @@ function normalizeVariationTree(
         throw new Error(`${nodePath}.outcome: expected right, wrong, or unknown`);
       }
       node.outcome = obj.outcome;
+    }
+    if (obj.annotation !== undefined) {
+      if (typeof obj.annotation !== 'string' || !VALID_ANNOTATIONS.has(obj.annotation)) {
+        throw new Error(`${nodePath}.annotation: invalid MoveAnnotationTag`);
+      }
+      node.annotation = obj.annotation as MoveAnnotationTag;
     }
     const comment = optionalString(obj.comment, `${nodePath}.comment`);
     if (comment !== undefined && comment.trim()) {

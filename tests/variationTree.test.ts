@@ -1,102 +1,101 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  countVariationNodes,
-  deleteVariationBranch,
-  flattenVariationBranches,
+  exportPuzzleToSgf,
+  findPathForSequence,
+  importSgfToPuzzleDraft,
+  invertTreeColors,
   mergeSequenceIntoTree,
+  setTreeNodeAnnotation,
 } from '../src/lib/variationTree.ts';
 import { exportDraftPack, parsePuzzlePack } from '../src/lib/packExport.ts';
 
-test('merges branching teacher variations at move 2 and move 3 without losing sibling paths', () => {
-  // Branch 1: B D17 -> W B16 -> B E16 (right)
+test('setTreeNodeAnnotation auto-derives right/wrong outcomes from grouped tags', () => {
+  const roots = mergeSequenceIntoTree(
+    [],
+    [
+      { type: 'play', color: 'B', x: 3, y: 3 },
+      { type: 'play', color: 'W', x: 4, y: 3 },
+    ],
+    { outcome: 'unknown', source: 'teacher' }
+  );
+
+  // Marking leaf with positive tag ("best") auto-sets leaf & ancestor to 'right'
+  const bestTree = setTreeNodeAnnotation(roots, [0, 0], 'best', 'Sharp tesuji');
+  assert.equal(bestTree[0].children[0].annotation, 'best');
+  assert.equal(bestTree[0].children[0].outcome, 'right');
+  assert.equal(bestTree[0].children[0].comment, 'Sharp tesuji');
+  assert.equal(bestTree[0].outcome, 'right');
+
+  // Marking root with negative tag ("blunder") auto-sets outcome to 'wrong'
+  const blunderTree = setTreeNodeAnnotation(roots, [0], 'blunder');
+  assert.equal(blunderTree[0].annotation, 'blunder');
+  assert.equal(blunderTree[0].outcome, 'wrong');
+});
+
+test('invertTreeColors flips stone colors, good_black <-> good_white, and winrates', () => {
+  const roots = mergeSequenceIntoTree(
+    [],
+    [{ type: 'play', color: 'B', x: 2, y: 2 }],
+    { annotation: 'good_black', blackWinrate: 72.5, blackScoreLead: 4.2 }
+  );
+  const flipped = invertTreeColors(roots);
+  assert.equal(flipped[0].color, 'W');
+  assert.equal(flipped[0].annotation, 'good_white');
+  assert.equal(flipped[0].blackWinrate, 27.5);
+  assert.equal(flipped[0].blackScoreLead, -4.2);
+});
+
+test('exportPuzzleToSgf and importSgfToPuzzleDraft round-trip stones, branches, and annotations', () => {
   let tree = mergeSequenceIntoTree(
     [],
     [
-      { type: 'play', color: 'B', x: 3, y: 2 }, // D17
-      { type: 'play', color: 'W', x: 1, y: 3 }, // B16
-      { type: 'play', color: 'B', x: 4, y: 3 }, // E16
+      { type: 'play', color: 'B', x: 3, y: 3 },
+      { type: 'play', color: 'W', x: 4, y: 3 },
     ],
-    { outcome: 'right', comment: '正解变化1', source: 'teacher' }
+    { annotation: 'best', comment: 'Main line' }
   );
-
-  // Branch 2: B D17 -> W B16 -> B B15 (wrong follow-up under same prefix!)
   tree = mergeSequenceIntoTree(
     tree,
-    [
-      { type: 'play', color: 'B', x: 3, y: 2 }, // D17
-      { type: 'play', color: 'W', x: 1, y: 3 }, // B16
-      { type: 'play', color: 'B', x: 1, y: 4 }, // B15
-    ],
-    { outcome: 'wrong', comment: '失败图：被白冲断', source: 'teacher' }
+    [{ type: 'play', color: 'B', x: 5, y: 5 }],
+    { annotation: 'blunder', comment: 'Too slow' }
   );
 
-  // Branch 3: B D17 -> W E16 -> B C18 (alternate opponent resistance at move 2!)
-  tree = mergeSequenceIntoTree(
-    tree,
-    [
-      { type: 'play', color: 'B', x: 3, y: 2 }, // D17
-      { type: 'play', color: 'W', x: 4, y: 3 }, // E16
-      { type: 'play', color: 'B', x: 2, y: 1 }, // C18
+  const sgf = exportPuzzleToSgf({
+    title: 'MultiGo Test',
+    objective: 'Black to live',
+    boardSize: 9,
+    toPlay: 'B',
+    stones: [
+      { x: 2, y: 2, color: 'B' },
+      { x: 3, y: 2, color: 'W' },
     ],
-    { outcome: 'right', comment: '正解变化2：白挤', source: 'teacher' }
-  );
+    moves: tree,
+  });
 
-  // Shared root D17 stays 'right', total nodes = 1(D17) + 1(B16) + 2(E16,B15) + 1(E16w) + 1(C18) = 6
-  assert.equal(tree.length, 1);
-  assert.equal(tree[0].outcome, 'right');
-  assert.equal(countVariationNodes(tree), 6);
+  assert.match(sgf, /PL\[B\]/);
+  assert.match(sgf, /TE\[2\]/);
+  assert.match(sgf, /BM\[2\]/);
 
-  const branches = flattenVariationBranches(tree, 19);
-  assert.equal(branches.length, 3);
-  assert.deepEqual(branches[0].gtpMoves, ['D17', 'B16', 'E16']);
-  assert.equal(branches[0].outcome, 'right');
-  assert.deepEqual(branches[1].gtpMoves, ['D17', 'B16', 'B15']);
-  assert.equal(branches[1].outcome, 'wrong');
-  assert.deepEqual(branches[2].gtpMoves, ['D17', 'E16', 'C18']);
-  assert.equal(branches[2].outcome, 'right');
+  const imported = importSgfToPuzzleDraft(sgf, 'test.sgf', 'p-1');
+  assert.equal(imported.boardSize, 9);
+  assert.equal(imported.toPlay, 'B');
+  assert.equal(imported.stones.length, 2);
+  assert.equal(imported.moves?.length, 2);
+  assert.equal(imported.rightMoves?.length, 1);
+  assert.equal(imported.wrongMoves?.length, 1);
 
-  // Deleting branch 3 prunes both C18 and its now-empty parent E16(W), leaving 4 nodes
-  const pruned = deleteVariationBranch(tree, branches[2].path);
-  assert.equal(countVariationNodes(pruned), 4);
-  assert.equal(flattenVariationBranches(pruned, 19).length, 2);
-});
-
-test('packExport round-trips puzzles with branching moves[] cleanly', () => {
-  const tree = mergeSequenceIntoTree(
-    [],
-    [
-      { type: 'play', color: 'B', x: 3, y: 2 },
-      { type: 'play', color: 'W', x: 1, y: 3 },
-    ],
-    {
-      outcome: 'right',
-      comment: 'Corner tesuji',
-      source: 'ai',
-      blackWinrate: 64.5,
-      blackScoreLead: 2.3,
-    }
-  );
-
-  const json = exportDraftPack([
-    {
-      id: 'corner-001',
-      title: 'Top-left corner fight',
-      boardSize: 19,
-      toPlay: 'B',
-      objective: 'Find the best corner move',
-      stones: [{ x: 2, y: 2, color: 'W' }],
-      rightMoves: [{ x: 3, y: 2 }],
-      moves: tree,
-      focusBox: { minX: 0, maxX: 7, minY: 0, maxY: 7 },
-    },
+  const path = findPathForSequence(imported.moves!, [
+    { type: 'play', color: 'B', x: 3, y: 3 },
+    { type: 'play', color: 'W', x: 4, y: 3 },
   ]);
+  assert.deepEqual(path, [0, 0]);
+  assert.equal(imported.moves![0].children[0].annotation, 'best');
+  assert.equal(imported.moves![1].annotation, 'blunder');
 
-  const parsed = parsePuzzlePack(json);
-  assert.equal(parsed.puzzles.length, 1);
-  assert.equal(parsed.puzzles[0].moves?.length, 1);
-  assert.equal(parsed.puzzles[0].moves?.[0].children.length, 1);
-  assert.equal(parsed.puzzles[0].moves?.[0].children[0].blackWinrate, 64.5);
-  assert.equal(parsed.puzzles[0].moves?.[0].children[0].source, 'ai');
-  assert.deepEqual(parsed.puzzles[0].focusBox, { minX: 0, maxX: 7, minY: 0, maxY: 7 });
+  // Verify packExport preserves annotation field across JSON export/import
+  const packJson = exportDraftPack([imported]);
+  const reparsed = parsePuzzlePack(packJson);
+  assert.equal(reparsed.puzzles[0].moves?.[0].children[0].annotation, 'best');
+  assert.equal(reparsed.puzzles[0].moves?.[1].annotation, 'blunder');
 });

@@ -1,6 +1,13 @@
-import { opposite, type GameMove } from './goEngine.ts';
+import { opposite, type BoardNode, type GameMove } from './goEngine.ts';
+import {
+  getMoveAnnotationDef,
+  invertAnnotationTag,
+  outcomeForAnnotation,
+} from './moveAnnotations.ts';
+import { parseSgf } from './sgf.ts';
 import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum.ts';
 import type {
+  MoveAnnotationTag,
   PuzzleAnswer,
   VariationMoveNode,
   VariationOutcome,
@@ -60,6 +67,7 @@ export function mergeSequenceIntoTree(
   sequence: readonly GameMove[],
   options: {
     outcome: VariationOutcome;
+    annotation?: MoveAnnotationTag;
     comment?: string;
     source?: 'teacher' | 'ai';
     blackWinrate?: number;
@@ -68,6 +76,9 @@ export function mergeSequenceIntoTree(
 ): VariationMoveNode[] {
   if (sequence.length === 0) return roots.map(cloneNode);
 
+  const effectiveOutcome = options.annotation
+    ? outcomeForAnnotation(options.annotation)
+    : options.outcome;
   const nextRoots = roots.map(cloneNode);
   let cursor = nextRoots;
 
@@ -82,7 +93,7 @@ export function mergeSequenceIntoTree(
           ? {
               color: move.color,
               pass: true,
-              outcome: options.outcome,
+              outcome: effectiveOutcome,
               ...(options.source ? { source: options.source } : {}),
               children: [],
             }
@@ -90,21 +101,25 @@ export function mergeSequenceIntoTree(
               color: move.color,
               x: move.x,
               y: move.y,
-              outcome: options.outcome,
+              outcome: effectiveOutcome,
               ...(options.source ? { source: options.source } : {}),
               children: [],
             };
       cursor.push(existing);
     } else if (!isLeaf) {
       // Upgrade an intermediate node to 'right' if we're adding a winning continuation through it
-      if (options.outcome === 'right' && existing.outcome !== 'right') {
+      if (effectiveOutcome === 'right' && existing.outcome !== 'right') {
         existing.outcome = 'right';
       }
     }
 
     if (isLeaf) {
-      if (existing.children.length === 0 || options.outcome === 'right') {
-        existing.outcome = options.outcome;
+      if (existing.children.length === 0 || effectiveOutcome === 'right') {
+        existing.outcome = effectiveOutcome;
+      }
+      if (options.annotation !== undefined) {
+        existing.annotation = options.annotation;
+        existing.outcome = effectiveOutcome;
       }
       if (options.comment !== undefined) {
         const clean = options.comment.trim();
@@ -371,4 +386,326 @@ export function resolveTreePath(
   }
 
   return { node: current, moves, children: cursor, nodesAlongPath };
+}
+
+/**
+ * Sets a MultiGo-style grouped annotation on the node at `path`, automatically
+ * deriving its `outcome` ('right' for positive annotations, 'wrong' for negative).
+ * When marking a node 'right', upgrades ancestor nodes along the path to 'right'.
+ */
+export function setTreeNodeAnnotation(
+  roots: readonly VariationMoveNode[],
+  path: readonly number[],
+  annotation: MoveAnnotationTag | undefined,
+  comment?: string
+): VariationMoveNode[] {
+  if (path.length === 0) return roots.map(cloneNode);
+  const nextRoots = roots.map(cloneNode);
+  const derivedOutcome: VariationOutcome | undefined = annotation
+    ? outcomeForAnnotation(annotation)
+    : undefined;
+
+  let cursor = nextRoots;
+  for (let d = 0; d < path.length; d += 1) {
+    const idx = path[d];
+    const node = cursor[idx];
+    if (!node) break;
+    const isTarget = d === path.length - 1;
+    if (isTarget) {
+      if (annotation) {
+        node.annotation = annotation;
+        node.outcome = derivedOutcome;
+      } else {
+        delete node.annotation;
+        node.outcome = 'unknown';
+      }
+      if (comment !== undefined) {
+        const clean = comment.trim();
+        if (clean) node.comment = clean;
+        else delete node.comment;
+      }
+    } else if (derivedOutcome === 'right' && node.outcome !== 'right') {
+      node.outcome = 'right';
+    }
+    cursor = node.children;
+  }
+  return nextRoots;
+}
+
+/** Updates only the text comment on the node at `path`. */
+export function setTreeNodeComment(
+  roots: readonly VariationMoveNode[],
+  path: readonly number[],
+  comment: string
+): VariationMoveNode[] {
+  if (path.length === 0) return roots.map(cloneNode);
+  const nextRoots = roots.map(cloneNode);
+  let cursor = nextRoots;
+  for (let d = 0; d < path.length; d += 1) {
+    const node = cursor[path[d]];
+    if (!node) break;
+    if (d === path.length - 1) {
+      const clean = comment.trim();
+      if (clean) node.comment = clean;
+      else delete node.comment;
+    }
+    cursor = node.children;
+  }
+  return nextRoots;
+}
+
+/** Inverts Black <-> White across the entire variation tree (MultiGo color swap). */
+export function invertTreeColors(
+  roots: readonly VariationMoveNode[]
+): VariationMoveNode[] {
+  const flip = (n: VariationMoveNode): VariationMoveNode => ({
+    ...n,
+    color: opposite(n.color),
+    ...(n.annotation ? { annotation: invertAnnotationTag(n.annotation) } : {}),
+    ...(n.blackWinrate !== undefined
+      ? { blackWinrate: Math.round((100 - n.blackWinrate) * 10) / 10 }
+      : {}),
+    ...(n.blackScoreLead !== undefined
+      ? { blackScoreLead: Math.round(-n.blackScoreLead * 10) / 10 }
+      : {}),
+    children: n.children.map(flip),
+  });
+  return roots.map(flip);
+}
+
+/** Finds the path [i, j, ...] matching an exact sequence of GameMoves in `roots`, or null. */
+export function findPathForSequence(
+  roots: readonly VariationMoveNode[],
+  sequence: readonly GameMove[]
+): number[] | null {
+  if (sequence.length === 0) return [];
+  const path: number[] = [];
+  let cursor: readonly VariationMoveNode[] = roots;
+  for (const mv of sequence) {
+    const idx = cursor.findIndex((n) => sameNodeAndMove(n, mv));
+    if (idx < 0) return null;
+    path.push(idx);
+    cursor = cursor[idx].children;
+  }
+  return path;
+}
+
+function escapeSgfText(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/]/g, '\\]');
+}
+
+function xyToSgf(x: number, y: number): string {
+  return `${String.fromCharCode(97 + x)}${String.fromCharCode(97 + y)}`;
+}
+
+/**
+ * Exports any AuthorDraftPuzzle (setup stones + branching variation tree + MultiGo annotations)
+ * as a clean, MultiGo / Sabaki compatible SGF string!
+ */
+export function exportPuzzleToSgf(puzzle: {
+  title?: string;
+  objective?: string;
+  boardSize: number;
+  toPlay: StoneColor;
+  stones: readonly { x: number; y: number; color: StoneColor }[];
+  moves?: readonly VariationMoveNode[];
+  rightMoves?: readonly PuzzleAnswer[];
+  wrongMoves?: readonly PuzzleAnswer[];
+}): string {
+  const ab = puzzle.stones
+    .filter((s) => s.color === 'B')
+    .map((s) => `[${xyToSgf(s.x, s.y)}]`)
+    .join('');
+  const aw = puzzle.stones
+    .filter((s) => s.color === 'W')
+    .map((s) => `[${xyToSgf(s.x, s.y)}]`)
+    .join('');
+
+  const headerParts = [
+    'FF[4]',
+    'GM[1]',
+    `SZ[${puzzle.boardSize}]`,
+    'AP[FunWithGoAcademy:1.0]',
+    `PL[${puzzle.toPlay}]`,
+  ];
+  if (puzzle.title) headerParts.push(`GN[${escapeSgfText(puzzle.title)}]`);
+  if (puzzle.objective) headerParts.push(`C[${escapeSgfText(puzzle.objective)}]`);
+  if (ab) headerParts.push(`AB${ab}`);
+  if (aw) headerParts.push(`AW${aw}`);
+
+  const treeRoots = buildUnifiedMoveTree({
+    boardSize: puzzle.boardSize,
+    toPlay: puzzle.toPlay,
+    moves: puzzle.moves ? [...puzzle.moves] : undefined,
+    rightMoves: puzzle.rightMoves ? [...puzzle.rightMoves] : undefined,
+    wrongMoves: puzzle.wrongMoves ? [...puzzle.wrongMoves] : undefined,
+  });
+
+  const emitNode = (node: VariationMoveNode): string => {
+    const coord =
+      node.pass || node.x === undefined || node.y === undefined
+        ? ''
+        : xyToSgf(node.x, node.y);
+    const props = [`${node.color}[${coord}]`];
+    const annDef = getMoveAnnotationDef(node.annotation);
+    if (annDef) {
+      props.push(annDef.sgfProp);
+    } else if (node.outcome === 'right') {
+      props.push('TE[1]');
+    } else if (node.outcome === 'wrong') {
+      props.push('BM[1]');
+    }
+    const commentParts: string[] = [];
+    if (annDef) commentParts.push(`[${annDef.labelZh} / ${annDef.labelEn}]`);
+    if (node.comment) commentParts.push(node.comment);
+    if (commentParts.length > 0) {
+      props.push(`C[${escapeSgfText(commentParts.join(' '))}]`);
+    }
+    const selfStr = `;${props.join('')}`;
+    if (node.children.length === 0) return selfStr;
+    if (node.children.length === 1) return selfStr + emitNode(node.children[0]);
+    return selfStr + node.children.map((c) => `(${emitNode(c)})`).join('');
+  };
+
+  let body = '';
+  if (treeRoots.length === 1) {
+    body = emitNode(treeRoots[0]);
+  } else if (treeRoots.length > 1) {
+    body = treeRoots.map((r) => `(${emitNode(r)})`).join('');
+  }
+
+  return `(;${headerParts.join('')}${body})`;
+}
+
+function inferAnnotationFromSgfNode(
+  node: BoardNode
+): { annotation?: MoveAnnotationTag; outcome?: VariationOutcome } {
+  const props = node.sgfProperties ?? {};
+  const comment = (node.comment ?? '').trim();
+  const lc = comment.toLowerCase();
+
+  if (props.TE) {
+    const v = props.TE[0];
+    const ann: MoveAnnotationTag = v === '2' ? 'best' : 'correct';
+    return { annotation: ann, outcome: 'right' };
+  }
+  if (props.IT) return { annotation: 'good', outcome: 'right' };
+  if (props.GB) return { annotation: 'good_black', outcome: 'right' };
+  if (props.GW) return { annotation: 'good_white', outcome: 'right' };
+  if (props.DM) return { annotation: 'even', outcome: 'right' };
+  if (props.BM) {
+    const v = props.BM[0];
+    const ann: MoveAnnotationTag = v === '2' ? 'blunder' : 'wrong';
+    return { annotation: ann, outcome: 'wrong' };
+  }
+  if (props.DO) return { annotation: 'dubious', outcome: 'wrong' };
+
+  // Fallback: detect common SGF comment conventions ("RIGHT", "CORRECT", "正解", "WRONG", "错解")
+  if (/\b(right|correct)\b/.test(lc) || /正解|妙手|最佳/.test(comment)) {
+    return { annotation: 'correct', outcome: 'right' };
+  }
+  if (/\b(wrong|fail|bad|blunder)\b/.test(lc) || /错解|失败|恶手|败着/.test(comment)) {
+    return { annotation: 'wrong', outcome: 'wrong' };
+  }
+  return {};
+}
+
+/**
+ * Imports any MultiGo / Sabaki SGF file (setup stones + branching variation tree +
+ * SGF move annotations TE/BM/DO/IT/GB/GW/DM + comments) directly into an editable
+ * AuthorDraftPuzzle!
+ */
+export function importSgfToPuzzleDraft(
+  sgfText: string,
+  fileName: string,
+  puzzleId: string,
+  defaultObjective = 'Find the best move'
+): AuthorDraftPuzzle {
+  const parsed = parseSgf(sgfText.replace(/^\uFEFF/, ''));
+  const { tree } = parsed;
+  const root = tree.nodes[tree.rootNodeId];
+
+  const stones: { x: number; y: number; color: StoneColor }[] = [];
+  for (const p of root.setup?.AB ?? []) {
+    stones.push({ x: p.x, y: p.y, color: 'B' });
+  }
+  for (const p of root.setup?.AW ?? []) {
+    stones.push({ x: p.x, y: p.y, color: 'W' });
+  }
+
+  let toPlay: StoneColor = root.toPlay ?? 'B';
+
+  const convertNode = (nodeId: string, depth: number): VariationMoveNode | null => {
+    if (depth > 28) return null;
+    const raw = tree.nodes[nodeId];
+    if (!raw?.move) return null;
+    const { annotation, outcome } = inferAnnotationFromSgfNode(raw);
+    const children: VariationMoveNode[] = [];
+    for (const cid of raw.children) {
+      const converted = convertNode(cid, depth + 1);
+      if (converted) children.push(converted);
+    }
+
+    // Bubble child outcomes up if this node wasn't explicitly annotated
+    let finalOutcome = outcome;
+    if (!finalOutcome && children.length > 0) {
+      if (children.some((c) => c.outcome === 'right')) finalOutcome = 'right';
+      else if (children.every((c) => c.outcome === 'wrong')) finalOutcome = 'wrong';
+    }
+
+    const base: VariationMoveNode =
+      raw.move.type === 'pass'
+        ? { color: raw.move.color, pass: true, children, source: 'teacher' }
+        : {
+            color: raw.move.color,
+            x: raw.move.x,
+            y: raw.move.y,
+            children,
+            source: 'teacher',
+          };
+    if (annotation) base.annotation = annotation;
+    if (finalOutcome) base.outcome = finalOutcome;
+    if (raw.comment?.trim()) base.comment = raw.comment.trim();
+    return base;
+  };
+
+  const variationRoots: VariationMoveNode[] = [];
+  for (const cid of root.children) {
+    const converted = convertNode(cid, 1);
+    if (converted) variationRoots.push(converted);
+  }
+
+  if (!root.toPlay && variationRoots.length > 0) {
+    toPlay = variationRoots[0].color;
+  }
+
+  const rightMoves: PuzzleAnswer[] = [];
+  const wrongMoves: PuzzleAnswer[] = [];
+  for (const r of variationRoots) {
+    const ans: PuzzleAnswer =
+      r.pass || r.x === undefined || r.y === undefined
+        ? { type: 'pass' }
+        : { x: r.x, y: r.y };
+    if (r.outcome === 'right') rightMoves.push(ans);
+    else if (r.outcome === 'wrong') wrongMoves.push(ans);
+  }
+
+  const gn = root.sgfProperties?.GN?.[0]?.trim();
+  const baseTitle = gn || fileName.replace(/\.sgf$/i, '').trim() || puzzleId;
+  const objective = root.comment?.trim() || defaultObjective;
+
+  return {
+    id: puzzleId,
+    title: baseTitle,
+    boardSize: tree.boardSize,
+    toPlay,
+    objective,
+    stones,
+    ...(rightMoves.length > 0 ? { rightMoves } : {}),
+    ...(wrongMoves.length > 0 ? { wrongMoves } : {}),
+    ...(variationRoots.length > 0 ? { moves: variationRoots } : {}),
+    aiHighlight: [],
+    topic: [],
+    status: 'draft',
+  };
 }

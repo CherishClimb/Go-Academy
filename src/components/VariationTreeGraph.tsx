@@ -1,11 +1,18 @@
 import { useMemo } from 'react';
 import { fmt, useI18n } from '../context/LanguageContext';
 import {
+  getAnnotationLabel,
+  getMoveAnnotationDef,
+  NEGATIVE_ANNOTATIONS,
+  POSITIVE_ANNOTATIONS,
+} from '../lib/moveAnnotations';
+import {
   moveToGtp,
   nodeToGameMove,
   resolveTreePath,
 } from '../lib/variationTree';
 import type {
+  MoveAnnotationTag,
   VariationMoveNode,
   VariationOutcome,
 } from '../types/puzzle';
@@ -115,6 +122,12 @@ interface VariationTreeGraphProps {
   boardSize: number;
   activePath: readonly number[];
   onSelectPath: (path: number[]) => void;
+  /** Optional: enables MultiGo-style grouped annotation palette right on the tree (auto right/wrong!). */
+  onAnnotatePath?: (path: number[], annotation: MoveAnnotationTag | undefined) => void;
+  /** Optional: enables inline comment editing for the selected tree node. */
+  onUpdateComment?: (path: number[], comment: string) => void;
+  /** Optional: enables deleting the selected branch directly from the tree. */
+  onDeletePath?: (path: number[]) => void;
   compact?: boolean;
 }
 
@@ -123,9 +136,12 @@ export function VariationTreeGraph({
   boardSize,
   activePath,
   onSelectPath,
+  onAnnotatePath,
+  onUpdateComment,
+  onDeletePath,
   compact = false,
 }: VariationTreeGraphProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   const { nodes, edges, maxCol, maxRow } = useMemo(
     () => layoutHorizontalTree(roots, boardSize),
@@ -338,6 +354,25 @@ export function VariationTreeGraph({
                       strokeWidth={0.9}
                     />
                   )}
+
+                  {/* Semantic annotation mini-badge (★, ✓, 👍, ✕, 👎, ?!) */}
+                  {!item.isRoot && item.node?.annotation && (() => {
+                    const def = getMoveAnnotationDef(item.node.annotation);
+                    if (!def) return null;
+                    return (
+                      <text
+                        x={x + radius + 1}
+                        y={y + radius + 1}
+                        textAnchor="middle"
+                        fontSize={8.5}
+                        fontWeight={800}
+                        fill={def.group === 'right' ? '#047857' : '#be123c'}
+                        pointerEvents="none"
+                      >
+                        {def.symbol}
+                      </text>
+                    );
+                  })()}
                 </g>
               );
             })}
@@ -361,6 +396,21 @@ export function VariationTreeGraph({
                 <span className="font-mono font-bold text-stone-900">
                   #{activePath.length} · {activeGtp}
                 </span>
+                {activeNode.annotation && (() => {
+                  const def = getMoveAnnotationDef(activeNode.annotation);
+                  if (!def) return null;
+                  return (
+                    <span
+                      className={`rounded px-1.5 py-0.25 text-[10px] font-extrabold ${
+                        def.group === 'right'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-rose-600 text-white'
+                      }`}
+                    >
+                      {def.symbol} {getAnnotationLabel(def, locale)}
+                    </span>
+                  );
+                })()}
                 {activeNode.outcome && (
                   <span
                     className={`rounded px-1.5 py-0.25 text-[10px] font-bold ${
@@ -377,6 +427,16 @@ export function VariationTreeGraph({
                         ? t.author.tagging.studio.treeOutcomeWrong
                         : t.author.tagging.studio.treeOutcomeUnknown}
                   </span>
+                )}
+                {onDeletePath && activePath.length > 0 && (
+                  <button
+                    type="button"
+                    title="删除此分支 / Delete Branch"
+                    onClick={() => onDeletePath([...activePath])}
+                    className="cursor-pointer rounded border border-rose-200 bg-rose-50 px-1.5 py-0.25 text-[10px] font-bold text-rose-700 hover:bg-rose-100"
+                  >
+                    🗑
+                  </button>
                 )}
               </>
             ) : (
@@ -433,11 +493,83 @@ export function VariationTreeGraph({
           </div>
         )}
 
-        {/* Current node's OWN comment (clean, never repeated across 20 buttons) */}
-        {activeNode?.comment && (
-          <p className="rounded-lg bg-stone-50 px-2.5 py-1.5 text-[11px] text-stone-700">
-            {activeNode.comment}
-          </p>
+        {/* MultiGo Grouped Move Annotations Palette (Auto-maps to Right ✓ vs Wrong ✕!) */}
+        {onAnnotatePath && activeNode && activePath.length > 0 && (
+          <div className="space-y-1.5 rounded-lg border border-stone-200 bg-stone-50/80 p-2">
+            {/* Positive / Correct Group */}
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[10px] font-extrabold text-emerald-800">
+                ✓ 正解组:
+              </span>
+              {POSITIVE_ANNOTATIONS.map((def) => {
+                const isSelected = activeNode.annotation === def.id;
+                return (
+                  <button
+                    key={def.id}
+                    type="button"
+                    onClick={() =>
+                      onAnnotatePath(
+                        [...activePath],
+                        isSelected ? undefined : def.id
+                      )
+                    }
+                    className={`cursor-pointer rounded-md px-1.5 py-0.5 text-[10px] font-bold transition ${
+                      isSelected
+                        ? 'bg-emerald-600 text-white shadow-2xs'
+                        : 'border border-emerald-200 bg-white text-emerald-900 hover:bg-emerald-50'
+                    }`}
+                  >
+                    {def.symbol} {getAnnotationLabel(def, locale)}
+                  </button>
+                );
+              })}
+            </div>
+            {/* Negative / Wrong Group */}
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[10px] font-extrabold text-rose-800">
+                ✕ 错解组:
+              </span>
+              {NEGATIVE_ANNOTATIONS.map((def) => {
+                const isSelected = activeNode.annotation === def.id;
+                return (
+                  <button
+                    key={def.id}
+                    type="button"
+                    onClick={() =>
+                      onAnnotatePath(
+                        [...activePath],
+                        isSelected ? undefined : def.id
+                      )
+                    }
+                    className={`cursor-pointer rounded-md px-1.5 py-0.5 text-[10px] font-bold transition ${
+                      isSelected
+                        ? 'bg-rose-600 text-white shadow-2xs'
+                        : 'border border-rose-200 bg-white text-rose-900 hover:bg-rose-50'
+                    }`}
+                  >
+                    {def.symbol} {getAnnotationLabel(def, locale)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Inline editable node comment (in Author Studio) OR read-only comment display */}
+        {onUpdateComment && activeNode && activePath.length > 0 ? (
+          <input
+            type="text"
+            value={activeNode.comment ?? ''}
+            onChange={(e) => onUpdateComment([...activePath], e.target.value)}
+            placeholder={t.author.tagging.studio.treeNotePlaceholder}
+            className="w-full rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-[11px] text-stone-800 outline-none focus:border-amber-500"
+          />
+        ) : (
+          activeNode?.comment && (
+            <p className="rounded-lg bg-stone-50 px-2.5 py-1.5 text-[11px] text-stone-700">
+              {activeNode.comment}
+            </p>
+          )
         )}
       </div>
     </div>

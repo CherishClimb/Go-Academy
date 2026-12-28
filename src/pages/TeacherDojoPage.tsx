@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   AuthorGoBoard,
   type BoardBranchMarker,
+  type BoardMoveNumber,
   type BoardPoint,
   type BoardStone,
 } from '../components/AuthorGoBoard';
@@ -11,6 +12,7 @@ import {
   type DojoChallengeItem,
 } from '../components/DojoPuzzleChallenger';
 import { LivePositionCheckBar } from '../components/LivePositionCheckBar';
+import { MultiGoToolbar } from '../components/MultiGoToolbar';
 import { ProgressionStatsCard } from '../components/ProgressionStatsCard';
 import { WinrateChart } from '../components/WinrateChart';
 import { useAuth } from '../context/AuthContext';
@@ -25,6 +27,7 @@ import { buildUnifiedMoveTree, nodeToGameMove } from '../lib/variationTree';
 import {
   computeBoardWithTrialMoves,
   type ClassroomTrialMove,
+  type MoveNumberMode,
 } from '../services/classroomService';
 import {
   decodeOwnershipMap,
@@ -364,6 +367,7 @@ export function TeacherDojoPage() {
     useState<LivePositionCheckResult | null>(null);
   const [trialMoves, setTrialMoves] = useState<ClassroomTrialMove[]>([]);
   const [stoneMode, setStoneMode] = useState<'auto' | 'B' | 'W'>('auto');
+  const [moveNumberMode, setMoveNumberMode] = useState<MoveNumberMode>('none');
 
   // Challenge scope (Tab 2)
   const [challengeScope, setChallengeScope] = useState<
@@ -760,6 +764,31 @@ export function TeacherDojoPage() {
       trialMoves
     );
   }, [studyBaseBoard, trialMoves]);
+
+  const studyBoardMoveNumbers = useMemo<BoardMoveNumber[]>(() => {
+    if (moveNumberMode === 'none') return [];
+    const seq: readonly GameMove[] = customBranch
+      ? customBranch.moves.slice(0, customBranch.step)
+      : activeBranch
+        ? activeBranch.moves.slice(0, activeBranch.step)
+        : activeStudyParsed.moves.slice(0, studyMoveIdx);
+    const total = seq.length;
+    if (total === 0 && trialMoves.length === 0) return [];
+    const minNum = moveNumberMode === 'last10' ? Math.max(1, total - 9) : 1;
+    const numMap = new Map<string, number>();
+    seq.forEach((mv, idx) => {
+      if (mv.type === 'play') numMap.set(`${mv.x},${mv.y}`, idx + 1);
+    });
+    trialMoves.forEach((tm, idx) => {
+      numMap.set(`${tm.x},${tm.y}`, total + idx + 1);
+    });
+    const out: BoardMoveNumber[] = [];
+    for (const st of studyRenderedBoard.stones) {
+      const n = numMap.get(`${st.x},${st.y}`);
+      if (n !== undefined && n >= minNum) out.push({ x: st.x, y: st.y, num: n });
+    }
+    return out;
+  }, [moveNumberMode, customBranch, activeBranch, activeStudyParsed.moves, studyMoveIdx, trialMoves, studyRenderedBoard.stones]);
 
   const effectiveStudyColor = useMemo<StoneColor>(() => {
     if (stoneMode === 'B' || stoneMode === 'W') return stoneMode;
@@ -1573,6 +1602,7 @@ export function TeacherDojoPage() {
                       boardSize={studyBaseBoard.boardSize}
                       stones={studyRenderedBoard.stones}
                       lastMove={studyRenderedBoard.lastMove}
+                      moveNumbers={studyBoardMoveNumbers}
                       branchMarkers={studyBranchMarkers}
                       ownershipMap={studyOwnershipGrid}
                       bestHintPoint={
@@ -1642,61 +1672,48 @@ export function TeacherDojoPage() {
                     </div>
                   )}
 
-                  {/* Free-play Stone Controls + Ownership Heatmap Toggle */}
-                  <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-100 pt-1.5">
-                    {(['auto', 'B', 'W'] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setStoneMode(m)}
-                        className={`cursor-pointer rounded-md px-2 py-0.5 text-xs font-semibold ${
-                          stoneMode === m
-                            ? 'bg-stone-900 text-white'
-                            : 'border border-stone-200 bg-stone-50 text-stone-700'
-                        }`}
-                      >
-                        {m === 'auto'
-                          ? ls.stoneModeAuto
-                          : m === 'B'
-                            ? `● ${ls.playBlack}`
-                            : `○ ${ls.playWhite}`}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      disabled={trialMoves.length === 0}
-                      onClick={() => {
+                  {/* MultiGo Free-play Stone Controls + B↔W Toggle + Move Numbers + Heatmap */}
+                  <div className="pt-1">
+                    <MultiGoToolbar
+                      compact
+                      activeTool={stoneMode}
+                      onSelectTool={(tool) => {
+                        if (tool === 'auto' || tool === 'B' || tool === 'W') {
+                          setStoneMode(tool);
+                        }
+                      }}
+                      onToggleBlackWhite={() =>
+                        setStoneMode(effectiveStudyColor === 'B' ? 'W' : 'B')
+                      }
+                      canUndo={trialMoves.length > 0}
+                      onUndo={() => {
                         setTrialMoves((prev) => prev.slice(0, -1));
                         setLiveCheckResult(null);
                       }}
-                      className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-0.5 text-xs font-semibold disabled:opacity-40"
-                    >
-                      ↩ {ls.undoMove}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={trialMoves.length === 0}
-                      onClick={() => {
+                      canReset={trialMoves.length > 0}
+                      onReset={() => {
                         setTrialMoves([]);
                         setLiveCheckResult(null);
                       }}
-                      className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-bold text-amber-900 disabled:opacity-40"
-                    >
-                      ↺ {ls.resetBoardBtn}
-                    </button>
-                    {hasHeatmapData && (
-                      <button
-                        type="button"
-                        onClick={() => setShowHeatmap((v) => !v)}
-                        className={`ml-auto cursor-pointer rounded-md px-2.5 py-0.5 text-xs font-bold transition ${
-                          showHeatmap
-                            ? 'bg-indigo-600 text-white shadow-2xs'
-                            : 'border border-indigo-200 bg-indigo-50 text-indigo-900 hover:bg-indigo-100'
-                        }`}
-                      >
-                        🗺️ {showHeatmap ? '关闭厚薄归属图' : '厚薄归属图'}
-                      </button>
-                    )}
+                      resetTitle={ls.resetBoardBtn}
+                      moveNumberMode={moveNumberMode}
+                      onChangeMoveNumberMode={setMoveNumberMode}
+                      extraRight={
+                        hasHeatmapData ? (
+                          <button
+                            type="button"
+                            onClick={() => setShowHeatmap((v) => !v)}
+                            className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-bold transition ${
+                              showHeatmap
+                                ? 'bg-indigo-600 text-white shadow-2xs'
+                                : 'border border-indigo-200 bg-indigo-50 text-indigo-900 hover:bg-indigo-100'
+                            }`}
+                          >
+                            🗺️ {showHeatmap ? '关闭厚薄归属图' : '厚薄归属图'}
+                          </button>
+                        ) : undefined
+                      }
+                    />
                   </div>
 
                   {/* Interactive Live What-If Position Check (0 Firestore writes!) */}

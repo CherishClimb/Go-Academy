@@ -39,12 +39,28 @@ export type PuzzleAnswer =
 
 export type VariationOutcome = 'right' | 'wrong' | 'unknown';
 
+export type MoveAnnotationTag =
+  // Positive / Correct group -> auto outcome: 'right'
+  | 'correct'
+  | 'best'
+  | 'good'
+  | 'good_black'
+  | 'good_white'
+  | 'even'
+  // Negative / Wrong group -> auto outcome: 'wrong'
+  | 'wrong'
+  | 'bad'
+  | 'dubious'
+  | 'blunder';
+
 export interface VariationMoveNode {
   color: 'B' | 'W';
   x?: number;
   y?: number;
   pass?: boolean;
   outcome?: VariationOutcome;
+  /** MultiGo-style grouped semantic annotation; automatically maps to right/wrong outcome. */
+  annotation?: MoveAnnotationTag;
   /** Optional teacher/AI note for this move or branch outcome. */
   comment?: string;
   /** Optional Black winrate in 0..100 (unambiguous across alternating plies). */

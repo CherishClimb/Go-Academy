@@ -13,10 +13,17 @@ import {
   AuthorGoBoard,
   computeCropBounds,
   toGtpCoord,
+  type BoardAnnotation,
+  type BoardMoveNumber,
   type BoardPoint,
   type BoardStone,
   type BoardTool,
 } from '../components/AuthorGoBoard';
+import {
+  MultiGoToolbar,
+  type MultiGoToolId,
+} from '../components/MultiGoToolbar';
+import { VariationTreeGraph } from '../components/VariationTreeGraph';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
 import {
@@ -27,6 +34,12 @@ import {
 } from '../lib/authorPlayback';
 import { importCandidatePack } from '../lib/candidateImport';
 import { getNodePosition, type BoardNode, type GameMove } from '../lib/goEngine';
+import {
+  getAnnotationLabel,
+  NEGATIVE_ANNOTATIONS,
+  outcomeForAnnotation,
+  POSITIVE_ANNOTATIONS,
+} from '../lib/moveAnnotations';
 import { exportDraftPack, parsePuzzlePack } from '../lib/packExport';
 import {
   getPuzzleLevels,
@@ -37,13 +50,23 @@ import {
   puzzleHasLevel,
 } from '../lib/puzzleTags';
 import { parseSgf, type ParsedSgf } from '../lib/sgf';
+import { playStoneClick } from '../lib/stoneSound';
 import {
+  buildUnifiedMoveTree,
   deleteVariationBranch,
+  exportPuzzleToSgf,
+  findPathForSequence,
   flattenVariationBranches,
+  importSgfToPuzzleDraft,
+  invertTreeColors,
   mergeSequenceIntoTree,
   moveToGtp,
+  resolveTreePath,
+  setTreeNodeAnnotation,
+  setTreeNodeComment,
   type VariationBranch,
 } from '../lib/variationTree';
+import type { MoveNumberMode } from '../services/classroomService';
 import {
   fetchOriginalGame,
   parseOriginalGamesBundle,
@@ -57,6 +80,7 @@ import type {
   AiHighlight,
   DefaultPuzzleTopic,
   FocusBox,
+  MoveAnnotationTag,
   PuzzleAnswer,
   PuzzleLevel,
   PuzzleSourceCategory,
@@ -218,9 +242,10 @@ function pointsFromAnswers(answers?: readonly PuzzleAnswer[]): BoardPoint[] {
 
 export function AuthorPage() {
   const { profile, isConfigured } = useAuth();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
   const sgfInputRef = useRef<HTMLInputElement | null>(null);
+  const puzzleSgfInputRef = useRef<HTMLInputElement | null>(null);
   const [syncingPool, setSyncingPool] = useState(false);
 
   const [drafts, setDrafts] = useState<AuthorDraftPuzzle[]>(() =>
@@ -326,7 +351,13 @@ export function AuthorPage() {
     initialFirst ? 'play' : 'setup'
   );
   const [setupTool, setSetupTool] = useState<SetupTool>('B');
-  const [dualBoard, setDualBoard] = useState(true);
+  const [authorMarkerTool, setAuthorMarkerTool] = useState<
+    'triangle' | 'square' | 'circle' | 'cross' | 'letter' | 'number' | null
+  >(null);
+  const [authorMarkers, setAuthorMarkers] = useState<BoardAnnotation[]>([]);
+  const [authorMoveNumberMode, setAuthorMoveNumberMode] =
+    useState<MoveNumberMode>('all');
+  const [dualBoard, setDualBoard] = useState(false);
   const [zoomLocal, setZoomLocal] = useState(true);
   const [refZoomSync, setRefZoomSync] = useState(true);
 
@@ -436,10 +467,43 @@ export function AuthorPage() {
     [activeVariationId, availableVariations]
   );
 
-  const variationBranches = useMemo<VariationBranch[]>(
-    () => flattenVariationBranches(variationMoves, boardSize),
-    [variationMoves, boardSize]
+  const unifiedTreeRoots = useMemo<VariationMoveNode[]>(
+    () =>
+      variationMoves.length > 0
+        ? variationMoves
+        : buildUnifiedMoveTree({
+            boardSize,
+            toPlay,
+            moves: variationMoves,
+            rightMoves,
+            wrongMoves,
+          }),
+    [variationMoves, boardSize, toPlay, rightMoves, wrongMoves]
   );
+
+  const variationBranches = useMemo<VariationBranch[]>(
+    () => flattenVariationBranches(unifiedTreeRoots, boardSize),
+    [unifiedTreeRoots, boardSize]
+  );
+
+  const activeTreePath = useMemo<number[]>(() => {
+    if (playStep === 0) return [];
+    return (
+      findPathForSequence(unifiedTreeRoots, playSequence.slice(0, playStep)) ??
+      []
+    );
+  }, [unifiedTreeRoots, playSequence, playStep]);
+
+  const isPlayedSequenceInTree = useMemo(() => {
+    if (playStep === 0) return true;
+    return (
+      findPathForSequence(unifiedTreeRoots, playSequence.slice(0, playStep)) !==
+      null
+    );
+  }, [unifiedTreeRoots, playSequence, playStep]);
+
+  const activeMultiGoTool: MultiGoToolId =
+    authorMarkerTool ?? (leftBoardMode === 'play' ? 'auto' : setupTool);
 
   const activeBranch = useMemo(
     () =>
@@ -513,6 +577,32 @@ export function AuthorPage() {
       ),
     [boardSize, stones, toPlay, playSequence, playStep]
   );
+
+  const authorBoardMoveNumbers = useMemo<BoardMoveNumber[]>(() => {
+    if (
+      leftBoardMode !== 'play' ||
+      authorMoveNumberMode === 'none' ||
+      playStep === 0
+    ) {
+      return [];
+    }
+    const minNum =
+      authorMoveNumberMode === 'last10' ? Math.max(1, playStep - 9) : 1;
+    const latestNumByCoord = new Map<string, number>();
+    playSequence.slice(0, playStep).forEach((mv, idx) => {
+      if (mv.type === 'play') {
+        latestNumByCoord.set(`${mv.x},${mv.y}`, idx + 1);
+      }
+    });
+    const out: BoardMoveNumber[] = [];
+    for (const st of playSnapshot.stones) {
+      const n = latestNumByCoord.get(`${st.x},${st.y}`);
+      if (n !== undefined && n >= minNum) {
+        out.push({ x: st.x, y: st.y, num: n });
+      }
+    }
+    return out;
+  }, [leftBoardMode, authorMoveNumberMode, playStep, playSequence, playSnapshot.stones]);
 
   // Match an uploaded original SGF to the current puzzle's sourceGame
   // (never fall back to an unrelated game's SGF when switching puzzles)
@@ -836,6 +926,8 @@ export function AuthorPage() {
       setVariationNote('');
       setActiveBranchId(null);
       setTreeFeedback(null);
+      setAuthorMarkers([]);
+      setAuthorMarkerTool(null);
       setPuzzleStatus(item.status ?? 'draft');
       setExplanation(item.explanation ?? '');
       setSourceCategory(item.sourceCategory);
@@ -910,6 +1002,8 @@ export function AuthorPage() {
     setFocusAnchor(null);
     setVariationNote('');
     setActiveBranchId(null);
+    setAuthorMarkers([]);
+    setAuthorMarkerTool(null);
     setPuzzleStatus('draft');
     setExplanation('');
     setSourceCategory(undefined);
@@ -944,49 +1038,148 @@ export function AuthorPage() {
     setPlayStep(variation.moves.length > 0 ? 1 : 0);
   }
 
-  function handleSelectSavedBranch(branch: VariationBranch) {
-    setPlayError(null);
-    setLeftBoardMode('play');
-    setActiveVariationId(null);
-    setActiveBranchId(branch.id);
-    setPlaySequence(branch.moves);
-    setPlayStep(branch.moves.length > 0 ? 1 : 0);
+  function handleSelectMultiGoTool(tool: MultiGoToolId) {
+    setPickingFocusBox(false);
+    setFocusAnchor(null);
+    if (
+      tool === 'triangle' ||
+      tool === 'square' ||
+      tool === 'circle' ||
+      tool === 'cross' ||
+      tool === 'letter' ||
+      tool === 'number'
+    ) {
+      setAuthorMarkerTool(tool);
+      return;
+    }
+    setAuthorMarkerTool(null);
+    if (tool === 'auto') {
+      setLeftBoardMode('play');
+    } else {
+      setLeftBoardMode('setup');
+      setSetupTool(tool);
+    }
   }
 
-  function handleSavePlayedVariation(outcome: VariationOutcome) {
+  function handleTogglePuzzleBlackWhite() {
+    const nextToPlay: StoneColor = toPlay === 'B' ? 'W' : 'B';
+    const nextStones = stones.map((s) => ({
+      ...s,
+      color: (s.color === 'B' ? 'W' : 'B') as StoneColor,
+    }));
+    const nextTree = invertTreeColors(unifiedTreeRoots);
+    const nextPlaySeq: GameMove[] = playSequence.map((m) => ({
+      ...m,
+      color: (m.color === 'B' ? 'W' : 'B') as StoneColor,
+    }));
+    setToPlay(nextToPlay);
+    setStones(nextStones);
+    setVariationMoves(nextTree);
+    setPlaySequence(nextPlaySeq);
+    syncFieldsToActiveDraft({
+      toPlay: nextToPlay,
+      stones: nextStones,
+      ...(nextTree.length > 0 ? { moves: nextTree } : {}),
+    });
+    setStatusMessage('⇄ 已一键黑白互换（棋子、先手与变化树颜色已同步翻转）');
+  }
+
+  function handleSelectTreePath(path: number[]) {
+    setPlayError(null);
+    setAuthorMarkerTool(null);
+    setLeftBoardMode('play');
+    setActiveVariationId(null);
+    if (path.length === 0) {
+      setActiveBranchId(null);
+      setPlayStep(0);
+      return;
+    }
+    const resolved = resolveTreePath(unifiedTreeRoots, path);
+    setPlaySequence(resolved.moves);
+    setPlayStep(resolved.moves.length);
+    const gtpKey = resolved.moves.map((m) => moveToGtp(m, boardSize)).join('|');
+    const matched = variationBranches.find(
+      (b) => b.gtpMoves.join('|') === gtpKey
+    );
+    setActiveBranchId(matched?.id ?? null);
+  }
+
+  function handleAnnotateTreePath(
+    path: number[],
+    annotation: MoveAnnotationTag | undefined
+  ) {
+    const nextTree = setTreeNodeAnnotation(unifiedTreeRoots, path, annotation);
+    const { nextRight, nextWrong } = buildSyncedAnswersFromTree(
+      nextTree,
+      rightMoves,
+      wrongMoves
+    );
+    setVariationMoves(nextTree);
+    setRightMoves(nextRight);
+    setWrongMoves(nextWrong);
+    syncFieldsToActiveDraft({
+      moves: nextTree,
+      rightMoves: nextRight,
+      wrongMoves: nextWrong,
+    });
+    if (annotation) {
+      const outcomeLabel =
+        outcomeForAnnotation(annotation) === 'right'
+          ? t.author.tagging.studio.treeOutcomeRight
+          : t.author.tagging.studio.treeOutcomeWrong;
+      setTreeFeedback(
+        `${getAnnotationLabel(annotation, locale)} → ${outcomeLabel}`
+      );
+    } else {
+      setTreeFeedback(null);
+    }
+  }
+
+  function handleUpdateTreeComment(path: number[], comment: string) {
+    const nextTree = setTreeNodeComment(unifiedTreeRoots, path, comment);
+    setVariationMoves(nextTree);
+    syncFieldsToActiveDraft({ moves: nextTree });
+  }
+
+  function handleDeleteTreePath(path: number[]) {
+    const nextTree = deleteVariationBranch(unifiedTreeRoots, path);
+    const { nextRight, nextWrong } =
+      nextTree.length > 0
+        ? buildSyncedAnswersFromTree(nextTree, rightMoves, wrongMoves)
+        : { nextRight: [], nextWrong: [] };
+    setVariationMoves(nextTree);
+    setRightMoves(nextRight);
+    setWrongMoves(nextWrong);
+    setActiveBranchId(null);
+    setPlayStep(0);
+    syncFieldsToActiveDraft({
+      ...(nextTree.length > 0 ? { moves: nextTree } : { clearMoves: true }),
+      rightMoves: nextRight,
+      wrongMoves: nextWrong,
+    });
+    setStatusMessage(t.author.tagging.studio.treeDeletedMsg);
+  }
+
+  function handleSavePlayedVariation(
+    outcome: VariationOutcome,
+    annotation?: MoveAnnotationTag
+  ) {
     const seq = playSequence.slice(0, playStep);
     if (seq.length === 0) return;
 
-    const nextTree = mergeSequenceIntoTree(variationMoves, seq, {
-      outcome,
+    const resolvedOutcome = annotation ? outcomeForAnnotation(annotation) : outcome;
+    const nextTree = mergeSequenceIntoTree(unifiedTreeRoots, seq, {
+      outcome: resolvedOutcome,
+      annotation,
       comment: variationNote,
       source: 'teacher',
     });
 
-    // Keep top-level rightMoves / wrongMoves markers synced for brand-new root moves
-    const first = seq[0];
-    const matchesFirst = (ans: PuzzleAnswer) =>
-      first.type === 'pass'
-        ? 'type' in ans && ans.type === 'pass'
-        : !('type' in ans) && ans.x === first.x && ans.y === first.y;
-    const inRight = rightMoves.some(matchesFirst);
-    const inWrong = wrongMoves.some(matchesFirst);
-
-    let nextRight = rightMoves;
-    let nextWrong = wrongMoves;
-    const firstAns: PuzzleAnswer =
-      first.type === 'pass'
-        ? { type: 'pass' }
-        : { x: first.x, y: first.y };
-
-    if (outcome === 'right' && !inRight) {
-      nextRight = [...rightMoves, firstAns];
-      if (inWrong && seq.length === 1) {
-        nextWrong = wrongMoves.filter((m) => !matchesFirst(m));
-      }
-    } else if (outcome === 'wrong' && !inRight && !inWrong) {
-      nextWrong = [...wrongMoves, firstAns];
-    }
+    const { nextRight, nextWrong } = buildSyncedAnswersFromTree(
+      nextTree,
+      rightMoves,
+      wrongMoves
+    );
 
     const nextBranches = flattenVariationBranches(nextTree, boardSize);
     const savedGtp = seq.map((m) => moveToGtp(m, boardSize)).join('|');
@@ -1003,23 +1196,95 @@ export function AuthorPage() {
     setVariationNote('');
     syncFieldsToActiveDraft({
       moves: nextTree,
-      ...(nextRight !== rightMoves ? { rightMoves: nextRight } : {}),
-      ...(nextWrong !== wrongMoves ? { wrongMoves: nextWrong } : {}),
+      rightMoves: nextRight,
+      wrongMoves: nextWrong,
     });
 
     const outcomeLabel =
-      outcome === 'right'
+      resolvedOutcome === 'right'
         ? t.author.tagging.studio.treeOutcomeRight
-        : outcome === 'wrong'
+        : resolvedOutcome === 'wrong'
           ? t.author.tagging.studio.treeOutcomeWrong
           : t.author.tagging.studio.treeOutcomeUnknown;
     const movesStr = seq.map((m) => moveToGtp(m, boardSize)).join(' → ');
     const savedMsg = fmt(t.author.tagging.studio.treeSavedMsg, {
-      outcome: outcomeLabel,
+      outcome: annotation
+        ? `${getAnnotationLabel(annotation, locale)} (${outcomeLabel})`
+        : outcomeLabel,
       moves: movesStr,
     });
     setTreeFeedback(savedMsg);
     setStatusMessage(savedMsg);
+  }
+
+  function handleExportCurrentPuzzleSgf() {
+    try {
+      const sgf = exportPuzzleToSgf({
+        title: title.trim() || id.trim() || 'puzzle',
+        objective: objective.trim(),
+        boardSize,
+        toPlay,
+        stones,
+        moves: unifiedTreeRoots,
+        rightMoves,
+        wrongMoves,
+      });
+      const blob = new Blob([sgf], { type: 'application/x-go-sgf' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeName = (title.trim() || id.trim() || 'puzzle').replace(
+        /[^\w\u4e00-\u9fff-]+/g,
+        '_'
+      );
+      a.href = url;
+      a.download = `${safeName}.sgf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setStatusMessage(`📤 已导出 MultiGo SGF：${safeName}.sgf`);
+    } catch (err: unknown) {
+      setValidationError(
+        err instanceof Error ? err.message : 'Failed to export SGF.'
+      );
+    }
+  }
+
+  async function handleImportPuzzleFromSgf(e: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    setValidationError(null);
+    setStatusMessage(null);
+    try {
+      const nextList = [...drafts];
+      let firstNewIdx = -1;
+      for (const file of files) {
+        const text = await file.text();
+        const newId = nextDraftId(nextList);
+        const imported = importSgfToPuzzleDraft(
+          text,
+          file.name,
+          newId,
+          t.author.defaultObjective
+        );
+        if (firstNewIdx === -1) firstNewIdx = nextList.length;
+        nextList.push(imported);
+      }
+      setDrafts(nextList);
+      setLeftBoardMode('play');
+      setAuthorMarkerTool(null);
+      if (firstNewIdx >= 0) {
+        loadDraftIntoEditor(firstNewIdx, nextList);
+      }
+      setStatusMessage(
+        `📥 已从 SGF 导入 ${files.length} 道可编辑习题（含棋子与变化树标注）`
+      );
+    } catch (err: unknown) {
+      setValidationError(
+        err instanceof Error ? err.message : 'Failed to import SGF puzzle.'
+      );
+    }
   }
 
   function buildSyncedAnswersFromTree(
@@ -1063,16 +1328,17 @@ export function AuthorPage() {
   }
 
   function handleSyncAllTreeBranches() {
-    if (variationMoves.length === 0) return;
+    if (unifiedTreeRoots.length === 0) return;
     const { nextRight, nextWrong } = buildSyncedAnswersFromTree(
-      variationMoves,
+      unifiedTreeRoots,
       rightMoves,
       wrongMoves
     );
+    setVariationMoves(unifiedTreeRoots);
     setRightMoves(nextRight);
     setWrongMoves(nextWrong);
     syncFieldsToActiveDraft({
-      moves: variationMoves,
+      moves: unifiedTreeRoots,
       rightMoves: nextRight,
       wrongMoves: nextWrong,
     });
@@ -1081,18 +1347,6 @@ export function AuthorPage() {
     });
     setTreeFeedback(msg);
     setStatusMessage(msg);
-  }
-
-  function handleDeleteSavedBranch(branch: VariationBranch) {
-    const nextTree = deleteVariationBranch(variationMoves, branch.path);
-    setVariationMoves(nextTree);
-    if (activeBranchId === branch.id) {
-      setActiveBranchId(null);
-    }
-    syncFieldsToActiveDraft(
-      nextTree.length > 0 ? { moves: nextTree } : { clearMoves: true }
-    );
-    setStatusMessage(t.author.tagging.studio.treeDeletedMsg);
   }
 
   function handleResetVariation() {
@@ -1304,6 +1558,44 @@ export function AuthorPage() {
       return;
     }
 
+    // Mode 0.5: MultiGo Board Markers (△ □ ○ ✕ A 1)
+    if (authorMarkerTool) {
+      if (button === 'right') {
+        setAuthorMarkers((prev) => prev.filter((m) => !(m.x === x && m.y === y)));
+        return;
+      }
+      setAuthorMarkers((prev) => {
+        const idx = prev.findIndex((m) => m.x === x && m.y === y);
+        if (idx >= 0) {
+          return prev.filter((_, i) => i !== idx);
+        }
+        if (authorMarkerTool === 'letter') {
+          const used = new Set(
+            prev.filter((m) => m.kind === 'label').map((m) => m.text ?? '')
+          );
+          let text = 'A';
+          for (let code = 65; code <= 90; code += 1) {
+            const ch = String.fromCharCode(code);
+            if (!used.has(ch)) {
+              text = ch;
+              break;
+            }
+          }
+          return [...prev, { x, y, kind: 'label', text }];
+        }
+        if (authorMarkerTool === 'number') {
+          const used = new Set(
+            prev.filter((m) => m.kind === 'label').map((m) => m.text ?? '')
+          );
+          let n = 1;
+          while (used.has(String(n))) n += 1;
+          return [...prev, { x, y, kind: 'label', text: String(n) }];
+        }
+        return [...prev, { x, y, kind: authorMarkerTool }];
+      });
+      return;
+    }
+
     // Mode 1: Interactive Move-by-Move Play / Variation exploration
     if (leftBoardMode === 'play') {
       if (button === 'right') {
@@ -1352,6 +1644,7 @@ export function AuthorPage() {
       setPlayStep(candidateSeq.length);
       setActiveVariationId('custom');
       setActiveBranchId(null);
+      playStoneClick();
       return;
     }
 
@@ -1419,6 +1712,9 @@ export function AuthorPage() {
     setPlaySequence([]);
     setPlayStep(0);
     setActiveVariationId(null);
+    if (tool === 'B' || tool === 'W') {
+      playStoneClick();
+    }
     syncFieldsToActiveDraft({
       stones: nextStones,
       ...(nextRight.length > 0 || activeDraft?.rightMoves
@@ -2119,6 +2415,23 @@ export function AuthorPage() {
             onChange={(e) => void handleImportSgfFiles(e)}
             className="hidden"
           />
+          <input
+            ref={puzzleSgfInputRef}
+            type="file"
+            accept=".sgf"
+            multiple
+            onChange={(e) => void handleImportPuzzleFromSgf(e)}
+            className="hidden"
+          />
+
+          <button
+            type="button"
+            onClick={() => puzzleSgfInputRef.current?.click()}
+            title="导入 MultiGo / Sabaki SGF 直接生成可编辑习题（含棋子、先手与变化树标注）"
+            className="cursor-pointer rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-900 hover:bg-indigo-100"
+          >
+            📥 SGF建题
+          </button>
 
           <button
             type="button"
@@ -2492,14 +2805,16 @@ export function AuthorPage() {
           )}
         </aside>
 
-        {/* COLUMN 2: Center Dual-Board Stage (Move-by-Move Playback on BOTH boards) */}
+        {/* COLUMN 2: MultiGo Board Stage + Clean Right-Side Variation Tree */}
         <section className="space-y-3">
           <div
-            className={`grid gap-3 ${
-              dualBoard ? 'md:grid-cols-2' : 'grid-cols-1'
+            className={`grid items-start gap-3 ${
+              dualBoard
+                ? 'md:grid-cols-2'
+                : 'lg:grid-cols-[minmax(0,1fr)_310px]'
             }`}
           >
-            {/* BOARD A: Puzzle + Interactive AI Variation Playback */}
+            {/* BOARD A: Puzzle + MultiGo Toolbar + Interactive Playback */}
             <div className="flex flex-col rounded-xl border border-stone-200 bg-white p-3 shadow-xs">
               <div className="flex flex-wrap items-center justify-between gap-1.5 pb-2">
                 <div className="flex items-center gap-2">
@@ -2521,32 +2836,7 @@ export function AuthorPage() {
                   </span>
                 </div>
 
-                <div className="flex items-center gap-1">
-                  <div className="inline-flex rounded-md bg-stone-100 p-0.5 text-[11px] font-semibold">
-                    <button
-                      type="button"
-                      onClick={() => setLeftBoardMode('play')}
-                      className={`cursor-pointer rounded px-2 py-0.5 ${
-                        leftBoardMode === 'play'
-                          ? 'bg-stone-900 text-white'
-                          : 'text-stone-600 hover:text-stone-900'
-                      }`}
-                    >
-                      {t.author.tagging.studio.modePlay}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLeftBoardMode('setup')}
-                      className={`cursor-pointer rounded px-2 py-0.5 ${
-                        leftBoardMode === 'setup'
-                          ? 'bg-stone-900 text-white'
-                          : 'text-stone-600 hover:text-stone-900'
-                      }`}
-                    >
-                      {t.author.tagging.studio.modeSetup}
-                    </button>
-                  </div>
-
+                <div className="flex flex-wrap items-center gap-1">
                   <button
                     type="button"
                     onClick={() => {
@@ -2575,7 +2865,73 @@ export function AuthorPage() {
                         : t.author.tagging.studio.zoomLocal}
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={handleExportCurrentPuzzleSgf}
+                    title="导出当前习题与完整变化树为 MultiGo SGF 文件"
+                    className="cursor-pointer rounded border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-100"
+                  >
+                    📤 SGF
+                  </button>
                 </div>
+              </div>
+
+              {/* Ultra-compact MultiGo Icon Toolbar (●○ / ● / ○ / ⇄ / 🧽 / ✓ / ✕ / △□○✕A1 / ↩↺#) */}
+              <div className="mb-2">
+                <MultiGoToolbar
+                  compact
+                  activeTool={activeMultiGoTool}
+                  onSelectTool={handleSelectMultiGoTool}
+                  onToggleBlackWhite={handleTogglePuzzleBlackWhite}
+                  toggleBlackWhiteTitle="黑白互换：一键翻转整题黑白棋子、先手及变化树颜色 / Toggle Black ↔ White"
+                  showErase
+                  showAnswerTools
+                  showMarkers
+                  markerCount={authorMarkers.length}
+                  onClearMarkers={() => setAuthorMarkers([])}
+                  canUndo={leftBoardMode === 'play' && playStep > 0}
+                  onUndo={() => {
+                    setPlayStep((s) => Math.max(0, s - 1));
+                    setPlayError(null);
+                  }}
+                  canReset={
+                    leftBoardMode === 'play'
+                      ? playSequence.length > 0
+                      : stones.length > 0
+                  }
+                  onReset={() => {
+                    if (leftBoardMode === 'play') {
+                      setPlaySequence([]);
+                      setPlayStep(0);
+                      setActiveVariationId(null);
+                      setActiveBranchId(null);
+                      setPlayError(null);
+                    } else {
+                      setStones([]);
+                      setRightMoves([]);
+                      setWrongMoves([]);
+                      setVariationMoves([]);
+                      setActiveBranchId(null);
+                      setPlaySequence([]);
+                      setPlayStep(0);
+                      setAuthorMarkers([]);
+                      syncFieldsToActiveDraft({
+                        stones: [],
+                        rightMoves: [],
+                        wrongMoves: [],
+                        clearMoves: true,
+                      });
+                    }
+                  }}
+                  resetTitle={
+                    leftBoardMode === 'play'
+                      ? t.author.tagging.studio.resetVariation
+                      : t.author.clearBoard
+                  }
+                  moveNumberMode={authorMoveNumberMode}
+                  onChangeMoveNumberMode={setAuthorMoveNumberMode}
+                />
               </div>
 
               {(pickingFocusBox || focusBox) && (
@@ -2673,8 +3029,8 @@ export function AuthorPage() {
                 </div>
               )}
 
-              {/* Sub-bar: AI Variation selector (in Play mode) OR Setup tools (in Edit mode) */}
-              {leftBoardMode === 'play' ? (
+              {/* Quick AI Variation Chips (when KataGo variations exist in Play mode) */}
+              {leftBoardMode === 'play' && availableVariations.length > 0 && (
                 <div className="mb-2 flex flex-wrap items-center gap-1">
                   <button
                     type="button"
@@ -2712,72 +3068,16 @@ export function AuthorPage() {
                     );
                   })}
                 </div>
-              ) : (
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-1">
-                  <div className="flex flex-wrap items-center gap-1">
-                    {(
-                      [
-                        ['B', t.author.blackStone, 'bg-stone-900 text-white'],
-                        ['W', t.author.whiteStone, 'bg-amber-600 text-white'],
-                        ['erase', t.author.eraseTool, 'bg-stone-700 text-white'],
-                        [
-                          'right',
-                          t.author.tagging.studio.toolRight,
-                          'bg-emerald-600 text-white',
-                        ],
-                        [
-                          'wrong',
-                          t.author.tagging.studio.toolWrong,
-                          'bg-rose-600 text-white',
-                        ],
-                      ] as Array<[SetupTool, string, string]>
-                    ).map(([toolKey, label, activeStyle]) => (
-                      <button
-                        key={toolKey}
-                        type="button"
-                        onClick={() => setSetupTool(toolKey)}
-                        className={`cursor-pointer rounded px-2 py-0.5 text-[11px] font-semibold ${
-                          setupTool === toolKey
-                            ? activeStyle
-                            : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={stones.length === 0}
-                    onClick={() => {
-                      setStones([]);
-                      setRightMoves([]);
-                      setWrongMoves([]);
-                      setVariationMoves([]);
-                      setActiveBranchId(null);
-                      setPlaySequence([]);
-                      setPlayStep(0);
-                      syncFieldsToActiveDraft({
-                        stones: [],
-                        rightMoves: [],
-                        wrongMoves: [],
-                        clearMoves: true,
-                      });
-                    }}
-                    className="cursor-pointer text-[11px] font-semibold text-stone-500 hover:text-red-700 disabled:opacity-40"
-                  >
-                    {t.author.clearBoard}
-                  </button>
-                </div>
               )}
 
-              <div className="mx-auto w-full max-w-[520px]">
+              <div className="mx-auto w-full max-w-[540px]">
                 <AuthorGoBoard
                   boardSize={boardSize}
                   stones={leftDisplayedStones}
                   rightMoves={leftShowAnswerHints ? rightPoints : []}
                   wrongMoves={leftShowAnswerHints ? wrongPoints : []}
+                  annotations={authorMarkers}
+                  moveNumbers={authorBoardMoveNumbers}
                   lastMove={
                     leftBoardMode === 'play' ? playSnapshot.lastMove : null
                   }
@@ -2788,9 +3088,11 @@ export function AuthorPage() {
                   activeTool={
                     pickingFocusBox
                       ? 'box'
-                      : leftBoardMode === 'play'
+                      : authorMarkerTool
                         ? 'play'
-                        : setupTool
+                        : leftBoardMode === 'play'
+                          ? 'play'
+                          : setupTool
                   }
                   playColor={playSnapshot.toPlay}
                   onPointAction={handleBoardPointAction}
@@ -2804,9 +3106,9 @@ export function AuthorPage() {
                 </p>
               )}
 
-              {/* Left Board Move-by-Move Playback Controls */}
+              {/* Compact Bottom Playback Controls */}
               {leftBoardMode === 'play' ? (
-                <div className="mt-2 space-y-1.5">
+                <div className="mt-2 space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <div className="flex items-center gap-1">
                       <button
@@ -2871,6 +3173,7 @@ export function AuthorPage() {
                             setPlaySequence([]);
                             setPlayStep(0);
                             setActiveVariationId(null);
+                            setActiveBranchId(null);
                             setPlayError(null);
                           }}
                           className="cursor-pointer font-semibold text-stone-500 hover:text-stone-900"
@@ -2889,185 +3192,6 @@ export function AuthorPage() {
                         })}
                       </p>
                     )}
-                  <p className="text-[10px] text-stone-400">
-                    {t.author.tagging.studio.playHint}
-                  </p>
-
-                  {/* Teacher / AI Branching Variation Tree Panel */}
-                  <div className="mt-2 rounded-lg border border-stone-200 bg-stone-50/70 p-2">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <span className="text-[11px] font-bold text-stone-800">
-                        {fmt(t.author.tagging.studio.treeHeading, {
-                          count: variationBranches.length,
-                        })}
-                      </span>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {variationBranches.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={handleSyncAllTreeBranches}
-                            className="cursor-pointer rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-700"
-                          >
-                            {t.author.tagging.studio.treeSyncAllBtn}
-                          </button>
-                        )}
-                        {playStep > 0 && (
-                          <span className="truncate font-mono text-[10px] font-semibold text-amber-800">
-                            {playSequence
-                              .slice(0, playStep)
-                              .map((m) => moveToGtp(m, boardSize))
-                              .join(' → ')}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Save currently played sequence as a branch */}
-                    {playStep > 0 && (() => {
-                      const currentGtpKey = playSequence
-                        .slice(0, playStep)
-                        .map((m) => moveToGtp(m, boardSize))
-                        .join('|');
-                      const existingMatch = variationBranches.find(
-                        (b) => b.gtpMoves.join('|') === currentGtpKey
-                      );
-                      return (
-                        <div className="mt-1.5 space-y-1.5 rounded-md border border-amber-200 bg-white p-1.5">
-                          <input
-                            type="text"
-                            value={variationNote}
-                            onChange={(e) => setVariationNote(e.target.value)}
-                            placeholder={t.author.tagging.studio.treeNotePlaceholder}
-                            className="w-full rounded border border-stone-200 px-2 py-1 text-[11px] text-stone-800 outline-none focus:border-amber-500"
-                          />
-                          <div className="flex flex-wrap items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleSavePlayedVariation('right')}
-                              className="cursor-pointer rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-700"
-                            >
-                              {t.author.tagging.studio.treeSaveRight}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleSavePlayedVariation('wrong')}
-                              className="cursor-pointer rounded bg-rose-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-rose-700"
-                            >
-                              {t.author.tagging.studio.treeSaveWrong}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleSavePlayedVariation('unknown')}
-                              className="cursor-pointer rounded border border-stone-300 bg-stone-100 px-2 py-0.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-200"
-                            >
-                              {t.author.tagging.studio.treeSaveNote}
-                            </button>
-                            {existingMatch && (
-                              <span
-                                className={`ml-auto rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                  existingMatch.outcome === 'right'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : existingMatch.outcome === 'wrong'
-                                      ? 'bg-rose-100 text-rose-800'
-                                      : 'bg-stone-200 text-stone-700'
-                                }`}
-                              >
-                                ✓{' '}
-                                {existingMatch.outcome === 'right'
-                                  ? t.author.tagging.studio.treeOutcomeRight
-                                  : existingMatch.outcome === 'wrong'
-                                    ? t.author.tagging.studio.treeOutcomeWrong
-                                    : t.author.tagging.studio.treeOutcomeUnknown}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })()}
-
-                    {treeFeedback && (
-                      <p className="mt-1.5 rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800">
-                        ✓ {treeFeedback}
-                      </p>
-                    )}
-
-                    {/* List of saved branches */}
-                    {variationBranches.length === 0 ? (
-                      <p className="mt-1 text-[10px] text-stone-500">
-                        {t.author.tagging.studio.treeEmptyHint}
-                      </p>
-                    ) : (
-                      <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto">
-                        {variationBranches.map((branch) => {
-                          const isSelected = activeBranchId === branch.id;
-                          const outcomeStyle =
-                            branch.outcome === 'right'
-                              ? 'bg-emerald-100 text-emerald-900'
-                              : branch.outcome === 'wrong'
-                                ? 'bg-rose-100 text-rose-900'
-                                : 'bg-stone-200 text-stone-800';
-                          const outcomeText =
-                            branch.outcome === 'right'
-                              ? t.author.tagging.studio.treeOutcomeRight
-                              : branch.outcome === 'wrong'
-                                ? t.author.tagging.studio.treeOutcomeWrong
-                                : t.author.tagging.studio.treeOutcomeUnknown;
-                          return (
-                            <li
-                              key={branch.id}
-                              className={`flex items-start justify-between gap-1.5 rounded-md border px-2 py-1 text-[11px] ${
-                                isSelected
-                                  ? 'border-amber-500 bg-amber-50'
-                                  : 'border-stone-200 bg-white hover:bg-stone-50'
-                              }`}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => handleSelectSavedBranch(branch)}
-                                className="min-w-0 flex-1 cursor-pointer text-left"
-                              >
-                                <div className="flex flex-wrap items-center gap-1">
-                                  <span
-                                    className={`rounded px-1.5 py-0.25 text-[10px] font-bold ${outcomeStyle}`}
-                                  >
-                                    {outcomeText}
-                                  </span>
-                                  {branch.source && (
-                                    <span className="rounded bg-stone-100 px-1 text-[9px] font-semibold text-stone-500">
-                                      {branch.source === 'ai'
-                                        ? t.author.tagging.studio.treeSourceAi
-                                        : t.author.tagging.studio.treeSourceTeacher}
-                                    </span>
-                                  )}
-                                  <span className="truncate font-mono text-[10px] font-semibold text-stone-800">
-                                    {branch.gtpMoves.join(' → ')}
-                                  </span>
-                                  {branch.blackWinrate !== undefined && (
-                                    <span className="font-mono text-[9px] text-stone-500">
-                                      (B {branch.blackWinrate.toFixed(0)}%)
-                                    </span>
-                                  )}
-                                </div>
-                                {branch.comment && (
-                                  <p className="mt-0.5 truncate text-[10px] text-stone-600">
-                                    {branch.comment}
-                                  </p>
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteSavedBranch(branch)}
-                                aria-label="Delete variation branch"
-                                className="shrink-0 cursor-pointer rounded px-1 text-stone-400 hover:bg-red-50 hover:text-red-600"
-                              >
-                                ✕
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </div>
                 </div>
               ) : (
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
@@ -3095,6 +3219,103 @@ export function AuthorPage() {
                 </div>
               )}
             </div>
+
+            {/* RIGHT-SIDE MULTI-GO VISUAL VARIATION TREE (when single-board mode) */}
+            {!dualBoard && (
+              <div className="flex flex-col gap-2.5">
+                <VariationTreeGraph
+                  compact
+                  roots={unifiedTreeRoots}
+                  boardSize={boardSize}
+                  activePath={activeTreePath}
+                  onSelectPath={handleSelectTreePath}
+                  onAnnotatePath={handleAnnotateTreePath}
+                  onUpdateComment={handleUpdateTreeComment}
+                  onDeletePath={handleDeleteTreePath}
+                />
+
+                {/* 1-Click Save & Grouped Annotate strip whenever teacher plays a new sequence */}
+                {playStep > 0 && !isPlayedSequenceInTree && (
+                  <div className="space-y-1.5 rounded-xl border border-amber-200 bg-amber-50/70 p-2.5 shadow-xs">
+                    <div className="flex items-center justify-between gap-1 text-[10px]">
+                      <span className="font-bold text-amber-950">
+                        💾 保存新变化并打标（自动判正误）
+                      </span>
+                      <span className="truncate font-mono font-semibold text-amber-800">
+                        {playSequence
+                          .slice(0, playStep)
+                          .map((m) => moveToGtp(m, boardSize))
+                          .join('→')}
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      value={variationNote}
+                      onChange={(e) => setVariationNote(e.target.value)}
+                      placeholder={t.author.tagging.studio.treeNotePlaceholder}
+                      className="w-full rounded border border-amber-200 bg-white px-2 py-1 text-[11px] text-stone-800 outline-none focus:border-amber-500"
+                    />
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[9px] font-bold text-emerald-700">
+                          ✓ 正解组:
+                        </span>
+                        {POSITIVE_ANNOTATIONS.map((ann) => (
+                          <button
+                            key={ann.id}
+                            type="button"
+                            onClick={() =>
+                              handleSavePlayedVariation('right', ann.id)
+                            }
+                            className="cursor-pointer rounded border border-emerald-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900 hover:bg-emerald-100"
+                          >
+                            {ann.symbol} {getAnnotationLabel(ann.id, locale)}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[9px] font-bold text-rose-700">
+                          ✕ 错解组:
+                        </span>
+                        {NEGATIVE_ANNOTATIONS.map((ann) => (
+                          <button
+                            key={ann.id}
+                            type="button"
+                            onClick={() =>
+                              handleSavePlayedVariation('wrong', ann.id)
+                            }
+                            className="cursor-pointer rounded border border-rose-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-rose-900 hover:bg-rose-100"
+                          >
+                            {ann.symbol} {getAnnotationLabel(ann.id, locale)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {treeFeedback && (
+                  <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800">
+                    ✓ {treeFeedback}
+                  </p>
+                )}
+
+                {unifiedTreeRoots.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
+                    <span className="text-[10px] font-semibold text-stone-600">
+                      共 {variationBranches.length} 条分支 · 正误已自动联动
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSyncAllTreeBranches}
+                      className="cursor-pointer rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-700"
+                    >
+                      {t.author.tagging.studio.treeSyncAllBtn}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* BOARD B: Original Game Move-by-Move Playback (NO static 1-2-3-4 kifu clutter) */}
             {dualBoard && (
@@ -3342,6 +3563,47 @@ export function AuthorPage() {
               </div>
             )}
           </div>
+
+          {/* When Dual Board is ON, still show the clean visual VariationTreeGraph right below */}
+          {dualBoard && (
+            <div className="space-y-2">
+              <VariationTreeGraph
+                compact
+                roots={unifiedTreeRoots}
+                boardSize={boardSize}
+                activePath={activeTreePath}
+                onSelectPath={handleSelectTreePath}
+                onAnnotatePath={handleAnnotateTreePath}
+                onUpdateComment={handleUpdateTreeComment}
+                onDeletePath={handleDeleteTreePath}
+              />
+              {playStep > 0 && !isPlayedSequenceInTree && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px]">
+                  <span className="font-bold text-amber-950">💾 保存新变化:</span>
+                  {POSITIVE_ANNOTATIONS.map((ann) => (
+                    <button
+                      key={ann.id}
+                      type="button"
+                      onClick={() => handleSavePlayedVariation('right', ann.id)}
+                      className="cursor-pointer rounded border border-emerald-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900 hover:bg-emerald-100"
+                    >
+                      {ann.symbol} {getAnnotationLabel(ann.id, locale)}
+                    </button>
+                  ))}
+                  {NEGATIVE_ANNOTATIONS.map((ann) => (
+                    <button
+                      key={ann.id}
+                      type="button"
+                      onClick={() => handleSavePlayedVariation('wrong', ann.id)}
+                      className="cursor-pointer rounded border border-rose-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-rose-900 hover:bg-rose-100"
+                    >
+                      {ann.symbol} {getAnnotationLabel(ann.id, locale)}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Compact KataGo Candidate Metadata Strip */}
           {activeDraft?.sourceGame && (
