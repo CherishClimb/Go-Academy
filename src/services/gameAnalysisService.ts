@@ -318,52 +318,87 @@ export async function requestCloudAutoAnalysis(input: {
       message: 'CLOUD_NOT_CONFIGURED',
     };
   }
-  const controller = new AbortController();
-  const timeoutId = globalThis.setTimeout(() => controller.abort(), 240_000);
-  try {
-    const res = await fetch(`${endpoint.replace(/\/+$/, '')}/analyze`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${input.idToken}`,
-      },
-      body: JSON.stringify({
-        analysisId: input.analysisId,
-        classId: input.classId,
-        sgf: input.sgf,
-        category: input.category,
-        maxMoments: input.maxMoments ?? 5,
-      }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      let parsedDetail = '';
-      if (errText) {
-        try {
-          const obj = JSON.parse(errText) as { detail?: unknown; message?: unknown };
-          if (typeof obj.detail === 'string') parsedDetail = obj.detail;
-          else if (typeof obj.message === 'string') parsedDetail = obj.message;
-        } catch {
-          parsedDetail = errText.slice(0, 300);
-        }
+  const url = `${endpoint.replace(/\/+$/, '')}/analyze`;
+  const bodyStr = JSON.stringify({
+    analysisId: input.analysisId,
+    classId: input.classId,
+    sgf: input.sgf,
+    category: input.category,
+    maxMoments: input.maxMoments ?? 5,
+  });
+
+  const maxAttempts = 2;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const controller = new AbortController();
+    const timeoutId = globalThis.setTimeout(() => controller.abort(), 240_000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${input.idToken}`,
+        },
+        body: bodyStr,
+        signal: controller.signal,
+      });
+
+      // Retry once on transient Cloud Run scaling / busy gateway responses
+      if (
+        attempt < maxAttempts &&
+        (res.status === 429 ||
+          res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504)
+      ) {
+        globalThis.clearTimeout(timeoutId);
+        await new Promise((r) => globalThis.setTimeout(r, 4000));
+        continue;
       }
-      throw new Error(
-        parsedDetail || `Analysis request failed (HTTP ${res.status})`
-      );
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        let parsedDetail = '';
+        if (errText) {
+          try {
+            const obj = JSON.parse(errText) as {
+              detail?: unknown;
+              message?: unknown;
+            };
+            if (typeof obj.detail === 'string') parsedDetail = obj.detail;
+            else if (typeof obj.message === 'string') parsedDetail = obj.message;
+          } catch {
+            parsedDetail = errText.slice(0, 300);
+          }
+        }
+        throw new Error(
+          parsedDetail || `Analysis request failed (HTTP ${res.status})`
+        );
+      }
+      const json = (await res.json()) as { momentsCount?: number };
+      return { ok: true, momentsCount: json.momentsCount };
+    } catch (err) {
+      globalThis.clearTimeout(timeoutId);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error(
+          'Cloud GPU analysis timed out (>4 min). Please retry or check Cloud Run logs.'
+        );
+      }
+      // Retry once on transient network / CORS-masked 503 ("Failed to fetch")
+      if (attempt < maxAttempts && err instanceof TypeError) {
+        await new Promise((r) => globalThis.setTimeout(r, 4000));
+        continue;
+      }
+      if (err instanceof TypeError) {
+        throw new Error(
+          'Cloud GPU is temporarily busy or unreachable (network error). Please retry in a few seconds.'
+        );
+      }
+      throw err;
+    } finally {
+      globalThis.clearTimeout(timeoutId);
     }
-    const json = (await res.json()) as { momentsCount?: number };
-    return { ok: true, momentsCount: json.momentsCount };
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error(
-        'Cloud GPU analysis timed out (>4 min). Please retry or check Cloud Run logs.'
-      );
-    }
-    throw err;
-  } finally {
-    globalThis.clearTimeout(timeoutId);
   }
+  throw new Error('Analysis request failed after retry.');
 }
 
 export async function updateGameMomentMeta(input: {

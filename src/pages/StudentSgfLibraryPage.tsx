@@ -172,6 +172,10 @@ export function StudentSgfLibraryPage() {
   const [analyzingRows, setAnalyzingRows] = useState<
     Record<string, { startedAtMs: number; title: string }>
   >({});
+  const [queuedRowKeys, setQueuedRowKeys] = useState<string[]>([]);
+  const analysisQueueRef = useRef<UnifiedGameRow[]>([]);
+  const activeGpuCountRef = useRef(0);
+  const activeGpuKeysRef = useRef<Set<string>>(new Set());
   const [localRowErrors, setLocalRowErrors] = useState<Record<string, string>>(
     {}
   );
@@ -964,19 +968,14 @@ export function StudentSgfLibraryPage() {
     }
   };
 
-  const handleOneClickAutoAnalyze = async (row: UnifiedGameRow) => {
-    if (!profile) return;
-    setError(null);
-    setNotice(null);
-    setLastAnalyzedSuccess(null);
+  // Matches Cloud Run `--max-instances 2 --concurrency 1` so queuing 5-20 games NEVER hits 429/503 Failed to fetch!
+  const MAX_CONCURRENT_GPU_JOBS = 2;
 
-    if (!isCloudAutoAnalysisConfigured()) {
-      setNotice(lib.autoAnalyzeSetupHint);
-      return;
-    }
-
+  const runSingleGpuJob = async (row: UnifiedGameRow) => {
     const rowTitle = getRowTitle(row);
     const startedAtMs = Date.now();
+    activeGpuCountRef.current += 1;
+    activeGpuKeysRef.current.add(row.rowKey);
     setNowTickMs(startedAtMs);
     setLocalRowErrors((prev) => {
       if (!(row.rowKey in prev)) return prev;
@@ -1019,11 +1018,89 @@ export function StudentSgfLibraryPage() {
       setError(msg);
       setLocalRowErrors((prev) => ({ ...prev, [row.rowKey]: msg }));
     } finally {
+      activeGpuCountRef.current = Math.max(0, activeGpuCountRef.current - 1);
+      activeGpuKeysRef.current.delete(row.rowKey);
       setAnalyzingRows((prev) => {
         const next = { ...prev };
         delete next[row.rowKey];
         return next;
       });
+      pumpAnalysisQueue();
+    }
+  };
+
+  const pumpAnalysisQueue = () => {
+    while (
+      activeGpuCountRef.current < MAX_CONCURRENT_GPU_JOBS &&
+      analysisQueueRef.current.length > 0
+    ) {
+      const nextRow = analysisQueueRef.current.shift()!;
+      setQueuedRowKeys(analysisQueueRef.current.map((r) => r.rowKey));
+      void runSingleGpuJob(nextRow);
+    }
+  };
+
+  const handleCancelQueuedRow = (rowKey: string) => {
+    analysisQueueRef.current = analysisQueueRef.current.filter(
+      (r) => r.rowKey !== rowKey
+    );
+    setQueuedRowKeys(analysisQueueRef.current.map((r) => r.rowKey));
+  };
+
+  const handleOneClickAutoAnalyze = (row: UnifiedGameRow) => {
+    if (!profile) return;
+    setError(null);
+    setNotice(null);
+
+    if (!isCloudAutoAnalysisConfigured()) {
+      setNotice(lib.autoAnalyzeSetupHint);
+      return;
+    }
+
+    if (
+      activeGpuKeysRef.current.has(row.rowKey) ||
+      analysisQueueRef.current.some((r) => r.rowKey === row.rowKey)
+    ) {
+      return;
+    }
+
+    analysisQueueRef.current.push(row);
+    setQueuedRowKeys(analysisQueueRef.current.map((r) => r.rowKey));
+    pumpAnalysisQueue();
+  };
+
+  const selectedUnanalyzedRows = useMemo(() => {
+    return allRows.filter((row) => {
+      if (!selectedKeys.has(row.rowKey)) return false;
+      const analysis = analyses.get(row.analysisId);
+      const hasMoments = (analysis?.moments.length ?? 0) > 0;
+      return !hasMoments;
+    });
+  }, [allRows, selectedKeys, analyses]);
+
+  const handleBatchAutoAnalyzeSelected = () => {
+    if (!profile || selectedUnanalyzedRows.length === 0) return;
+    setError(null);
+    setNotice(null);
+    if (!isCloudAutoAnalysisConfigured()) {
+      setNotice(lib.autoAnalyzeSetupHint);
+      return;
+    }
+    let added = 0;
+    for (const row of selectedUnanalyzedRows) {
+      if (
+        activeGpuKeysRef.current.has(row.rowKey) ||
+        analysisQueueRef.current.some((r) => r.rowKey === row.rowKey)
+      ) {
+        continue;
+      }
+      analysisQueueRef.current.push(row);
+      added += 1;
+    }
+    if (added > 0) {
+      setQueuedRowKeys(analysisQueueRef.current.map((r) => r.rowKey));
+      pumpAnalysisQueue();
+      setSelectedKeys(new Set());
     }
   };
 
@@ -1101,6 +1178,20 @@ export function StudentSgfLibraryPage() {
           >
             {lib.importJsonBtn}
           </button>
+
+          {isCloudAutoAnalysisConfigured() && selectedUnanalyzedRows.length > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleBatchAutoAnalyzeSelected}
+              className="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-40"
+            >
+              ⚡{' '}
+              {fmt(lib.batchAutoAnalyzeBtn, {
+                count: selectedUnanalyzedRows.length,
+              })}
+            </button>
+          )}
 
           <button
             type="button"
@@ -1283,6 +1374,27 @@ export function StudentSgfLibraryPage() {
           </div>
         );
       })}
+
+      {queuedRowKeys.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-bold text-amber-950">
+          <span>
+            ⏳{' '}
+            {fmt(lib.autoAnalyzeQueueBanner, {
+              count: queuedRowKeys.length,
+            })}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              analysisQueueRef.current = [];
+              setQueuedRowKeys([]);
+            }}
+            className="cursor-pointer rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+          >
+            {lib.cancelQueueBtn}
+          </button>
+        </div>
+      )}
 
       {/* Prominent Auto-Review Completion Banner with Direct 1-Click Actions */}
       {lastAnalyzedSuccess && (
@@ -1530,6 +1642,8 @@ export function StudentSgfLibraryPage() {
               const hiddenCount = analysis?.hiddenMoveNumbers?.length ?? 0;
               const isSelected = selectedKeys.has(row.rowKey);
               const localRun = analyzingRows[row.rowKey];
+              const queueIdx = queuedRowKeys.indexOf(row.rowKey);
+              const isQueued = queueIdx >= 0;
               const isAnalyzing =
                 Boolean(localRun) || isDocRemotelyRunning(analysis);
               const staleTimedOut = !localRun && isDocStaleRunning(analysis);
@@ -1539,6 +1653,7 @@ export function StudentSgfLibraryPage() {
                 (staleTimedOut ? 'Previous run timed out. Please retry.' : '');
               const isFailed =
                 !isAnalyzing &&
+                !isQueued &&
                 momentsCount === 0 &&
                 (Boolean(localRowErrors[row.rowKey]) ||
                   analysis?.status === 'error' ||
@@ -1608,6 +1723,13 @@ export function StudentSgfLibraryPage() {
                             {elapsedSec !== null
                               ? `${lib.autoAnalyzingBtn} (${elapsedSec}s)`
                               : lib.autoAnalyzingBtn}
+                          </span>
+                        ) : isQueued ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-bold text-amber-900">
+                            ⏳{' '}
+                            {fmt(lib.autoAnalyzeQueuedBadge, {
+                              pos: queueIdx + 1,
+                            })}
                           </span>
                         ) : momentsCount > 0 ? (
                           <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-900">
@@ -1698,33 +1820,43 @@ export function StudentSgfLibraryPage() {
 
                     {/* 1-Click Auto-Analyze (for any unanalyzed game!) OR Quick Tag & Classify into Pool */}
                     {momentsCount === 0 ? (
-                      <button
-                        type="button"
-                        disabled={busy || isAnalyzing}
-                        onClick={() => void handleOneClickAutoAnalyze(row)}
-                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold text-white disabled:cursor-wait ${
-                          isAnalyzing
-                            ? 'bg-sky-600'
-                            : isFailed
-                              ? 'bg-rose-600 hover:bg-rose-700'
-                              : 'bg-emerald-600 hover:bg-emerald-700'
-                        }`}
-                      >
-                        {isAnalyzing ? (
-                          <>
-                            <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent" />
-                            <span>
-                              {elapsedSec !== null
-                                ? `${lib.autoAnalyzingBtn} ${elapsedSec}s`
-                                : lib.autoAnalyzingBtn}
-                            </span>
-                          </>
-                        ) : isFailed ? (
-                          `↻ ${lib.autoAnalyzeRetryBtn}`
-                        ) : (
-                          `⚡ ${lib.autoAnalyzeBtn}`
-                        )}
-                      </button>
+                      isQueued ? (
+                        <button
+                          type="button"
+                          onClick={() => handleCancelQueuedRow(row.rowKey)}
+                          className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100"
+                        >
+                          ⏳ {fmt(lib.autoAnalyzeQueuedBadge, { pos: queueIdx + 1 })} · ✕
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy || isAnalyzing}
+                          onClick={() => handleOneClickAutoAnalyze(row)}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold text-white disabled:cursor-wait ${
+                            isAnalyzing
+                              ? 'bg-sky-600'
+                              : isFailed
+                                ? 'bg-rose-600 hover:bg-rose-700'
+                                : 'bg-emerald-600 hover:bg-emerald-700'
+                          }`}
+                        >
+                          {isAnalyzing ? (
+                            <>
+                              <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                              <span>
+                                {elapsedSec !== null
+                                  ? `${lib.autoAnalyzingBtn} ${elapsedSec}s`
+                                  : lib.autoAnalyzingBtn}
+                              </span>
+                            </>
+                          ) : isFailed ? (
+                            `↻ ${lib.autoAnalyzeRetryBtn}`
+                          ) : (
+                            `⚡ ${lib.autoAnalyzeBtn}`
+                          )}
+                        </button>
+                      )
                     ) : (
                       <button
                         type="button"
