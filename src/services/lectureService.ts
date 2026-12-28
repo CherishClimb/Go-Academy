@@ -14,11 +14,11 @@ import {
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import {
-  normalizeTaughtLevel,
+  normalizeLegacyLevel,
+  PUZZLE_LEVELS,
   PUZZLE_STAGES,
-  TAUGHT_LEVELS,
 } from '../lib/puzzleTags';
-import type { PuzzleStage, TaughtLevel } from '../types/puzzle';
+import type { PuzzleLevel, PuzzleStage } from '../types/puzzle';
 
 export interface LectureFeaturedGameRef {
   /** Firestore doc ID in originalGames/{gameKey} */
@@ -34,7 +34,7 @@ export interface LectureFeaturedGameRef {
 export interface LectureDoc {
   id: string;
   title: string;
-  level: TaughtLevel;
+  level: PuzzleLevel;
   stage?: PuzzleStage;
   /** Guojuan IGS-style curriculum module/group (e.g. "Opening Principles", "Life & Death"). */
   moduleName: string;
@@ -62,7 +62,7 @@ export interface LectureDoc {
 
 export interface CreateLectureInput {
   title: string;
-  level: TaughtLevel;
+  level: PuzzleLevel;
   stage?: PuzzleStage;
   moduleName: string;
   unitId?: string | null;
@@ -80,7 +80,7 @@ export interface CreateLectureInput {
 
 export interface UpdateLectureInput {
   title?: string;
-  level?: TaughtLevel;
+  level?: PuzzleLevel;
   stage?: PuzzleStage | null;
   moduleName?: string;
   unitId?: string | null;
@@ -134,7 +134,7 @@ function parseFeaturedGames(raw: unknown): LectureFeaturedGameRef[] {
 }
 
 function mapLectureDoc(id: string, data: Record<string, unknown>): LectureDoc {
-  const level: TaughtLevel = normalizeTaughtLevel(data.level) ?? 'beginner';
+  const level: PuzzleLevel = normalizeLegacyLevel(data.level) ?? 'beginner';
 
   const stage: PuzzleStage | undefined =
     typeof data.stage === 'string' &&
@@ -187,7 +187,7 @@ function mapLectureDoc(id: string, data: Record<string, unknown>): LectureDoc {
  * Students automatically query published == true; teachers/admins see all lectures.
  */
 export async function listLectures(options?: {
-  level?: TaughtLevel;
+  level?: PuzzleLevel;
   onlyPublished?: boolean;
 }): Promise<LectureDoc[]> {
   const firestore = requireDb();
@@ -203,8 +203,8 @@ export async function listLectures(options?: {
   }
 
   const snap = await getDocs(q);
-  const levelOrder = new Map<TaughtLevel, number>(
-    TAUGHT_LEVELS.map((lvl, idx) => [lvl, idx])
+  const levelOrder = new Map<PuzzleLevel, number>(
+    PUZZLE_LEVELS.map((lvl, idx) => [lvl, idx])
   );
 
   return snap.docs

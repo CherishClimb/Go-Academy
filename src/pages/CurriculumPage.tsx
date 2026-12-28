@@ -42,7 +42,6 @@ import {
   PUZZLE_SOURCE_CATEGORIES,
   PUZZLE_STAGES,
   PUZZLE_TOPICS,
-  TAUGHT_LEVELS,
 } from '../lib/puzzleTags';
 import { parseSgf, type ParsedSgf } from '../lib/sgf';
 import {
@@ -108,7 +107,6 @@ import type {
   PuzzleLevel,
   PuzzleSourceCategory,
   PuzzleStage,
-  TaughtLevel,
 } from '../types/puzzle';
 
 type MainTab = 'lectures' | 'pool' | 'studies' | 'matrix';
@@ -356,7 +354,7 @@ function LecturesView({
   onJumpToPool: (initialLevel?: PuzzleLevel) => void;
 }) {
   const { t } = useI18n();
-  const [levelFilter, setLevelFilter] = useState<'all' | TaughtLevel>('all');
+  const [levelFilter, setLevelFilter] = useState<'all' | PuzzleLevel>('all');
   const [kindFilter, setKindFilter] = useState<'all' | 'templates' | 'custom'>(
     'all'
   );
@@ -376,7 +374,7 @@ function LecturesView({
 
   // Create lecture form (restricted to 5 taught Academy tiers)
   const [title, setTitle] = useState('');
-  const [level, setLevel] = useState<TaughtLevel>('beginner');
+  const [level, setLevel] = useState<PuzzleLevel>('beginner');
   const [moduleName, setModuleName] = useState('Opening Principles / 布局原则');
   const [stage, setStage] = useState<PuzzleStage | ''>('');
   const [order, setOrder] = useState(1);
@@ -423,7 +421,7 @@ function LecturesView({
       return true;
     });
 
-    const byLevel = new Map<TaughtLevel, Map<string, LectureDoc[]>>();
+    const byLevel = new Map<PuzzleLevel, Map<string, LectureDoc[]>>();
     for (const lec of filtered) {
       let modMap = byLevel.get(lec.level);
       if (!modMap) {
@@ -603,10 +601,10 @@ function LecturesView({
               </label>
               <select
                 value={level}
-                onChange={(e) => setLevel(e.target.value as TaughtLevel)}
+                onChange={(e) => setLevel(e.target.value as PuzzleLevel)}
                 className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
               >
-                {TAUGHT_LEVELS.map((lvl) => (
+                {PUZZLE_LEVELS.map((lvl) => (
                   <option key={lvl} value={lvl}>
                     {t.common.puzzleLevels[lvl]}
                   </option>
@@ -884,7 +882,7 @@ function LecturesView({
           >
             {t.curriculum.lectures.allLevels}
           </button>
-          {TAUGHT_LEVELS.map((lvl) => (
+          {PUZZLE_LEVELS.map((lvl) => (
             <button
               key={lvl}
               type="button"
@@ -919,7 +917,7 @@ function LecturesView({
         </div>
       ) : (
         <div className="space-y-6">
-          {TAUGHT_LEVELS.filter((lvl) => groupedByLevel.has(lvl)).map((lvl) => {
+          {PUZZLE_LEVELS.filter((lvl) => groupedByLevel.has(lvl)).map((lvl) => {
             const modMap = groupedByLevel.get(lvl)!;
             return (
               <div
