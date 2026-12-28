@@ -177,6 +177,20 @@ export function normalizeDraftPuzzle(value: unknown, path = 'puzzle'): AuthorDra
   if (gameDate !== undefined && gameDate.trim()) {
     puzzle.gameDate = gameDate.trim();
   }
+  if (draft.curriculumUnitIds !== undefined && draft.curriculumUnitIds !== null) {
+    if (
+      !Array.isArray(draft.curriculumUnitIds) ||
+      !draft.curriculumUnitIds.every((uid) => typeof uid === 'string')
+    ) {
+      throw new Error(
+        `${path}.curriculumUnitIds: expected an array of curriculum unit ID strings`
+      );
+    }
+    const cleanUnits = Array.from(
+      new Set(draft.curriculumUnitIds.map((uid) => uid.trim()).filter(Boolean))
+    );
+    if (cleanUnits.length > 0) puzzle.curriculumUnitIds = cleanUnits;
+  }
   if (draft.sourceGame !== undefined) puzzle.sourceGame = requiredText(draft.sourceGame, `${path}.sourceGame`);
   if (draft.moveNumber !== undefined) {
     if (!Number.isSafeInteger(draft.moveNumber) || (draft.moveNumber as number) < 1) {

@@ -60,6 +60,8 @@ export interface AuthorDraftPuzzle extends Partial<PuzzleTags>, Partial<Candidat
   gameEvent?: string;
   /** Optional game date or year (e.g. '2016-03-13'). */
   gameDate?: string;
+  /** Explicit 5x5 Curriculum Matrix unit IDs (e.g. ['intermediate-middle']) for rapid lecture assembly. */
+  curriculumUnitIds?: string[];
   /** Optional branching variation tree (teacher-authored or Colab KataGo expanded). */
   moves?: VariationMoveNode[];
   /** Optional teacher-selected local bounding box restricting KataGo allowMoves. */

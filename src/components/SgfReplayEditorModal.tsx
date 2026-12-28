@@ -1,14 +1,28 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AuthorGoBoard,
+  computeCropBounds,
   type BoardBranchMarker,
   type BoardPoint,
   type BoardStone,
 } from './AuthorGoBoard';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
-import type { GameMove } from '../lib/goEngine';
+import {
+  CURRICULUM_UNITS_CATALOG,
+  getCurriculumUnitTitle,
+  suggestCurriculumUnits,
+} from '../lib/curriculumTagMap';
+import type { BoardSize, GameMove } from '../lib/goEngine';
 import { replayPositionWithCaptures } from '../lib/goScoring';
+import {
+  getPuzzleLevels,
+  PUZZLE_LEVELS,
+  PUZZLE_STAGES,
+  PUZZLE_TOPICS,
+  stageForMove,
+} from '../lib/puzzleTags';
 import { parseSgf } from '../lib/sgf';
 import { playStoneClick } from '../lib/stoneSound';
 import { buildUnifiedMoveTree, nodeToGameMove } from '../lib/variationTree';
@@ -20,11 +34,19 @@ import {
   getMergedGameAnalysis,
   hideReplayKeyMoment,
   restoreHiddenReplayMoments,
+  saveGameAnalysis,
   updateGameMomentMeta,
   type GameKeyMoment,
   type KeyMomentKind,
 } from '../services/gameAnalysisService';
+import { savePuzzleToPool } from '../services/poolService';
 import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum';
+import type {
+  PuzzleLevel,
+  PuzzleSourceCategory,
+  PuzzleStage,
+  PuzzleTopic,
+} from '../types/puzzle';
 
 interface MomentBranchOption {
   label: string;
@@ -41,6 +63,17 @@ interface ActiveBranchState {
   outcome: 'right' | 'wrong' | 'unknown';
   moves: GameMove[];
   step: number;
+}
+
+interface MomentTagDraft {
+  includeInPool: boolean;
+  levels: PuzzleLevel[];
+  stage: PuzzleStage;
+  topics: PuzzleTopic[];
+  curriculumUnitIds: string[];
+  objective: string;
+  /** True once teacher explicitly changed tags on this moment (so bulk level copy won't overwrite it). */
+  touched: boolean;
 }
 
 function extractMainLineMoves(sgfText: string): {
@@ -144,17 +177,52 @@ function extractMomentBranches(
   return playedBranch ? [...letterBranches, playedBranch] : letterBranches;
 }
 
+function buildInitialDraftForMoment(
+  m: GameKeyMoment,
+  category: PuzzleSourceCategory,
+  defaultObjective: string
+): MomentTagDraft {
+  const existingLevels = getPuzzleLevels(m.puzzle);
+  const fallbackLevel: PuzzleLevel =
+    category === 'pro' ? '1d-3d' : category === 'teacher' ? '8k-4k' : '15k-9k';
+  const levels = existingLevels.length > 0 ? existingLevels : [fallbackLevel];
+  const stage: PuzzleStage = m.puzzle.stage ?? stageForMove(m.moveNumber);
+  const topics: PuzzleTopic[] =
+    Array.isArray(m.puzzle.topic) && m.puzzle.topic.length > 0
+      ? [...m.puzzle.topic]
+      : [];
+  const existingUnits =
+    Array.isArray(m.puzzle.curriculumUnitIds) &&
+    m.puzzle.curriculumUnitIds.length > 0
+      ? [...m.puzzle.curriculumUnitIds]
+      : suggestCurriculumUnits(levels, stage, topics)
+          .slice(0, 1)
+          .map((u) => u.id);
+
+  return {
+    includeInPool: true,
+    levels,
+    stage,
+    topics,
+    curriculumUnitIds: existingUnits,
+    objective: m.puzzle.objective?.trim() || defaultObjective,
+    touched: Boolean(m.savedPoolId),
+  };
+}
+
 export interface SgfReplayEditorModalProps {
   analysisId: string;
   classId: string;
   title: string;
   sourceFileName: string;
+  category: PuzzleSourceCategory;
   sgf: string;
   initialMoments: readonly GameKeyMoment[];
   initialHiddenMoves: readonly number[];
   actorUid: string;
+  /** Optional: focus right away on the first unsaved moment (when opened via "Tag to Pool"). */
+  initialFocusTagging?: boolean;
   onChanged: (nextMoments: GameKeyMoment[], nextHidden: number[]) => void;
-  onOpenQuickTag: () => void;
   onOpenInLiveClass?: () => void;
   onClose: () => void;
 }
@@ -164,18 +232,21 @@ export function SgfReplayEditorModal({
   classId,
   title,
   sourceFileName,
+  category,
   sgf,
   initialMoments,
   initialHiddenMoves,
   actorUid,
+  initialFocusTagging = false,
   onChanged,
-  onOpenQuickTag,
   onOpenInLiveClass,
   onClose,
 }: SgfReplayEditorModalProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const ls = t.classPage.liveStage;
   const ed = t.sgfLibrary.editor;
+  const qt = t.sgfLibrary.quickTag;
+  const defaultObjective = t.author.tagging.studio.objectivePresets.bestNext;
 
   const parsedGame = useMemo(() => {
     try {
@@ -191,157 +262,335 @@ export function SgfReplayEditorModal({
   const [hiddenMoves, setHiddenMoves] = useState<number[]>(() => [
     ...initialHiddenMoves,
   ]);
-  const [moveIndex, setMoveIndex] = useState<number>(() =>
-    initialMoments[0]
-      ? Math.min(initialMoments[0].moveNumber, parsedGame.moves.length)
-      : 0
-  );
+
+  const firstFocusMove = useMemo(() => {
+    if (initialFocusTagging) {
+      const unsaved = initialMoments.find((m) => !m.savedPoolId);
+      if (unsaved) return unsaved.moveNumber;
+    }
+    return initialMoments[0]?.moveNumber ?? 0;
+  }, [initialMoments, initialFocusTagging]);
+
+  const [moveIndex, setMoveIndex] = useState<number>(firstFocusMove);
+  const [refMoveIndex, setRefMoveIndex] = useState<number>(firstFocusMove);
+  const [showRefBoard, setShowRefBoard] = useState<boolean>(true);
+  const [localZoom, setLocalZoom] = useState<boolean>(false);
+  const [showAllUnits, setShowAllUnits] = useState<boolean>(false);
+
   const [activeBranch, setActiveBranch] = useState<ActiveBranchState | null>(
     null
   );
   const [trialMoves, setTrialMoves] = useState<ClassroomTrialMove[]>([]);
   const [stoneMode, setStoneMode] = useState<'auto' | 'B' | 'W'>('auto');
+
+  const [draftsByMove, setDraftsByMove] = useState<
+    Record<number, MomentTagDraft>
+  >(() => {
+    const map: Record<number, MomentTagDraft> = {};
+    for (const m of initialMoments) {
+      map[m.moveNumber] = buildInitialDraftForMoment(
+        m,
+        category,
+        defaultObjective
+      );
+    }
+    return map;
+  });
+
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Sync any freshly added moments into draftsByMove without overwriting existing edits
+  useEffect(() => {
+    setDraftsByMove((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const m of moments) {
+        if (!next[m.moveNumber]) {
+          next[m.moveNumber] = buildInitialDraftForMoment(
+            m,
+            category,
+            defaultObjective
+          );
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [moments, category, defaultObjective]);
+
+  // Refresh merged moments (explicit + pool-linked) on open
+  useEffect(() => {
+    let cancelled = false;
+    getMergedGameAnalysis(analysisId, sourceFileName)
+      .then((fresh) => {
+        if (cancelled) return;
+        setMoments(fresh);
+        if (fresh.length > 0 && moveIndex === 0) {
+          const target = initialFocusTagging
+            ? fresh.find((m) => !m.savedPoolId)?.moveNumber ??
+              fresh[0].moveNumber
+            : fresh[0].moveNumber;
+          setMoveIndex(target);
+          setRefMoveIndex(target);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [analysisId, sourceFileName]);
 
   const currentMoment = useMemo(
     () => moments.find((m) => m.moveNumber === moveIndex) ?? null,
     [moments, moveIndex]
   );
 
+  const currentMomentIdx = useMemo(
+    () => moments.findIndex((m) => m.moveNumber === moveIndex),
+    [moments, moveIndex]
+  );
+
+  const currentDraft: MomentTagDraft | null = currentMoment
+    ? draftsByMove[currentMoment.moveNumber] ??
+      buildInitialDraftForMoment(currentMoment, category, defaultObjective)
+    : null;
+
+  const playedPointAtCurrentMove = useMemo<BoardPoint | null>(() => {
+    if (moveIndex < 1) return null;
+    const mv = parsedGame.moves[moveIndex - 1];
+    if (!mv || mv.type !== 'play') return null;
+    return { x: mv.x, y: mv.y };
+  }, [parsedGame.moves, moveIndex]);
+
   const currentBranches = useMemo<MomentBranchOption[]>(() => {
     const target = activeBranch?.moment ?? currentMoment;
     if (!target) return [];
     const mv = parsedGame.moves[target.moveNumber - 1];
-    const playedPt: BoardPoint | null =
-      mv && mv.type === 'play' ? { x: mv.x, y: mv.y } : null;
+    const playedPt =
+      mv && mv.type === 'play' ? { x: mv.x, y: mv.y } : playedPointAtCurrentMove;
     return extractMomentBranches(target.puzzle, playedPt, target.kind);
-  }, [activeBranch, currentMoment, parsedGame.moves]);
+  }, [activeBranch, currentMoment, parsedGame.moves, playedPointAtCurrentMove]);
 
-  // Base board position (either main game at moveIndex or active variation at activeBranch.step)
-  const baseBoard = useMemo<{
-    boardSize: number;
-    stones: BoardStone[];
-    toPlay: StoneColor;
-    lastMove: BoardPoint | null;
-  }>(() => {
+  // Left Board: Main Game OR Active Variation Branch
+  const baseBoard = useMemo(() => {
     if (activeBranch) {
+      const m = activeBranch.moment;
       const snap = replayVariationToStep(
-        activeBranch.moment.puzzle.boardSize,
-        activeBranch.moment.puzzle.stones,
-        activeBranch.moment.puzzle.toPlay,
+        m.puzzle.boardSize,
+        m.puzzle.stones,
+        m.puzzle.toPlay,
         activeBranch.moves,
         activeBranch.step
       );
       return {
-        boardSize: activeBranch.moment.puzzle.boardSize,
+        boardSize: m.puzzle.boardSize,
         stones: snap.stones,
-        toPlay: snap.toPlay,
         lastMove: snap.lastMove,
+        toPlay: snap.toPlay,
       };
     }
-    const clamped = Math.max(0, Math.min(moveIndex, parsedGame.moves.length));
-    const slice = parsedGame.moves.slice(0, clamped);
-    const replayed = replayPositionWithCaptures(
-      parsedGame.boardSize as 9 | 13 | 19,
-      slice,
+
+    const pos = replayPositionWithCaptures(
+      parsedGame.boardSize as BoardSize,
+      parsedGame.moves.slice(0, moveIndex),
       parsedGame.handicap
     );
     const stones: BoardStone[] = [];
     for (let y = 0; y < parsedGame.boardSize; y += 1) {
       for (let x = 0; x < parsedGame.boardSize; x += 1) {
-        const c = replayed.board[y]?.[x];
-        if (c === 'B' || c === 'W') stones.push({ x, y, color: c });
+        const c = pos.board[y][x];
+        if (c) stones.push({ x, y, color: c });
       }
     }
-    const latest = slice[slice.length - 1];
+    const lastMv = moveIndex > 0 ? parsedGame.moves[moveIndex - 1] : null;
     const lastMove =
-      latest && latest.type === 'play' ? { x: latest.x, y: latest.y } : null;
+      lastMv && lastMv.type === 'play' ? { x: lastMv.x, y: lastMv.y } : null;
+    const toPlay: StoneColor =
+      lastMv?.color === 'B'
+        ? 'W'
+        : lastMv?.color === 'W'
+          ? 'B'
+          : parsedGame.handicap >= 2
+            ? 'W'
+            : 'B';
     return {
       boardSize: parsedGame.boardSize,
       stones,
-      toPlay: replayed.toPlay,
       lastMove,
+      toPlay,
     };
-  }, [activeBranch, moveIndex, parsedGame]);
+  }, [activeBranch, parsedGame, moveIndex]);
 
   const renderedBoard = useMemo(() => {
-    const res = computeBoardWithTrialMoves(
+    if (trialMoves.length === 0) {
+      return { stones: baseBoard.stones, lastMove: baseBoard.lastMove };
+    }
+    return computeBoardWithTrialMoves(
       baseBoard.boardSize,
       baseBoard.stones,
       trialMoves
     );
-    return {
-      stones: res.stones,
-      lastMove: res.lastMove ?? baseBoard.lastMove,
-    };
   }, [baseBoard, trialMoves]);
 
-  const nextAutoColor: StoneColor = useMemo(() => {
-    if (trialMoves.length === 0) return baseBoard.toPlay;
-    return trialMoves[trialMoves.length - 1].color === 'B' ? 'W' : 'B';
-  }, [trialMoves, baseBoard.toPlay]);
+  // Center Board: Original Real-Game Reference Position (independent stepper!)
+  const refBoard = useMemo(() => {
+    const clamped = Math.max(0, Math.min(parsedGame.moves.length, refMoveIndex));
+    const pos = replayPositionWithCaptures(
+      parsedGame.boardSize as BoardSize,
+      parsedGame.moves.slice(0, clamped),
+      parsedGame.handicap
+    );
+    const stones: BoardStone[] = [];
+    for (let y = 0; y < parsedGame.boardSize; y += 1) {
+      for (let x = 0; x < parsedGame.boardSize; x += 1) {
+        const c = pos.board[y][x];
+        if (c) stones.push({ x, y, color: c });
+      }
+    }
+    const lastMv = clamped > 0 ? parsedGame.moves[clamped - 1] : null;
+    const lastMove =
+      lastMv && lastMv.type === 'play' ? { x: lastMv.x, y: lastMv.y } : null;
+    return {
+      boardSize: parsedGame.boardSize,
+      stones,
+      lastMove,
+      moveNum: clamped,
+    };
+  }, [parsedGame, refMoveIndex]);
 
-  const effectivePlayColor: StoneColor =
-    stoneMode === 'auto' ? nextAutoColor : stoneMode;
+  // Optional Local Zoom crop around current moment's stones + candidate moves
+  const activeCropBounds = useMemo(() => {
+    if (!localZoom || baseBoard.boardSize <= 9 || !currentMoment) return null;
+    const pts: BoardPoint[] = [];
+    for (const b of currentBranches) pts.push({ x: b.x, y: b.y });
+    if (playedPointAtCurrentMove) pts.push(playedPointAtCurrentMove);
+    if (pts.length === 0) return null;
+    return computeCropBounds(baseBoard.boardSize, pts, 4);
+  }, [localZoom, baseBoard.boardSize, currentMoment, currentBranches, playedPointAtCurrentMove]);
+
+  const effectivePlayColor = useMemo<StoneColor>(() => {
+    if (stoneMode === 'B' || stoneMode === 'W') return stoneMode;
+    if (trialMoves.length > 0) {
+      return trialMoves[trialMoves.length - 1].color === 'B' ? 'W' : 'B';
+    }
+    return baseBoard.toPlay;
+  }, [stoneMode, trialMoves, baseBoard.toPlay]);
 
   const boardBranchMarkers = useMemo<BoardBranchMarker[]>(() => {
-    if (activeBranch || !currentMoment || trialMoves.length > 0) return [];
-    return currentBranches.map((b) => ({
-      x: b.x,
-      y: b.y,
-      label: b.label,
-      outcome: b.outcome,
-    }));
-  }, [activeBranch, currentMoment, trialMoves.length, currentBranches]);
+    if (activeBranch || !currentMoment) return [];
+    const out: BoardBranchMarker[] = [];
+    for (const b of currentBranches) {
+      out.push({
+        x: b.x,
+        y: b.y,
+        label: b.isPlayedMove ? '' : b.label,
+        outcome: b.outcome,
+      });
+    }
+    return out;
+  }, [activeBranch, currentMoment, currentBranches]);
 
   const stepMainLine = useCallback(
-    (next: number) => {
-      const clamped = Math.max(0, Math.min(next, parsedGame.moves.length));
-      setMoveIndex(clamped);
+    (nextIdx: number, syncRef = false) => {
+      const clamped = Math.max(0, Math.min(parsedGame.moves.length, nextIdx));
       setActiveBranch(null);
       setTrialMoves([]);
+      setMoveIndex(clamped);
+      if (syncRef) {
+        setRefMoveIndex(clamped);
+      }
     },
     [parsedGame.moves.length]
   );
 
-  const stepBranch = useCallback((nextStep: number) => {
-    setActiveBranch((prev) => {
-      if (!prev) return null;
-      const clamped = Math.max(0, Math.min(nextStep, prev.moves.length));
-      return { ...prev, step: clamped };
-    });
-    setTrialMoves([]);
-  }, []);
-
-  const enterBranch = useCallback(
-    (moment: GameKeyMoment, opt: MomentBranchOption) => {
-      setActiveBranch({
-        moment,
-        label:
-          opt.label ||
-          (moment.kind === 'brilliant'
-            ? ls.replay.brilliantLabel
-            : ls.replay.mistakeLabel),
-        outcome: opt.outcome,
-        moves: opt.moves,
-        step: Math.min(1, opt.moves.length),
-      });
-      setTrialMoves([]);
+  const selectMomentMove = useCallback(
+    (moveNum: number) => {
+      stepMainLine(moveNum, true);
+      setNotice(null);
     },
-    [ls.replay.brilliantLabel, ls.replay.mistakeLabel]
+    [stepMainLine]
   );
 
-  // Keyboard navigation (← / → / Esc)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement
-      ) {
+  const enterBranch = useCallback(
+    (moment: GameKeyMoment, branch: MomentBranchOption) => {
+      setTrialMoves([]);
+      setActiveBranch({
+        moment,
+        label: branch.label,
+        outcome: branch.outcome,
+        moves: branch.moves,
+        step: Math.min(1, branch.moves.length),
+      });
+      playStoneClick();
+    },
+    []
+  );
+
+  const stepBranch = useCallback((nextStep: number) => {
+    setTrialMoves([]);
+    setActiveBranch((prev) => {
+      if (!prev) return null;
+      const clamped = Math.max(0, Math.min(prev.moves.length, nextStep));
+      return { ...prev, step: clamped };
+    });
+  }, []);
+
+  const handlePointClick = useCallback(
+    (x: number, y: number, button: 'left' | 'right') => {
+      if (button === 'right') {
+        setTrialMoves((prev) => prev.slice(0, -1));
         return;
       }
-      if (e.key === 'ArrowLeft') {
+      if (!activeBranch && currentMoment) {
+        const hit = currentBranches.find(
+          (b) => b.x === x && b.y === y && Boolean(b.label)
+        );
+        if (hit) {
+          enterBranch(currentMoment, hit);
+          return;
+        }
+      }
+      if (renderedBoard.stones.some((s) => s.x === x && s.y === y)) {
+        return;
+      }
+      setTrialMoves((prev) => [
+        ...prev,
+        {
+          x,
+          y,
+          color: effectivePlayColor,
+          byUid: actorUid,
+          byName: 'Teacher',
+        },
+      ]);
+      playStoneClick();
+    },
+    [
+      activeBranch,
+      currentMoment,
+      currentBranches,
+      enterBranch,
+      renderedBoard.stones,
+      effectivePlayColor,
+      actorUid,
+    ]
+  );
+
+  // Keyboard navigation (← / → steps active branch or main line; Esc exits branch)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'Escape') {
+        if (activeBranch) {
+          setActiveBranch(null);
+          setTrialMoves([]);
+        } else {
+          onClose();
+        }
+      } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         if (activeBranch) stepBranch(activeBranch.step - 1);
         else stepMainLine(moveIndex - 1);
@@ -349,54 +598,201 @@ export function SgfReplayEditorModal({
         e.preventDefault();
         if (activeBranch) stepBranch(activeBranch.step + 1);
         else stepMainLine(moveIndex + 1);
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        if (activeBranch) {
-          setActiveBranch(null);
-          setTrialMoves([]);
-        } else {
-          onClose();
-        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeBranch, moveIndex, stepBranch, stepMainLine, onClose]);
+  }, [activeBranch, moveIndex, onClose, stepBranch, stepMainLine]);
 
-  const handlePointClick = (x: number, y: number, button: 'left' | 'right') => {
-    if (button === 'right') {
-      setTrialMoves((prev) => prev.slice(0, -1));
-      return;
-    }
-
-    // 1) Clicking a green/red A/B/C marker (or played move with stored refutation)
-    if (!activeBranch && currentMoment && trialMoves.length === 0) {
-      const hit = currentBranches.find(
-        (b) => b.x === x && b.y === y && b.moves.length > 0
-      );
-      if (hit) {
-        playStoneClick();
-        enterBranch(currentMoment, hit);
-        return;
-      }
-    }
-
-    // 2) Free-play Black/White stones anywhere empty
-    if (renderedBoard.stones.some((s) => s.x === x && s.y === y)) return;
-    playStoneClick();
-    setTrialMoves((prev) => [
-      ...prev,
-      {
-        x,
-        y,
-        color: effectivePlayColor,
-        byUid: actorUid,
-        byName: '',
-      },
-    ]);
+  // Per-moment tag updater
+  const patchCurrentDraft = (
+    updater: (prev: MomentTagDraft) => MomentTagDraft
+  ) => {
+    if (!currentMoment) return;
+    const moveNum = currentMoment.moveNumber;
+    setDraftsByMove((prev) => {
+      const base =
+        prev[moveNum] ??
+        buildInitialDraftForMoment(currentMoment, category, defaultObjective);
+      return {
+        ...prev,
+        [moveNum]: updater(base),
+      };
+    });
   };
 
-  // Hide a key moment from THIS game's replay ONLY (never deletes or modifies problemPool!)
+  const handleToggleDraftLevel = (lvl: PuzzleLevel) => {
+    patchCurrentDraft((d) => {
+      const nextLevels = d.levels.includes(lvl)
+        ? d.levels.length > 1
+          ? d.levels.filter((x) => x !== lvl)
+          : d.levels
+        : [...d.levels, lvl];
+      const suggested = suggestCurriculumUnits(nextLevels, d.stage, d.topics);
+      const validIds = new Set(suggested.map((u) => u.id));
+      const kept = d.curriculumUnitIds.filter((id) => validIds.has(id));
+      const nextUnits =
+        kept.length > 0
+          ? kept
+          : suggested.slice(0, 1).map((u) => u.id);
+      return {
+        ...d,
+        levels: nextLevels,
+        curriculumUnitIds: nextUnits,
+        touched: true,
+      };
+    });
+  };
+
+  const handleSetDraftStage = (nextStage: PuzzleStage) => {
+    patchCurrentDraft((d) => {
+      const suggested = suggestCurriculumUnits(d.levels, nextStage, d.topics);
+      const nextUnits =
+        d.curriculumUnitIds.length > 0
+          ? d.curriculumUnitIds
+          : suggested.slice(0, 1).map((u) => u.id);
+      return {
+        ...d,
+        stage: nextStage,
+        curriculumUnitIds: nextUnits,
+        touched: true,
+      };
+    });
+  };
+
+  const handleToggleDraftTopic = (top: PuzzleTopic) => {
+    patchCurrentDraft((d) => {
+      const nextTopics = d.topics.includes(top)
+        ? d.topics.filter((x) => x !== top)
+        : [...d.topics, top];
+      const suggested = suggestCurriculumUnits(d.levels, d.stage, nextTopics);
+      const nextUnits =
+        d.curriculumUnitIds.length > 0
+          ? d.curriculumUnitIds
+          : suggested.slice(0, 1).map((u) => u.id);
+      return {
+        ...d,
+        topics: nextTopics,
+        curriculumUnitIds: nextUnits,
+        touched: true,
+      };
+    });
+  };
+
+  const handleToggleDraftUnit = (unitId: string) => {
+    patchCurrentDraft((d) => {
+      const exists = d.curriculumUnitIds.includes(unitId);
+      return {
+        ...d,
+        curriculumUnitIds: exists
+          ? d.curriculumUnitIds.filter((id) => id !== unitId)
+          : [...d.curriculumUnitIds, unitId],
+        touched: true,
+      };
+    });
+  };
+
+  const handleCopyLevelsToUntouched = () => {
+    if (!currentDraft) return;
+    setDraftsByMove((prev) => {
+      const next = { ...prev };
+      for (const m of moments) {
+        const existing =
+          next[m.moveNumber] ??
+          buildInitialDraftForMoment(m, category, defaultObjective);
+        if (!existing.touched) {
+          const suggested = suggestCurriculumUnits(
+            currentDraft.levels,
+            existing.stage,
+            existing.topics
+          );
+          next[m.moveNumber] = {
+            ...existing,
+            levels: [...currentDraft.levels],
+            curriculumUnitIds: suggested.slice(0, 1).map((u) => u.id),
+          };
+        }
+      }
+      return next;
+    });
+    setNotice(ed.copiedLevelsNotice);
+  };
+
+  // Capture current real-game move from the Reference Board as a new teacher key moment!
+  const handleCaptureFromRefBoard = async () => {
+    if (refMoveIndex < 1 || refMoveIndex > parsedGame.moves.length) return;
+    const existing = moments.find((m) => m.moveNumber === refMoveIndex);
+    if (existing) {
+      selectMomentMove(refMoveIndex);
+      return;
+    }
+    const mv = parsedGame.moves[refMoveIndex - 1];
+    if (!mv || mv.type !== 'play') return;
+
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const posBefore = replayPositionWithCaptures(
+        parsedGame.boardSize as BoardSize,
+        parsedGame.moves.slice(0, refMoveIndex - 1),
+        parsedGame.handicap
+      );
+      const stonesBefore: BoardStone[] = [];
+      for (let y = 0; y < parsedGame.boardSize; y += 1) {
+        for (let x = 0; x < parsedGame.boardSize; x += 1) {
+          const c = posBefore.board[y][x];
+          if (c) stonesBefore.push({ x, y, color: c });
+        }
+      }
+      const slug = analysisId.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 24);
+      const newMoment: GameKeyMoment = {
+        moveNumber: refMoveIndex,
+        kind: 'brilliant',
+        savedPoolId: null,
+        puzzle: {
+          id: `manual_${slug}_m${refMoveIndex}`,
+          kind: 'puzzle',
+          title: `第 ${refMoveIndex} 手 · 老师精选`,
+          objective: defaultObjective,
+          boardSize: parsedGame.boardSize,
+          toPlay: mv.color,
+          stones: stonesBefore,
+          rightMoves: [{ x: mv.x, y: mv.y }],
+          wrongMoves: [],
+          moveNumber: refMoveIndex,
+          sourceGame: sourceFileName || title,
+          sourceCategory: category,
+          stage: stageForMove(refMoveIndex),
+          topic: [],
+          aiHighlight: ['妙手'],
+          status: 'ready',
+        },
+      };
+      const nextMoments = [...moments, newMoment].sort(
+        (a, b) => a.moveNumber - b.moveNumber
+      );
+      const nextHidden = hiddenMoves.filter((n) => n !== refMoveIndex);
+      await saveGameAnalysis({
+        gameId: analysisId,
+        classId,
+        moments: nextMoments,
+        hiddenMoveNumbers: nextHidden,
+        actorUid,
+      });
+      setMoments(nextMoments);
+      setHiddenMoves(nextHidden);
+      onChanged(nextMoments, nextHidden);
+      selectMomentMove(refMoveIndex);
+      setNotice(fmt(ed.capturedMoveNotice, { num: refMoveIndex }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Hide a single key moment from THIS game's replay ONLY (NEVER touches problemPool!)
   const handleHideMoment = async (moveNumber: number) => {
     setBusy(true);
     setError(null);
@@ -409,14 +805,18 @@ export function SgfReplayEditorModal({
         moveNumber,
         actorUid,
       });
-      const nextMoments = moments.filter((m) => m.moveNumber !== moveNumber);
+      const remaining = moments.filter((m) => m.moveNumber !== moveNumber);
       setHiddenMoves(nextHidden);
-      setMoments(nextMoments);
+      setMoments(remaining);
       if (activeBranch?.moment.moveNumber === moveNumber) {
         setActiveBranch(null);
-        setTrialMoves([]);
       }
-      onChanged(nextMoments, nextHidden);
+      if (moveIndex === moveNumber) {
+        const fallback = remaining[0]?.moveNumber ?? 0;
+        setMoveIndex(fallback);
+        setRefMoveIndex(fallback);
+      }
+      onChanged(remaining, nextHidden);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -434,10 +834,10 @@ export function SgfReplayEditorModal({
         moments,
         actorUid,
       });
-      const restored = await getMergedGameAnalysis(analysisId, sourceFileName);
+      const fresh = await getMergedGameAnalysis(analysisId, sourceFileName);
       setHiddenMoves([]);
-      setMoments(restored);
-      onChanged(restored, []);
+      setMoments(fresh);
+      onChanged(fresh, []);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -470,38 +870,236 @@ export function SgfReplayEditorModal({
     }
   };
 
+  // Save a list of moments (single moment OR all checked moments) to problemPool with each moment's OWN tags!
+  const saveMomentsToPool = async (
+    targetList: readonly GameKeyMoment[],
+    advanceNext = false
+  ) => {
+    if (targetList.length === 0) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const slug = analysisId.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 24);
+      const savedByMove = new Map<
+        number,
+        { poolId: string; draft: MomentTagDraft }
+      >();
+
+      for (const m of targetList) {
+        const draft =
+          draftsByMove[m.moveNumber] ??
+          buildInitialDraftForMoment(m, category, defaultObjective);
+        const kindLabel =
+          m.kind === 'brilliant'
+            ? ls.replay.brilliantLabel
+            : ls.replay.mistakeLabel;
+        const docPayload: AuthorDraftPuzzle = {
+          ...m.puzzle,
+          id: m.savedPoolId || `${category}_${slug}_m${m.moveNumber}`,
+          title:
+            m.puzzle.title?.trim() ||
+            fmt(ls.replay.bannerTitle, { num: m.moveNumber, kind: kindLabel }),
+          objective: draft.objective.trim() || defaultObjective,
+          sourceGame: sourceFileName || m.puzzle.sourceGame,
+          moveNumber: m.moveNumber,
+          sourceCategory: category,
+          level: draft.levels[0] ?? '15k-9k',
+          levels: [...draft.levels],
+          stage: draft.stage,
+          topic: [...draft.topics],
+          curriculumUnitIds:
+            draft.curriculumUnitIds.length > 0
+              ? [...draft.curriculumUnitIds]
+              : undefined,
+          aiHighlight: [m.kind === 'brilliant' ? '妙手' : '恶手'],
+          status: 'ready',
+        };
+        const poolId = await savePuzzleToPool(docPayload, actorUid);
+        savedByMove.set(m.moveNumber, { poolId, draft });
+      }
+
+      const updatedMoments = moments.map((m) => {
+        const saved = savedByMove.get(m.moveNumber);
+        if (!saved) return m;
+        return {
+          ...m,
+          savedPoolId: saved.poolId,
+          puzzle: {
+            ...m.puzzle,
+            objective: saved.draft.objective.trim() || defaultObjective,
+            level: saved.draft.levels[0] ?? '15k-9k',
+            levels: [...saved.draft.levels],
+            stage: saved.draft.stage,
+            topic: [...saved.draft.topics],
+            curriculumUnitIds:
+              saved.draft.curriculumUnitIds.length > 0
+                ? [...saved.draft.curriculumUnitIds]
+                : undefined,
+            sourceCategory: category,
+          },
+        };
+      });
+
+      await saveGameAnalysis({
+        gameId: analysisId,
+        classId,
+        moments: updatedMoments,
+        hiddenMoveNumbers: hiddenMoves,
+        actorUid,
+      });
+
+      setMoments(updatedMoments);
+      onChanged(updatedMoments, hiddenMoves);
+      setNotice(fmt(qt.savedNotice, { count: targetList.length }));
+
+      if (advanceNext && currentMomentIdx >= 0 && currentMomentIdx < updatedMoments.length - 1) {
+        const nextM = updatedMoments[currentMomentIdx + 1];
+        if (nextM) selectMomentMove(nextM.moveNumber);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const checkedMoments = useMemo(
+    () =>
+      moments.filter((m) => {
+        const d = draftsByMove[m.moveNumber];
+        return d ? d.includeInPool : true;
+      }),
+    [moments, draftsByMove]
+  );
+
+  const recommendedUnits = useMemo(() => {
+    if (!currentDraft) return [];
+    return suggestCurriculumUnits(
+      currentDraft.levels,
+      currentDraft.stage,
+      currentDraft.topics
+    );
+  }, [currentDraft]);
+
+  const displayedUnits = useMemo(() => {
+    if (showAllUnits) return [...CURRICULUM_UNITS_CATALOG];
+    const map = new Map(recommendedUnits.map((u) => [u.id, u]));
+    // Always keep any explicitly checked unit visible even if filters changed
+    for (const uid of currentDraft?.curriculumUnitIds ?? []) {
+      const found = CURRICULUM_UNITS_CATALOG.find((u) => u.id === uid);
+      if (found) map.set(found.id, found);
+    }
+    return Array.from(map.values());
+  }, [showAllUnits, recommendedUnits, currentDraft?.curriculumUnitIds]);
+
+  const poolLink = `/curriculum?tab=pool&q=${encodeURIComponent(
+    sourceFileName || title
+  )}`;
+
+  const refDelta = currentMoment ? refMoveIndex - currentMoment.moveNumber : 0;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-3 sm:p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/70 p-2"
       onClick={onClose}
     >
       <div
-        className="flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+        className="flex h-[96vh] w-[98vw] max-w-[1720px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Top Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 px-5 py-3">
-          <div className="min-w-0">
-            <h2 className="truncate text-base font-extrabold text-stone-900">
+        {/* Compact Top Bar: Game Title + Key Moments Switcher Strip + Controls */}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-stone-50/80 px-4 py-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h2 className="max-w-[260px] truncate text-sm font-extrabold text-stone-900">
               🔍 {title}
             </h2>
-            <p className="text-[11px] text-stone-500">{ed.subtitle}</p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
+
+            {/* Key Moments Quick Switcher right in the top bar (saves vertical space for bigger boards!) */}
             {moments.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {moments.map((m) => {
+                  const active = moveIndex === m.moveNumber;
+                  const draft = draftsByMove[m.moveNumber];
+                  const kindShort =
+                    m.kind === 'brilliant'
+                      ? ls.replay.brilliantLabel
+                      : ls.replay.mistakeLabel;
+                  return (
+                    <button
+                      key={m.moveNumber}
+                      type="button"
+                      onClick={() => selectMomentMove(m.moveNumber)}
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+                        active
+                          ? 'bg-stone-900 text-white shadow-2xs'
+                          : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-2 w-2 rounded-full ${
+                          m.kind === 'brilliant'
+                            ? 'bg-emerald-500'
+                            : 'bg-rose-500'
+                        }`}
+                      />
+                      <span>#{m.moveNumber}</span>
+                      <span className="hidden sm:inline opacity-80">
+                        {kindShort}
+                      </span>
+                      {m.savedPoolId ? (
+                        <span
+                          className={
+                            active ? 'text-emerald-300' : 'text-emerald-600'
+                          }
+                        >
+                          ✓
+                        </span>
+                      ) : draft?.touched ? (
+                        <span
+                          className={
+                            active ? 'text-amber-300' : 'text-amber-500'
+                          }
+                        >
+                          ●
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {hiddenMoves.length > 0 && (
               <button
                 type="button"
-                onClick={onOpenQuickTag}
-                className="cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
+                disabled={busy}
+                onClick={() => void handleRestoreHidden()}
+                className="cursor-pointer rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-900 hover:bg-amber-100"
               >
-                🏷️ {ed.openQuickTagBtn} ({moments.length})
+                ↩ {fmt(ed.hiddenShortBadge, { count: hiddenMoves.length })} ·{' '}
+                {ed.restoreHiddenBtn}
               </button>
             )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowRefBoard((v) => !v)}
+              className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-bold transition ${
+                showRefBoard
+                  ? 'border border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100'
+                  : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              📖 {showRefBoard ? ed.hideRefBoardBtn : ed.showRefBoardBtn}
+            </button>
             {onOpenInLiveClass && (
               <button
                 type="button"
                 onClick={onOpenInLiveClass}
-                className="cursor-pointer rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700"
+                className="cursor-pointer rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-amber-700"
               >
                 🎓 {t.sgfLibrary.reviewInClassBtn}
               </button>
@@ -509,92 +1107,111 @@ export function SgfReplayEditorModal({
             <button
               type="button"
               onClick={onClose}
-              className="cursor-pointer rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100"
             >
               {t.common.close}
             </button>
           </div>
         </div>
 
-        {error && (
-          <div className="border-b border-rose-200 bg-rose-50 px-5 py-2 text-xs text-rose-800">
-            {error}
+        {(error || notice) && (
+          <div className="shrink-0">
+            {error && (
+              <div className="border-b border-rose-200 bg-rose-50 px-4 py-1.5 text-xs font-medium text-rose-800">
+                ⚠ {error}
+              </div>
+            )}
+            {notice && (
+              <div className="flex items-center justify-between border-b border-emerald-200 bg-emerald-50 px-4 py-1.5 text-xs font-semibold text-emerald-900">
+                <span>✓ {notice}</span>
+                <div className="flex items-center gap-3">
+                  <Link
+                    to={poolLink}
+                    onClick={onClose}
+                    className="font-bold text-emerald-800 underline"
+                  >
+                    {qt.openFullPoolBtn} →
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => setNotice(null)}
+                    className="cursor-pointer text-emerald-700"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Main 2-Column Body */}
-        <div className="grid flex-1 gap-4 overflow-y-auto p-4 lg:grid-cols-[minmax(0,1fr)_320px]">
-          {/* LEFT: Stepper + Big Board + Free Stone Bar */}
-          <div className="space-y-3">
-            {/* Unified Stepper Bar (Main Game OR Clicked Variation A/B/C) */}
-            <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50 p-3">
+        {/* Main 3-Column Widescreen Body (Fits ENTIRE screen cleanly with LARGE unclipped boards!) */}
+        <div
+          className={`grid min-h-0 flex-1 gap-2.5 overflow-y-auto p-2.5 lg:overflow-hidden ${
+            showRefBoard
+              ? 'grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_315px] xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_345px]'
+              : 'grid-cols-1 lg:grid-cols-[minmax(0,1fr)_350px]'
+          }`}
+        >
+          {/* COLUMN 1 (LEFT): Key Moment Variations Study Board */}
+          <div className="flex min-h-0 flex-col justify-between gap-1.5 rounded-xl border border-stone-200 bg-white p-2.5">
+            {/* Compact Variation / Stepper Bar */}
+            <div className="shrink-0 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
               {activeBranch ? (
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`rounded-full px-2.5 py-0.5 text-xs font-extrabold text-white ${
-                        activeBranch.outcome === 'right'
-                          ? 'bg-emerald-600'
-                          : activeBranch.outcome === 'wrong'
-                            ? 'bg-rose-600'
-                            : 'bg-stone-700'
-                      }`}
-                    >
-                      {fmt(ls.replay.variationChipLabel, {
-                        label: activeBranch.label,
-                      })}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => stepBranch(0)}
-                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                    >
-                      |◀
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => stepBranch(activeBranch.step - 1)}
-                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                    >
-                      ◀
-                    </button>
-                    <input
-                      type="range"
-                      min={0}
-                      max={activeBranch.moves.length}
-                      value={activeBranch.step}
-                      onChange={(e) => stepBranch(Number(e.target.value))}
-                      className="min-w-[120px] flex-1 accent-emerald-600"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => stepBranch(activeBranch.step + 1)}
-                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                    >
-                      ▶
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => stepBranch(activeBranch.moves.length)}
-                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                    >
-                      ▶|
-                    </button>
-                    <span className="font-mono text-xs font-semibold text-stone-600">
-                      {activeBranch.step}/{activeBranch.moves.length}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveBranch(null);
-                        setTrialMoves([]);
-                      }}
-                      className="ml-auto cursor-pointer rounded-lg bg-stone-900 px-3 py-1 text-xs font-bold text-white hover:bg-stone-800"
-                    >
-                      ↩ {ls.replay.returnToMainShort}
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/80 pt-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-extrabold text-white ${
+                      activeBranch.outcome === 'right'
+                        ? 'bg-emerald-600'
+                        : activeBranch.outcome === 'wrong'
+                          ? 'bg-rose-600'
+                          : 'bg-stone-700'
+                    }`}
+                  >
+                    {fmt(ls.replay.variationChipLabel, {
+                      label: activeBranch.label,
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => stepBranch(0)}
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                  >
+                    |◀
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stepBranch(activeBranch.step - 1)}
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                  >
+                    ◀
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={activeBranch.moves.length}
+                    value={activeBranch.step}
+                    onChange={(e) => stepBranch(Number(e.target.value))}
+                    className="min-w-[70px] flex-1 accent-emerald-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => stepBranch(activeBranch.step + 1)}
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                  >
+                    ▶
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stepBranch(activeBranch.moves.length)}
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                  >
+                    ▶|
+                  </button>
+                  <span className="font-mono text-[11px] font-semibold text-stone-600">
+                    {activeBranch.step}/{activeBranch.moves.length}
+                  </span>
+                  <div className="flex items-center gap-1">
                     {currentBranches
                       .filter((b) => Boolean(b.label))
                       .map((b) => (
@@ -602,44 +1219,54 @@ export function SgfReplayEditorModal({
                           key={b.label}
                           type="button"
                           onClick={() => enterBranch(activeBranch.moment, b)}
-                          className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                          className={`cursor-pointer rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
                             activeBranch.label === b.label
                               ? b.outcome === 'right'
                                 ? 'bg-emerald-600 text-white'
                                 : 'bg-rose-600 text-white'
                               : b.outcome === 'right'
-                                ? 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                                : 'border border-rose-300 bg-rose-50 text-rose-900 hover:bg-rose-100'
+                                ? 'border border-emerald-300 bg-emerald-50 text-emerald-900'
+                                : 'border border-rose-300 bg-rose-50 text-rose-900'
                           }`}
                         >
                           {b.label}
                         </button>
                       ))}
-                    <span className="text-[11px] text-stone-500">
-                      {ls.replay.freeContinueHint}
-                    </span>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveBranch(null);
+                      setTrialMoves([]);
+                    }}
+                    className="ml-auto cursor-pointer rounded-md bg-stone-900 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-stone-800"
+                  >
+                    ↩ {ls.replay.returnToMainShort}
+                  </button>
                 </div>
               ) : (
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded bg-stone-900 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                    {ed.variationBoardBadge}
+                  </span>
                   <button
                     type="button"
                     onClick={() => stepMainLine(0)}
-                    className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
                   >
                     |◀
                   </button>
                   <button
                     type="button"
                     onClick={() => stepMainLine(moveIndex - 5)}
-                    className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
                   >
                     -5
                   </button>
                   <button
                     type="button"
                     onClick={() => stepMainLine(moveIndex - 1)}
-                    className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
                   >
                     ◀
                   </button>
@@ -649,63 +1276,63 @@ export function SgfReplayEditorModal({
                     max={parsedGame.moves.length}
                     value={moveIndex}
                     onChange={(e) => stepMainLine(Number(e.target.value))}
-                    className="min-w-[120px] flex-1 accent-stone-900"
+                    className="min-w-[70px] flex-1 accent-stone-900"
                   />
                   <button
                     type="button"
                     onClick={() => stepMainLine(moveIndex + 1)}
-                    className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
                   >
                     ▶
                   </button>
                   <button
                     type="button"
                     onClick={() => stepMainLine(moveIndex + 5)}
-                    className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
                   >
                     +5
                   </button>
                   <button
                     type="button"
                     onClick={() => stepMainLine(parsedGame.moves.length)}
-                    className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
                   >
                     ▶|
                   </button>
-                  <span className="font-mono text-xs font-semibold text-stone-600">
+                  <span className="font-mono text-[11px] font-semibold text-stone-600">
                     #{moveIndex}/{parsedGame.moves.length}
                   </span>
                 </div>
               )}
             </div>
 
-            {/* Big Clean Board */}
-            <div className="mx-auto max-w-[580px]">
-              <AuthorGoBoard
-                boardSize={baseBoard.boardSize}
-                stones={renderedBoard.stones}
-                lastMove={renderedBoard.lastMove}
-                branchMarkers={boardBranchMarkers}
-                interactive
-                activeTool="play"
-                playColor={effectivePlayColor}
-                onPointAction={handlePointClick}
-                ariaLabel={title}
-              />
+            {/* Viewport-Fitted BIG Square Board (NEVER clipped!) */}
+            <div className="flex min-h-0 flex-1 items-center justify-center">
+              <div className="mx-auto w-full max-w-[min(100%,calc(96vh-195px))]">
+                <AuthorGoBoard
+                  boardSize={baseBoard.boardSize}
+                  stones={renderedBoard.stones}
+                  lastMove={renderedBoard.lastMove}
+                  cropBounds={activeCropBounds}
+                  branchMarkers={boardBranchMarkers}
+                  interactive
+                  activeTool="play"
+                  playColor={effectivePlayColor}
+                  onPointAction={handlePointClick}
+                  ariaLabel={title}
+                />
+              </div>
             </div>
 
-            {/* Free-play Black/White Stone Controls */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] font-semibold text-stone-500">
-                  {ls.teacherStoneToolLabel}:
-                </span>
+            {/* Compact Free-Play Stone Controls */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-stone-100 pt-1.5">
+              <div className="flex flex-wrap items-center gap-1">
                 {(['auto', 'B', 'W'] as const).map((mode) => (
                   <button
                     key={mode}
                     type="button"
                     onClick={() => setStoneMode(mode)}
-                    className={`cursor-pointer rounded-md px-2 py-1 text-xs font-semibold ${
+                    className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-semibold ${
                       stoneMode === mode
                         ? 'bg-stone-900 text-white'
                         : 'border border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
@@ -722,7 +1349,7 @@ export function SgfReplayEditorModal({
                   type="button"
                   disabled={trialMoves.length === 0}
                   onClick={() => setTrialMoves((prev) => prev.slice(0, -1))}
-                  className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+                  className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
                 >
                   ↩ {ls.undoMove}
                 </button>
@@ -730,116 +1357,430 @@ export function SgfReplayEditorModal({
                   type="button"
                   disabled={trialMoves.length === 0}
                   onClick={() => setTrialMoves([])}
-                  className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
+                  className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
                 >
                   ↺ {ls.resetBoardBtn}
                 </button>
+                {currentMoment && baseBoard.boardSize > 9 && (
+                  <button
+                    type="button"
+                    onClick={() => setLocalZoom((z) => !z)}
+                    className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                      localZoom
+                        ? 'bg-indigo-600 text-white'
+                        : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                    }`}
+                  >
+                    {localZoom ? ls.fullBoardBtn : ls.localZoomBtn}
+                  </button>
+                )}
               </div>
-              {currentMoment && !activeBranch && currentBranches.some((b) => Boolean(b.label)) && (
-                <span className="text-[11px] font-semibold text-emerald-700">
-                  {ls.replay.clickBoardMarkerHint}
-                </span>
-              )}
+              {currentMoment &&
+                !activeBranch &&
+                currentBranches.some((b) => Boolean(b.label)) && (
+                  <span className="text-[10px] font-semibold text-emerald-700">
+                    {ls.replay.clickBoardMarkerHint}
+                  </span>
+                )}
             </div>
           </div>
 
-          {/* RIGHT: Key Moments Curator (Hide/Delete unwanted moments without affecting Problem Pool!) */}
-          <aside className="flex flex-col space-y-3 rounded-2xl border border-stone-200 bg-stone-50/70 p-4">
-            <div>
-              <h3 className="text-sm font-bold text-stone-900">
-                {fmt(ls.replay.keyMomentsCount, { count: moments.length })}
-              </h3>
-              <p className="mt-0.5 text-[11px] leading-relaxed text-stone-500">
-                {ed.poolSafeNotice}
-              </p>
-            </div>
-
-            {moments.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-stone-300 bg-white p-4 text-xs text-stone-500">
-                {ed.noMomentsInReplay}
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {moments.map((m) => {
-                  const isSelected = moveIndex === m.moveNumber;
-                  const kindLabel =
-                    m.kind === 'brilliant'
-                      ? ls.replay.brilliantLabel
-                      : ls.replay.mistakeLabel;
-                  return (
-                    <div
-                      key={m.moveNumber}
-                      className={`rounded-xl border p-2.5 transition ${
-                        isSelected
-                          ? 'border-stone-900 bg-white shadow-xs'
-                          : 'border-stone-200 bg-white hover:border-stone-300'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <button
-                          type="button"
-                          onClick={() => stepMainLine(m.moveNumber)}
-                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
-                        >
-                          <span className="font-mono text-xs font-extrabold text-stone-900">
-                            #{m.moveNumber}
-                          </span>
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                              m.kind === 'brilliant'
-                                ? 'bg-emerald-100 text-emerald-900'
-                                : 'bg-rose-100 text-rose-800'
-                            }`}
-                          >
-                            {kindLabel}
-                          </span>
-                          {m.savedPoolId && (
-                            <span className="rounded-full bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
-                              ✓ {ed.inPoolBadge}
-                            </span>
-                          )}
-                        </button>
-
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            title={ls.replay.toggleKindTitle}
-                            onClick={() => void handleToggleKind(m.moveNumber)}
-                            className="cursor-pointer rounded border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600 hover:bg-stone-100"
-                          >
-                            ⇄
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            title={ed.removeFromReplayTitle}
-                            onClick={() => void handleHideMoment(m.moveNumber)}
-                            className="cursor-pointer rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-40"
-                          >
-                            ✕ {ed.hideMomentBtn}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {hiddenMoves.length > 0 && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
-                <span>
-                  {fmt(ed.hiddenCountLabel, { count: hiddenMoves.length })}
+          {/* COLUMN 2 (CENTER, default ON): Original Real-Game Comparison Board */}
+          {showRefBoard && (
+            <div className="flex min-h-0 flex-col justify-between gap-1.5 rounded-xl border border-amber-200/80 bg-amber-50/30 p-2.5">
+              {/* Compact Reference Stepper Bar */}
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 rounded-lg border border-amber-200 bg-white px-2.5 py-1.5">
+                <span className="rounded bg-amber-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  📖 {ed.refBoardBadge}
                 </span>
                 <button
                   type="button"
-                  disabled={busy}
-                  onClick={() => void handleRestoreHidden()}
-                  className="cursor-pointer font-bold text-amber-950 underline hover:text-amber-700 disabled:opacity-40"
+                  onClick={() => setRefMoveIndex(0)}
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
                 >
-                  ↩ {ed.restoreHiddenBtn}
+                  |◀
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setRefMoveIndex((n) => Math.max(0, n - 5))}
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                >
+                  -5
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRefMoveIndex((n) => Math.max(0, n - 1))}
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                >
+                  ◀
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={parsedGame.moves.length}
+                  value={refMoveIndex}
+                  onChange={(e) => setRefMoveIndex(Number(e.target.value))}
+                  className="min-w-[60px] flex-1 accent-amber-600"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRefMoveIndex((n) =>
+                      Math.min(parsedGame.moves.length, n + 1)
+                    )
+                  }
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                >
+                  ▶
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRefMoveIndex((n) =>
+                      Math.min(parsedGame.moves.length, n + 5)
+                    )
+                  }
+                  className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                >
+                  +5
+                </button>
+                <span className="font-mono text-[11px] font-semibold text-amber-900">
+                  #{refBoard.moveNum}/{parsedGame.moves.length}
+                </span>
+              </div>
+
+              {/* Matched-Size BIG Square Reference Board */}
+              <div className="flex min-h-0 flex-1 items-center justify-center">
+                <div className="mx-auto w-full max-w-[min(100%,calc(96vh-195px))]">
+                  <AuthorGoBoard
+                    boardSize={refBoard.boardSize}
+                    stones={refBoard.stones}
+                    lastMove={refBoard.lastMove}
+                    interactive={false}
+                    ariaLabel={`${title} Reference`}
+                  />
+                </div>
+              </div>
+
+              {/* Reference Board Context & Capture Action */}
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-amber-200/60 pt-1.5">
+                <span className="text-[11px] font-medium text-amber-950/80">
+                  {currentMoment
+                    ? refDelta === 0
+                      ? fmt(ed.refSyncedHint, { num: currentMoment.moveNumber })
+                      : fmt(ed.refOffsetHint, {
+                          num: refBoard.moveNum,
+                          delta:
+                            refDelta > 0 ? `+${refDelta}` : String(refDelta),
+                        })
+                    : ed.refBrowseHint}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {currentMoment && refDelta !== 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setRefMoveIndex(currentMoment.moveNumber)}
+                      className="cursor-pointer rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-50"
+                    >
+                      🎯 {ed.syncRefToMomentBtn}
+                    </button>
+                  )}
+                  {refMoveIndex >= 1 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleCaptureFromRefBoard()}
+                      className="cursor-pointer rounded-md bg-amber-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-40"
+                    >
+                      ➕ {fmt(ed.captureMoveBtn, { num: refMoveIndex })}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* COLUMN 3 (RIGHT): Independent Per-Puzzle Tagging & Classroom Curation Panel */}
+          <aside className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-stone-200 bg-stone-50/90">
+            {currentMoment && currentDraft ? (
+              <>
+                <div className="flex-1 space-y-3 overflow-y-auto p-3">
+                  {/* Per-Question Header & Classroom Hide Controls */}
+                  <div className="rounded-xl border border-stone-200 bg-white p-2.5 shadow-2xs">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-sm font-extrabold text-stone-900">
+                          #{currentMoment.moveNumber}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            currentMoment.kind === 'brilliant'
+                              ? 'bg-emerald-100 text-emerald-900'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          {currentMoment.kind === 'brilliant'
+                            ? ls.replay.brilliantLabel
+                            : ls.replay.mistakeLabel}
+                        </span>
+                        {currentMoment.savedPoolId && (
+                          <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                            ✓ {ed.inPoolBadge}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          title={ls.replay.toggleKindTitle}
+                          onClick={() =>
+                            void handleToggleKind(currentMoment.moveNumber)
+                          }
+                          className="cursor-pointer rounded border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600 hover:bg-stone-100"
+                        >
+                          ⇄
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          title={ed.removeFromReplayTitle}
+                          onClick={() =>
+                            void handleHideMoment(currentMoment.moveNumber)
+                          }
+                          className="cursor-pointer rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-40"
+                        >
+                          ⊘ {ed.hideMomentBtn}
+                        </button>
+                      </div>
+                    </div>
+
+                    <label className="mt-2 flex cursor-pointer items-center gap-2 border-t border-stone-100 pt-2 text-xs font-semibold text-stone-800">
+                      <input
+                        type="checkbox"
+                        checked={currentDraft.includeInPool}
+                        onChange={(e) =>
+                          patchCurrentDraft((d) => ({
+                            ...d,
+                            includeInPool: e.target.checked,
+                          }))
+                        }
+                        className="h-3.5 w-3.5 accent-emerald-600"
+                      />
+                      <span>{ed.includeThisInPoolLabel}</span>
+                    </label>
+                  </div>
+
+                  {/* 1. Per-Question Difficulty / Levels (Multi-Select) */}
+                  <div className="space-y-1.5 rounded-xl border border-stone-200 bg-white p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold text-stone-700">
+                        {qt.levelsLabel}
+                      </p>
+                      {moments.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={handleCopyLevelsToUntouched}
+                          className="cursor-pointer text-[10px] font-semibold text-indigo-700 hover:underline"
+                        >
+                          {ed.copyLevelsToUntouchedBtn}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {PUZZLE_LEVELS.map((lvl) => {
+                        const active = currentDraft.levels.includes(lvl);
+                        return (
+                          <button
+                            key={lvl}
+                            type="button"
+                            onClick={() => handleToggleDraftLevel(lvl)}
+                            className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                              active
+                                ? 'bg-stone-900 text-white'
+                                : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                            }`}
+                          >
+                            {lvl}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 2. Per-Question Stage (Single Select) */}
+                  <div className="space-y-1.5 rounded-xl border border-stone-200 bg-white p-2.5">
+                    <p className="text-[11px] font-bold text-stone-700">
+                      {qt.stageLabel}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {PUZZLE_STAGES.map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => handleSetDraftStage(st)}
+                          className={`cursor-pointer rounded-full px-3 py-0.5 text-[11px] font-bold transition ${
+                            currentDraft.stage === st
+                              ? 'bg-amber-600 text-white'
+                              : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 3. Per-Question Existing Topics (Multi-Select, unchanged 8 topics) */}
+                  <div className="space-y-1.5 rounded-xl border border-stone-200 bg-white p-2.5">
+                    <p className="text-[11px] font-bold text-stone-700">
+                      {qt.topicsLabel}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {PUZZLE_TOPICS.map((top) => {
+                        const active = currentDraft.topics.includes(top);
+                        return (
+                          <button
+                            key={top}
+                            type="button"
+                            onClick={() => handleToggleDraftTopic(top)}
+                            className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                              active
+                                ? 'bg-emerald-600 text-white'
+                                : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                            }`}
+                          >
+                            {top}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 4. Linked 5x5 Curriculum Matrix Units (Auto-suggested for Rapid Lecture Assembly!) */}
+                  <div className="space-y-1.5 rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold text-indigo-950">
+                        🗂️ {ed.curriculumUnitsLabel}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllUnits((v) => !v)}
+                        className="cursor-pointer text-[10px] font-semibold text-indigo-700 hover:underline"
+                      >
+                        {showAllUnits
+                          ? ed.showSuggestedUnitsBtn
+                          : ed.showAllUnitsBtn}
+                      </button>
+                    </div>
+                    {displayedUnits.length === 0 ? (
+                      <p className="text-[10px] text-indigo-800/70">
+                        {ed.noSuggestedUnitsHint}
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        {displayedUnits.map((u) => {
+                          const active = currentDraft.curriculumUnitIds.includes(
+                            u.id
+                          );
+                          return (
+                            <button
+                              key={u.id}
+                              type="button"
+                              onClick={() => handleToggleDraftUnit(u.id)}
+                              className={`cursor-pointer rounded-lg px-2 py-1 text-left text-[10px] font-bold transition ${
+                                active
+                                  ? 'bg-indigo-600 text-white shadow-2xs'
+                                  : 'border border-indigo-200 bg-white text-indigo-950 hover:bg-indigo-50'
+                              }`}
+                            >
+                              {active ? '✓ ' : '+ '}
+                              {u.levelTag} · {getCurriculumUnitTitle(u, locale)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 5. Per-Question Objective */}
+                  <div className="space-y-1 rounded-xl border border-stone-200 bg-white p-2.5">
+                    <p className="text-[11px] font-bold text-stone-700">
+                      {qt.objectiveLabel}
+                    </p>
+                    <input
+                      type="text"
+                      value={currentDraft.objective}
+                      onChange={(e) =>
+                        patchCurrentDraft((d) => ({
+                          ...d,
+                          objective: e.target.value,
+                          touched: true,
+                        }))
+                      }
+                      className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs text-stone-800"
+                    />
+                  </div>
+                </div>
+
+                {/* Sticky Bottom Action Footer inside Right Column */}
+                <div className="shrink-0 space-y-1.5 border-t border-stone-200 bg-white p-2.5">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={currentMomentIdx <= 0}
+                      onClick={() => {
+                        const prevM = moments[currentMomentIdx - 1];
+                        if (prevM) selectMomentMove(prevM.moveNumber);
+                      }}
+                      className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+                    >
+                      ◀ {ed.prevMomentBtn}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void saveMomentsToPool([currentMoment], true)
+                      }
+                      className="flex-1 cursor-pointer rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40"
+                    >
+                      {currentMomentIdx < moments.length - 1
+                        ? `${ed.saveOneAndNextBtn} ▶`
+                        : `✓ ${ed.saveOneBtn}`}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy || checkedMoments.length === 0}
+                    onClick={() => void saveMomentsToPool(checkedMoments, false)}
+                    className="w-full cursor-pointer rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-40"
+                  >
+                    {busy
+                      ? t.common.loading
+                      : fmt(qt.saveBtn, { count: checkedMoments.length })}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center p-5 text-center">
+                <p className="text-2xl">🎯</p>
+                <p className="mt-2 text-xs font-bold text-stone-700">
+                  {moments.length === 0
+                    ? ed.noMomentsInReplay
+                    : ed.selectMomentToTagHint}
+                </p>
+                {moments.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => selectMomentMove(moments[0].moveNumber)}
+                    className="mt-3 cursor-pointer rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
+                  >
+                    {fmt(ed.jumpToFirstMomentBtn, {
+                      num: moments[0].moveNumber,
+                    })}
+                  </button>
+                )}
               </div>
             )}
           </aside>

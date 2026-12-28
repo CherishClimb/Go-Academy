@@ -31,6 +31,11 @@ import {
 import { getNodePosition, type BoardNode, type GameMove } from '../lib/goEngine';
 import { parsePuzzlePack } from '../lib/packExport';
 import {
+  CURRICULUM_UNITS_CATALOG,
+  getCurriculumUnitTitle,
+  puzzleMatchesCurriculumUnit,
+} from '../lib/curriculumTagMap';
+import {
   AI_HIGHLIGHTS,
   getPuzzleLevels,
   PUZZLE_LEVELS,
@@ -2506,7 +2511,7 @@ function ProblemPoolView({
   initialSearch?: string;
   onRefreshLectures: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const isStudy = kind === 'study';
   const studyInputRef = useRef<HTMLInputElement | null>(null);
   const varInputRef = useRef<HTMLInputElement | null>(null);
@@ -2530,6 +2535,7 @@ function ProblemPoolView({
   const [playerFilter, setPlayerFilter] = useState<string>('all');
   const [assignmentFilter, setAssignmentFilter] = useState<string>('all');
   const [stageFilter, setStageFilter] = useState<'all' | PuzzleStage>('all');
+  const [unitFilter, setUnitFilter] = useState<string>('all');
   const [topicFilter, setTopicFilter] = useState<string>('all');
   const [highlightFilter, setHighlightFilter] = useState<'all' | AiHighlight>(
     'all'
@@ -2875,6 +2881,12 @@ function ProblemPoolView({
         return false;
       }
       if (
+        unitFilter !== 'all' &&
+        !puzzleMatchesCurriculumUnit(p, unitFilter)
+      ) {
+        return false;
+      }
+      if (
         highlightFilter !== 'all' &&
         !(p.aiHighlight ?? []).includes(highlightFilter)
       ) {
@@ -2897,6 +2909,7 @@ function ProblemPoolView({
     assignmentFilter,
     lecturesByPuzzleId,
     classesByPuzzleId,
+    unitFilter,
     topicFilter,
     highlightFilter,
     search,
@@ -3156,6 +3169,22 @@ function ProblemPoolView({
             </option>
           ))}
         </select>
+
+        {!isStudy && (
+          <select
+            aria-label={t.curriculum.matrixPanel.filterByUnitLabel}
+            value={unitFilter}
+            onChange={(e) => setUnitFilter(e.target.value)}
+            className="max-w-[230px] rounded-lg border border-indigo-200 bg-indigo-50/40 px-2.5 py-1.5 text-xs font-medium text-indigo-950"
+          >
+            <option value="all">{t.curriculum.matrixPanel.allUnitsFilter}</option>
+            {CURRICULUM_UNITS_CATALOG.map((u) => (
+              <option key={u.id} value={u.id}>
+                [{u.levelTag}] {getCurriculumUnitTitle(u, locale)}
+              </option>
+            ))}
+          </select>
+        )}
 
         <select
           aria-label={t.author.tagging.topicLabel}
@@ -4019,9 +4048,28 @@ function MatrixView({
   const [newIsTemplate, setNewIsTemplate] = useState(isAdmin);
   const [attachLectureId, setAttachLectureId] = useState('');
   const [launchClassId, setLaunchClassId] = useState('');
+  const [matrixPoolPuzzles, setMatrixPoolPuzzles] = useState<PoolPuzzleDoc[]>(
+    []
+  );
+  const [selectedPoolIdsForNewLesson, setSelectedPoolIdsForNewLesson] =
+    useState<Set<string>>(() => new Set());
   const [unitBusy, setUnitBusy] = useState(false);
   const [unitNotice, setUnitNotice] = useState<string | null>(null);
   const [unitError, setUnitError] = useState<string | null>(null);
+
+  // Spark-safe single on-demand fetch of pool puzzles so 5x5 matrix shows matched puzzle counts & enables 1-click lesson assembly
+  useEffect(() => {
+    if (!isStaff) return;
+    let cancelled = false;
+    queryProblemPool({ kind: 'puzzle', maxResults: 400 })
+      .then((items) => {
+        if (!cancelled) setMatrixPoolPuzzles(items);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isStaff]);
 
   useEffect(() => {
     if (!launchClassId && classes.length > 0) {
@@ -4191,9 +4239,38 @@ function MatrixView({
     setNewIgsUrl('');
     setNewIsTemplate(isAdmin);
     setAttachLectureId('');
+    setSelectedPoolIdsForNewLesson(new Set());
     setUnitNotice(null);
     setUnitError(null);
   };
+
+  const poolCountByUnitId = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!isStaff || matrixPoolPuzzles.length === 0) return map;
+    for (const u of CURRICULUM_UNITS_CATALOG) {
+      let c = 0;
+      for (const p of matrixPoolPuzzles) {
+        if (puzzleMatchesCurriculumUnit(p, u.id)) c += 1;
+      }
+      if (c > 0) map.set(u.id, c);
+    }
+    return map;
+  }, [isStaff, matrixPoolPuzzles]);
+
+  const selectedUnitMatchingPool = useMemo(() => {
+    if (!selectedUnit || !isStaff) return [];
+    return matrixPoolPuzzles.filter((p) =>
+      puzzleMatchesCurriculumUnit(p, selectedUnit.id)
+    );
+  }, [selectedUnit, isStaff, matrixPoolPuzzles]);
+
+  const usedPuzzleIdsInSelectedUnit = useMemo(() => {
+    const set = new Set<string>();
+    for (const lec of selectedUnitLectures) {
+      for (const pid of lec.puzzleIds) set.add(pid);
+    }
+    return set;
+  }, [selectedUnitLectures]);
 
   const handleCreateUnitLecture = async (e: FormEvent) => {
     e.preventDefault();
@@ -4204,6 +4281,7 @@ function MatrixView({
     try {
       const colInfo = colByNumber.get(selectedUnit.col);
       const nextOrder = selectedUnitLectures.length + 1;
+      const pickedIds = Array.from(selectedPoolIdsForNewLesson);
       await createLecture(
         {
           title: newTitle.trim(),
@@ -4211,6 +4289,7 @@ function MatrixView({
           stage: colInfo ? PILLAR_DEFAULT_STAGE[colInfo.pillar] : undefined,
           moduleName: selectedUnit.title,
           unitId: selectedUnit.id,
+          puzzleIds: pickedIds,
           order: nextOrder,
           teacherNotes: newNotes.trim(),
           igsHomeworkUrl: newIgsUrl.trim(),
@@ -4222,6 +4301,7 @@ function MatrixView({
       setNewTitle('');
       setNewNotes('');
       setNewIgsUrl('');
+      setSelectedPoolIdsForNewLesson(new Set());
       setUnitNotice(fmt(m.createdLessonNotice, { num: nextOrder }));
       onRefreshLectures();
     } catch (err) {
@@ -4511,9 +4591,19 @@ function MatrixView({
                           </p>
                         )}
                       </div>
-                      <span className="mt-2 text-[11px] font-semibold text-amber-700">
-                        {isStaff ? m.manageCellCta : t.curriculum.detailsCta}
-                      </span>
+                      <div className="mt-2 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-amber-700">
+                          {isStaff ? m.manageCellCta : t.curriculum.detailsCta}
+                        </span>
+                        {isStaff && (poolCountByUnitId.get(unit.id) ?? 0) > 0 && (
+                          <span className="rounded-full bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                            📚{' '}
+                            {fmt(m.matchedPoolBadge, {
+                              count: poolCountByUnitId.get(unit.id) ?? 0,
+                            })}
+                          </span>
+                        )}
+                      </div>
                     </button>
                   );
                 })}
@@ -4735,6 +4825,77 @@ function MatrixView({
                     placeholder={m.lessonTitlePlaceholder}
                     className="w-full rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs text-stone-900"
                   />
+
+                  {/* Rapid 1-Click Matched Pool Selector for This Curriculum Unit */}
+                  {selectedUnitMatchingPool.length > 0 && (
+                    <div className="space-y-1.5 rounded-lg border border-indigo-200 bg-white p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <p className="text-[11px] font-bold text-indigo-950">
+                          ⚡{' '}
+                          {fmt(m.unitMatchedPoolHeading, {
+                            count: selectedUnitMatchingPool.length,
+                            picked: selectedPoolIdsForNewLesson.size,
+                          })}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const unused = selectedUnitMatchingPool
+                              .filter((p) => !usedPuzzleIdsInSelectedUnit.has(p.id))
+                              .slice(0, 6);
+                            const list =
+                              unused.length > 0
+                                ? unused
+                                : selectedUnitMatchingPool.slice(0, 6);
+                            setSelectedPoolIdsForNewLesson(
+                              new Set(list.map((p) => p.id))
+                            );
+                          }}
+                          className="cursor-pointer rounded bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-800 hover:bg-indigo-100"
+                        >
+                          {m.autoPick6Btn}
+                        </button>
+                      </div>
+                      <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+                        {selectedUnitMatchingPool.map((p) => {
+                          const checked = selectedPoolIdsForNewLesson.has(p.id);
+                          const alreadyUsed = usedPuzzleIdsInSelectedUnit.has(
+                            p.id
+                          );
+                          return (
+                            <label
+                              key={p.id}
+                              className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1 text-[11px] ${
+                                checked
+                                  ? 'border-indigo-400 bg-indigo-50/70 font-semibold text-indigo-950'
+                                  : 'border-stone-200 bg-stone-50/50 text-stone-700 hover:bg-stone-100'
+                              }`}
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setSelectedPoolIdsForNewLesson((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(p.id)) next.delete(p.id);
+                                      else next.add(p.id);
+                                      return next;
+                                    })
+                                  }
+                                  className="h-3.5 w-3.5 accent-indigo-600"
+                                />
+                                <span className="truncate">{p.title}</span>
+                              </span>
+                              <span className="shrink-0 text-[10px] text-stone-400">
+                                {alreadyUsed ? m.usedInUnitBadge : p.stage ?? ''}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                   <textarea
                     rows={2}
                     value={newNotes}

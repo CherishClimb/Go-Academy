@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { QuickPoolTagModal } from '../components/QuickPoolTagModal';
 import { SgfReplayEditorModal } from '../components/SgfReplayEditorModal';
 import { auth } from '../config/firebase';
 import { useAuth } from '../context/AuthContext';
@@ -160,10 +159,12 @@ export function StudentSgfLibraryPage() {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const uploadSgfInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Standalone Replay Viewer/Editor, Quick Pool Tagging, Class Prep & Lecture Attach Modals
+  // Unified Dual-Board Replay & Per-Puzzle Tagging Workbench + Class Prep / Lecture Attach Modals
   const [lectures, setLectures] = useState<LectureDoc[]>([]);
-  const [editingRow, setEditingRow] = useState<UnifiedGameRow | null>(null);
-  const [taggingRow, setTaggingRow] = useState<UnifiedGameRow | null>(null);
+  const [workbenchTarget, setWorkbenchTarget] = useState<{
+    row: UnifiedGameRow;
+    focusTagging: boolean;
+  } | null>(null);
   const [classPrepAttachRow, setClassPrepAttachRow] =
     useState<UnifiedGameRow | null>(null);
   const [liveReplayPickRow, setLiveReplayPickRow] =
@@ -1389,14 +1390,24 @@ export function StudentSgfLibraryPage() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setEditingRow(lastAnalyzedSuccess.row)}
+              onClick={() =>
+                setWorkbenchTarget({
+                  row: lastAnalyzedSuccess.row,
+                  focusTagging: false,
+                })
+              }
               className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
             >
               🔍 {lib.viewEditReplayBtn}
             </button>
             <button
               type="button"
-              onClick={() => setTaggingRow(lastAnalyzedSuccess.row)}
+              onClick={() =>
+                setWorkbenchTarget({
+                  row: lastAnalyzedSuccess.row,
+                  focusTagging: true,
+                })
+              }
               className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
             >
               🏷️ {lib.quickTagPoolBtn}
@@ -1789,10 +1800,12 @@ export function StudentSgfLibraryPage() {
                       </select>
                     )}
 
-                    {/* Standalone View / Edit Replay (no classroom required, delete key moves without touching Pool!) */}
+                    {/* Unified Dual-Board Replay Research & Per-Puzzle Tagging Workbench */}
                     <button
                       type="button"
-                      onClick={() => setEditingRow(row)}
+                      onClick={() =>
+                        setWorkbenchTarget({ row, focusTagging: false })
+                      }
                       className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-bold text-stone-800 hover:bg-stone-100"
                     >
                       🔍 {momentsCount > 0 ? lib.viewEditReplayBtn : lib.viewBoardBtn}
@@ -1840,7 +1853,9 @@ export function StudentSgfLibraryPage() {
                     ) : (
                       <button
                         type="button"
-                        onClick={() => setTaggingRow(row)}
+                        onClick={() =>
+                          setWorkbenchTarget({ row, focusTagging: true })
+                        }
                         className="cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
                       >
                         🏷️ {lib.quickTagPoolBtn}
@@ -1937,33 +1952,37 @@ export function StudentSgfLibraryPage() {
         </div>
       )}
 
-      {/* Standalone View & Edit Replay Modal (no classroom needed!) */}
-      {editingRow && (
+      {/* Unified Dual-Board Replay Research & Per-Puzzle Tagging Workbench */}
+      {workbenchTarget && (
         <SgfReplayEditorModal
-          analysisId={editingRow.analysisId}
-          classId={editingRow.classId ?? ''}
-          title={getRowTitle(editingRow)}
-          sourceFileName={getRowSourceFileName(editingRow)}
-          sgf={getRowSgf(editingRow)}
-          initialMoments={analyses.get(editingRow.analysisId)?.moments ?? []}
+          analysisId={workbenchTarget.row.analysisId}
+          classId={workbenchTarget.row.classId ?? ''}
+          title={getRowTitle(workbenchTarget.row)}
+          sourceFileName={getRowSourceFileName(workbenchTarget.row)}
+          category={workbenchTarget.row.category}
+          sgf={getRowSgf(workbenchTarget.row)}
+          initialMoments={
+            analyses.get(workbenchTarget.row.analysisId)?.moments ?? []
+          }
           initialHiddenMoves={
-            analyses.get(editingRow.analysisId)?.hiddenMoveNumbers ?? []
+            analyses.get(workbenchTarget.row.analysisId)?.hiddenMoveNumbers ??
+            []
           }
           actorUid={profile.uid}
+          initialFocusTagging={workbenchTarget.focusTagging}
           onChanged={(nextMoments, nextHidden) =>
-            handleModalMomentsChanged(editingRow, nextMoments, nextHidden)
+            handleModalMomentsChanged(
+              workbenchTarget.row,
+              nextMoments,
+              nextHidden
+            )
           }
-          onOpenQuickTag={() => {
-            const target = editingRow;
-            setEditingRow(null);
-            setTaggingRow(target);
-          }}
           onOpenInLiveClass={() => {
-            const target = editingRow;
-            setEditingRow(null);
+            const target = workbenchTarget.row;
+            setWorkbenchTarget(null);
             handleOpenLiveReplay(target);
           }}
-          onClose={() => setEditingRow(null)}
+          onClose={() => setWorkbenchTarget(null)}
         />
       )}
 
@@ -2221,25 +2240,6 @@ export function StudentSgfLibraryPage() {
         </div>
       )}
 
-      {/* Quick Pool Tagging & Classification Modal */}
-      {taggingRow && (
-        <QuickPoolTagModal
-          analysisId={taggingRow.analysisId}
-          classId={taggingRow.classId ?? ''}
-          title={getRowTitle(taggingRow)}
-          sourceFileName={getRowSourceFileName(taggingRow)}
-          category={taggingRow.category}
-          moments={analyses.get(taggingRow.analysisId)?.moments ?? []}
-          hiddenMoves={
-            analyses.get(taggingRow.analysisId)?.hiddenMoveNumbers ?? []
-          }
-          actorUid={profile.uid}
-          onSaved={(updatedMoments) =>
-            handleModalMomentsChanged(taggingRow, updatedMoments)
-          }
-          onClose={() => setTaggingRow(null)}
-        />
-      )}
     </main>
   );
 }
