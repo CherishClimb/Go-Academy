@@ -391,7 +391,8 @@ export function resolveTreePath(
 /**
  * Sets a MultiGo-style grouped annotation on the node at `path`, automatically
  * deriving its `outcome` ('right' for positive annotations, 'wrong' for negative).
- * When marking a node 'right', upgrades ancestor nodes along the path to 'right'.
+ * Propagates outcomes upward so marking any leaf/deeper move automatically marks
+ * its branch and root move 'right' (if any right line exists) or 'wrong' (if all lines fail).
  */
 export function setTreeNodeAnnotation(
   roots: readonly VariationMoveNode[],
@@ -405,30 +406,61 @@ export function setTreeNodeAnnotation(
     ? outcomeForAnnotation(annotation)
     : undefined;
 
+  const chain: VariationMoveNode[] = [];
   let cursor = nextRoots;
   for (let d = 0; d < path.length; d += 1) {
     const idx = path[d];
     const node = cursor[idx];
     if (!node) break;
-    const isTarget = d === path.length - 1;
-    if (isTarget) {
-      if (annotation) {
-        node.annotation = annotation;
-        node.outcome = derivedOutcome;
-      } else {
-        delete node.annotation;
-        node.outcome = 'unknown';
-      }
-      if (comment !== undefined) {
-        const clean = comment.trim();
-        if (clean) node.comment = clean;
-        else delete node.comment;
-      }
-    } else if (derivedOutcome === 'right' && node.outcome !== 'right') {
-      node.outcome = 'right';
-    }
+    chain.push(node);
     cursor = node.children;
   }
+  if (chain.length === 0) return nextRoots;
+
+  const target = chain[chain.length - 1];
+  if (annotation) {
+    target.annotation = annotation;
+    target.outcome = derivedOutcome;
+  } else {
+    delete target.annotation;
+    target.outcome = 'unknown';
+  }
+  if (comment !== undefined) {
+    const clean = comment.trim();
+    if (clean) target.comment = clean;
+    else delete target.comment;
+  }
+
+  // Propagate outcome cleanly up the ancestor chain
+  for (let i = chain.length - 2; i >= 0; i -= 1) {
+    const ancestor = chain[i];
+    if (derivedOutcome === 'right') {
+      ancestor.outcome = 'right';
+    } else if (derivedOutcome === 'wrong') {
+      const hasRightChild = ancestor.children.some((c) => c.outcome === 'right');
+      const hasExplicitRightSelf =
+        ancestor.annotation !== undefined &&
+        outcomeForAnnotation(ancestor.annotation) === 'right';
+      if (!hasRightChild && !hasExplicitRightSelf) {
+        ancestor.outcome = 'wrong';
+      }
+    } else {
+      // Cleared annotation: recompute ancestor from explicit self or children
+      if (ancestor.annotation) {
+        ancestor.outcome = outcomeForAnnotation(ancestor.annotation);
+      } else if (ancestor.children.some((c) => c.outcome === 'right')) {
+        ancestor.outcome = 'right';
+      } else if (
+        ancestor.children.length > 0 &&
+        ancestor.children.every((c) => c.outcome === 'wrong')
+      ) {
+        ancestor.outcome = 'wrong';
+      } else {
+        ancestor.outcome = 'unknown';
+      }
+    }
+  }
+
   return nextRoots;
 }
 

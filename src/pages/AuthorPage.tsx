@@ -14,6 +14,7 @@ import {
   computeCropBounds,
   toGtpCoord,
   type BoardAnnotation,
+  type BoardBranchMarker,
   type BoardMoveNumber,
   type BoardPoint,
   type BoardStone,
@@ -579,11 +580,7 @@ export function AuthorPage() {
   );
 
   const authorBoardMoveNumbers = useMemo<BoardMoveNumber[]>(() => {
-    if (
-      leftBoardMode !== 'play' ||
-      authorMoveNumberMode === 'none' ||
-      playStep === 0
-    ) {
+    if (authorMoveNumberMode === 'none' || playStep === 0) {
       return [];
     }
     const minNum =
@@ -602,7 +599,30 @@ export function AuthorPage() {
       }
     }
     return out;
-  }, [leftBoardMode, authorMoveNumberMode, playStep, playSequence, playSnapshot.stones]);
+  }, [authorMoveNumberMode, playStep, playSequence, playSnapshot.stones]);
+
+  // Direct child branch markers (A, B, C...) on the board for the active tree node
+  const authorChildBranchMarkers = useMemo<BoardBranchMarker[]>(() => {
+    const resolved = resolveTreePath(unifiedTreeRoots, activeTreePath);
+    const markers: BoardBranchMarker[] = [];
+    const seen = new Set<string>();
+    resolved.children.forEach((child) => {
+      if (child.pass || child.x === undefined || child.y === undefined) return;
+      const key = `${child.x},${child.y}`;
+      if (seen.has(key)) return;
+      if (playSnapshot.stones.some((s) => s.x === child.x && s.y === child.y)) {
+        return;
+      }
+      seen.add(key);
+      markers.push({
+        x: child.x,
+        y: child.y,
+        label: String.fromCharCode(65 + markers.length),
+        outcome: child.outcome ?? 'unknown',
+      });
+    });
+    return markers;
+  }, [unifiedTreeRoots, activeTreePath, playSnapshot.stones]);
 
   // Match an uploaded original SGF to the current puzzle's sourceGame
   // (never fall back to an unrelated game's SGF when switching puzzles)
@@ -1117,7 +1137,20 @@ export function AuthorPage() {
       return;
     }
     const resolved = resolveTreePath(unifiedTreeRoots, path);
-    setPlaySequence(resolved.moves);
+    const fullMoves: GameMove[] = [...resolved.moves];
+    let cur = resolved.node;
+    let guard = 0;
+    while (cur && cur.children.length > 0 && guard < 80) {
+      guard += 1;
+      const next = cur.children[0];
+      fullMoves.push(
+        next.pass || next.x === undefined || next.y === undefined
+          ? { type: 'pass', color: next.color }
+          : { type: 'play', color: next.color, x: next.x, y: next.y }
+      );
+      cur = next;
+    }
+    setPlaySequence(fullMoves);
     setPlayStep(resolved.moves.length);
     const gtpKey = resolved.moves.map((m) => moveToGtp(m, boardSize)).join('|');
     const matched = variationBranches.find(
@@ -1551,6 +1584,107 @@ export function AuthorPage() {
     });
   }
 
+  function handleFreezeCurrentBoardAsSetup() {
+    if (playStep === 0) return;
+    const nextStones = playSnapshot.stones.map((s) => ({ ...s }));
+    const nextToPlay = playSnapshot.toPlay;
+    setStones(nextStones);
+    setToPlay(nextToPlay);
+    setVariationMoves([]);
+    setRightMoves([]);
+    setWrongMoves([]);
+    setPlaySequence([]);
+    setPlayStep(0);
+    setActiveVariationId(null);
+    setActiveBranchId(null);
+    setPlayError(null);
+    syncFieldsToActiveDraft({
+      stones: nextStones,
+      toPlay: nextToPlay,
+      rightMoves: [],
+      wrongMoves: [],
+      clearMoves: true,
+    });
+    setStatusMessage('📌 已将当前盘面锁定为初始题面（第0手），现在可直接摆正解/错解变化树！');
+  }
+
+  function playLiveMoveIntoTree(
+    x: number,
+    y: number,
+    moveColor: StoneColor,
+    forcedAnnotation?: MoveAnnotationTag
+  ) {
+    const prefix = playSequence.slice(0, playStep);
+
+    // If an identical child move already exists at this position in the tree, step into it!
+    const existingResolved = resolveTreePath(unifiedTreeRoots, activeTreePath);
+    const matchingChildIdx = existingResolved.children.findIndex(
+      (c) => !c.pass && c.x === x && c.y === y && c.color === moveColor
+    );
+
+    const nextMove: GameMove = {
+      type: 'play',
+      color: moveColor,
+      x,
+      y,
+    };
+    const candidateSeq = [...prefix, nextMove];
+    const check = replayVariationToStep(
+      boardSize,
+      stones,
+      toPlay,
+      candidateSeq,
+      candidateSeq.length
+    );
+    if (check.error) {
+      setPlayError(check.error);
+      return;
+    }
+
+    let nextTree: VariationMoveNode[];
+    if (matchingChildIdx >= 0) {
+      const targetPath = [...activeTreePath, matchingChildIdx];
+      nextTree = forcedAnnotation
+        ? setTreeNodeAnnotation(unifiedTreeRoots, targetPath, forcedAnnotation)
+        : unifiedTreeRoots;
+    } else {
+      const merged = mergeSequenceIntoTree(unifiedTreeRoots, candidateSeq, {
+        outcome: forcedAnnotation
+          ? outcomeForAnnotation(forcedAnnotation)
+          : 'unknown',
+        annotation: forcedAnnotation,
+        source: 'teacher',
+      });
+      const newPath = findPathForSequence(merged, candidateSeq);
+      nextTree =
+        forcedAnnotation && newPath
+          ? setTreeNodeAnnotation(merged, newPath, forcedAnnotation)
+          : merged;
+    }
+
+    const { nextRight, nextWrong } = buildSyncedAnswersFromTree(
+      nextTree,
+      rightMoves,
+      wrongMoves
+    );
+
+    setPlayError(null);
+    setVariationMoves(nextTree);
+    setRightMoves(nextRight);
+    setWrongMoves(nextWrong);
+    setPlaySequence(candidateSeq);
+    setPlayStep(candidateSeq.length);
+    setActiveVariationId(null);
+    setActiveBranchId(null);
+    playStoneClick();
+
+    syncFieldsToActiveDraft({
+      moves: nextTree,
+      rightMoves: nextRight,
+      wrongMoves: nextWrong,
+    });
+  }
+
   function handleBoardPointAction(
     x: number,
     y: number,
@@ -1618,94 +1752,69 @@ export function AuthorPage() {
       return;
     }
 
-    // Mode 1: Interactive Move-by-Move Play / Variation exploration
-    if (leftBoardMode === 'play') {
+    // Mode 1: Direct Right (✓) or Wrong (✕) Move Marking — creates/annotates LIVE in Variation Tree!
+    if (
+      leftBoardMode === 'setup' &&
+      (setupTool === 'right' || setupTool === 'wrong')
+    ) {
       if (button === 'right') {
-        // Right-click in Play Mode steps back 1 move (super handy!)
         setPlayStep((s) => Math.max(0, s - 1));
         setPlayError(null);
         return;
       }
-
-      // If at step 0 and teacher clicks a point matching a known AI variation's first move, load that full PV!
-      if (playStep === 0) {
-        const matchingVar = availableVariations.find(
-          (v) =>
-            v.moves[0]?.type === 'play' &&
-            v.moves[0].x === x &&
-            v.moves[0].y === y
-        );
-        if (matchingVar && matchingVar.moves.length > 1) {
-          handleSelectVariation(matchingVar);
-          return;
-        }
-      }
-
-      // Otherwise play the next legal move using goEngine.ts (captures, suicide, ko)
-      const prefix = playSequence.slice(0, playStep);
-      const nextMove: GameMove = {
-        type: 'play',
-        color: playSnapshot.toPlay,
+      playLiveMoveIntoTree(
         x,
         y,
-      };
-      const candidateSeq = [...prefix, nextMove];
-      const check = replayVariationToStep(
-        boardSize,
-        stones,
-        toPlay,
-        candidateSeq,
-        candidateSeq.length
+        playSnapshot.toPlay,
+        setupTool === 'right' ? 'correct' : 'wrong'
       );
-      if (check.error) {
-        setPlayError(check.error);
+      return;
+    }
+
+    // Mode 2: Alternate Play (●○) — ALWAYS adds moves LIVE to the Right-Side Variation Tree!
+    if (leftBoardMode === 'play') {
+      if (button === 'right') {
+        setPlayStep((s) => Math.max(0, s - 1));
+        setPlayError(null);
         return;
       }
-      setPlayError(null);
-      setPlaySequence(candidateSeq);
-      setPlayStep(candidateSeq.length);
-      setActiveVariationId('custom');
-      setActiveBranchId(null);
-      playStoneClick();
+      playLiveMoveIntoTree(x, y, playSnapshot.toPlay);
       return;
     }
 
-    // Mode 2: Setup / Free Stone Editing
+    // Mode 3: Forced Black (●), White (○), or Erase (🧽)
+    // CRITICAL MultiGo behavior: NEVER hide or wipe played moves when switching from ●○ to ●/○!
     const tool: SetupTool = button === 'right' ? 'W' : setupTool;
 
-    if (tool === 'right' || tool === 'wrong') {
-      if (stones.some((s) => s.x === x && s.y === y)) return;
-      const matches = (m: PuzzleAnswer) =>
-        !('type' in m) && m.x === x && m.y === y;
-
-      if (tool === 'right') {
-        const exists = rightMoves.some(matches);
-        const nextRight = exists
-          ? rightMoves.filter((m) => !matches(m))
-          : [...rightMoves, { x, y }];
-        const nextWrong = wrongMoves.filter((m) => !matches(m));
-        setRightMoves(nextRight);
-        setWrongMoves(nextWrong);
-        syncFieldsToActiveDraft({
-          rightMoves: nextRight,
-          wrongMoves: nextWrong,
-        });
-      } else {
-        const exists = wrongMoves.some(matches);
-        const nextWrong = exists
-          ? wrongMoves.filter((m) => !matches(m))
-          : [...wrongMoves, { x, y }];
-        const nextRight = rightMoves.filter((m) => !matches(m));
-        setWrongMoves(nextWrong);
-        setRightMoves(nextRight);
-        syncFieldsToActiveDraft({
-          rightMoves: nextRight,
-          wrongMoves: nextWrong,
-        });
+    if (playStep > 0) {
+      if (tool === 'B' || tool === 'W') {
+        playLiveMoveIntoTree(x, y, tool);
+        return;
       }
-      return;
+      if (tool === 'erase') {
+        const lastMv = playSequence[playStep - 1];
+        if (
+          lastMv &&
+          lastMv.type === 'play' &&
+          lastMv.x === x &&
+          lastMv.y === y
+        ) {
+          setPlayStep((s) => Math.max(0, s - 1));
+          setPlayError(null);
+          return;
+        }
+        // Otherwise remove underlying setup stone without wiping the played sequence
+        const nextStones = stones.filter((s) => !(s.x === x && s.y === y));
+        if (nextStones.length !== stones.length) {
+          setStones(nextStones);
+          syncFieldsToActiveDraft({ stones: nextStones });
+        }
+        return;
+      }
     }
 
+    // At root (playStep === 0): edit puzzle setup stones directly
+    if (tool === 'right' || tool === 'wrong') return;
     const existing = stones.find((s) => s.x === x && s.y === y);
     let nextStones: BoardStone[];
     if (tool === 'erase') {
@@ -1731,9 +1840,6 @@ export function AuthorPage() {
     setStones(nextStones);
     setRightMoves(nextRight);
     setWrongMoves(nextWrong);
-    setPlaySequence([]);
-    setPlayStep(0);
-    setActiveVariationId(null);
     if (tool === 'B' || tool === 'W') {
       playStoneClick();
     }
@@ -2400,13 +2506,10 @@ export function AuthorPage() {
     t.author.tagging.studio.objectivePresets.joseki,
   ];
 
-  // Left board stones & markers depend on Play vs Setup mode
-  const leftDisplayedStones =
-    leftBoardMode === 'play' ? playSnapshot.stones : stones;
-  const leftShowAnswerHints =
-    leftBoardMode === 'setup' || playStep === 0;
-  const leftActiveToPlay =
-    leftBoardMode === 'play' ? playSnapshot.toPlay : toPlay;
+  // Always show the live position (NEVER hide played moves when switching tools!)
+  const leftDisplayedStones = playSnapshot.stones;
+  const leftShowAnswerHints = playStep === 0 && authorChildBranchMarkers.length === 0;
+  const leftActiveToPlay = playSnapshot.toPlay;
 
   return (
     <main className="mx-auto max-w-[1440px] space-y-3 px-3 py-4 sm:px-5">
@@ -2912,22 +3015,17 @@ export function AuthorPage() {
                   showMarkers
                   markerCount={authorMarkers.length}
                   onClearMarkers={() => setAuthorMarkers([])}
-                  canUndo={leftBoardMode === 'play' && playStep > 0}
+                  canUndo={playStep > 0}
                   onUndo={() => {
                     setPlayStep((s) => Math.max(0, s - 1));
                     setPlayError(null);
                   }}
                   canReset={
-                    leftBoardMode === 'play'
-                      ? playSequence.length > 0
-                      : stones.length > 0
+                    playStep > 0 || stones.length > 0 || variationMoves.length > 0
                   }
                   onReset={() => {
-                    if (leftBoardMode === 'play') {
-                      setPlaySequence([]);
+                    if (playStep > 0) {
                       setPlayStep(0);
-                      setActiveVariationId(null);
-                      setActiveBranchId(null);
                       setPlayError(null);
                     } else {
                       setStones([]);
@@ -2947,8 +3045,8 @@ export function AuthorPage() {
                     }
                   }}
                   resetTitle={
-                    leftBoardMode === 'play'
-                      ? t.author.tagging.studio.resetVariation
+                    playStep > 0
+                      ? '回到第 0 手初始题面 / Back to Start'
                       : t.author.clearBoard
                   }
                   moveNumberMode={authorMoveNumberMode}
@@ -3098,11 +3196,10 @@ export function AuthorPage() {
                   stones={leftDisplayedStones}
                   rightMoves={leftShowAnswerHints ? rightPoints : []}
                   wrongMoves={leftShowAnswerHints ? wrongPoints : []}
+                  branchMarkers={authorChildBranchMarkers}
                   annotations={authorMarkers}
                   moveNumbers={authorBoardMoveNumbers}
-                  lastMove={
-                    leftBoardMode === 'play' ? playSnapshot.lastMove : null
-                  }
+                  lastMove={playSnapshot.lastMove}
                   cropBounds={puzzleCropBounds}
                   focusBox={focusBox}
                   focusAnchor={focusAnchor}
@@ -3116,130 +3213,126 @@ export function AuthorPage() {
                           ? 'play'
                           : setupTool
                   }
-                  playColor={playSnapshot.toPlay}
+                  playColor={
+                    leftBoardMode === 'setup' &&
+                    (setupTool === 'B' || setupTool === 'W')
+                      ? setupTool
+                      : playSnapshot.toPlay
+                  }
                   onPointAction={handleBoardPointAction}
                   ariaLabel={t.author.tagging.studio.puzzleBoardTitle}
                 />
               </div>
 
-              {playError && leftBoardMode === 'play' && (
+              {playError && (
                 <p className="mt-1.5 text-center text-[11px] font-medium text-amber-800">
                   {playError}
                 </p>
               )}
 
-              {/* Compact Bottom Playback Controls */}
-              {leftBoardMode === 'play' ? (
-                <div className="mt-2 space-y-1">
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        disabled={playStep === 0}
-                        onClick={() => {
-                          setPlayStep(0);
-                          setPlayError(null);
-                        }}
-                        className="cursor-pointer rounded border border-stone-300 px-1.5 py-0.5 font-mono text-[11px] hover:bg-stone-100 disabled:opacity-40"
-                      >
-                        |&lt;
-                      </button>
-                      <button
-                        type="button"
-                        disabled={playStep === 0}
-                        onClick={() => {
-                          setPlayStep((s) => Math.max(0, s - 1));
-                          setPlayError(null);
-                        }}
-                        className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono text-[11px] font-bold hover:bg-stone-100 disabled:opacity-40"
-                      >
-                        &lt;
-                      </button>
-                      <button
-                        type="button"
-                        disabled={playStep >= playSequence.length}
-                        onClick={() => {
-                          setPlayStep((s) =>
-                            Math.min(playSequence.length, s + 1)
-                          );
-                          setPlayError(null);
-                        }}
-                        className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono text-[11px] font-bold hover:bg-stone-100 disabled:opacity-40"
-                      >
-                        &gt;
-                      </button>
-                      <button
-                        type="button"
-                        disabled={playStep >= playSequence.length}
-                        onClick={() => {
-                          setPlayStep(playSequence.length);
-                          setPlayError(null);
-                        }}
-                        className="cursor-pointer rounded border border-stone-300 px-1.5 py-0.5 font-mono text-[11px] hover:bg-stone-100 disabled:opacity-40"
-                      >
-                        &gt;|
-                      </button>
-                    </div>
+              {/* Always-Visible Playback Bar + 1-Click Direct Mark Right/Wrong + Set as Puzzle Start */}
+              <div className="mt-2 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={playStep === 0}
+                      onClick={() => {
+                        setPlayStep(0);
+                        setPlayError(null);
+                      }}
+                      className="cursor-pointer rounded border border-stone-300 px-1.5 py-0.5 font-mono text-[11px] hover:bg-stone-100 disabled:opacity-40"
+                    >
+                      |&lt;
+                    </button>
+                    <button
+                      type="button"
+                      disabled={playStep === 0}
+                      onClick={() => {
+                        setPlayStep((s) => Math.max(0, s - 1));
+                        setPlayError(null);
+                      }}
+                      className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono text-[11px] font-bold hover:bg-stone-100 disabled:opacity-40"
+                    >
+                      &lt;
+                    </button>
+                    <button
+                      type="button"
+                      disabled={playStep >= playSequence.length}
+                      onClick={() => {
+                        setPlayStep((s) =>
+                          Math.min(playSequence.length, s + 1)
+                        );
+                        setPlayError(null);
+                      }}
+                      className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono text-[11px] font-bold hover:bg-stone-100 disabled:opacity-40"
+                    >
+                      &gt;
+                    </button>
+                    <button
+                      type="button"
+                      disabled={playStep >= playSequence.length}
+                      onClick={() => {
+                        setPlayStep(playSequence.length);
+                        setPlayError(null);
+                      }}
+                      className="cursor-pointer rounded border border-stone-300 px-1.5 py-0.5 font-mono text-[11px] hover:bg-stone-100 disabled:opacity-40"
+                    >
+                      &gt;|
+                    </button>
+                    <span className="ml-1 font-mono text-[11px] text-stone-600">
+                      {fmt(t.author.tagging.studio.variationStepCounter, {
+                        current: playStep,
+                        total: playSequence.length,
+                      })}
+                    </span>
+                  </div>
 
-                    <div className="flex items-center gap-2 text-[11px]">
-                      <span className="font-mono text-stone-600">
-                        {fmt(t.author.tagging.studio.variationStepCounter, {
-                          current: playStep,
-                          total: playSequence.length,
-                        })}
-                      </span>
-                      {playSequence.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {activeTreePath.length > 0 && (
+                      <>
                         <button
                           type="button"
-                          onClick={() => {
-                            setPlaySequence([]);
-                            setPlayStep(0);
-                            setActiveVariationId(null);
-                            setActiveBranchId(null);
-                            setPlayError(null);
-                          }}
-                          className="cursor-pointer font-semibold text-stone-500 hover:text-stone-900"
+                          onClick={() =>
+                            handleAnnotateTreePath(activeTreePath, 'correct')
+                          }
+                          className="cursor-pointer rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-emerald-700"
                         >
-                          {t.author.tagging.studio.resetVariation}
+                          ✓ 标此手正解
                         </button>
-                      )}
-                    </div>
-                  </div>
-                  {activeVariation &&
-                    activeVariation.kind !== 'custom' &&
-                    activeVariation.moves.length < 5 && (
-                      <p className="text-[10px] text-amber-700">
-                        {fmt(t.author.tagging.studio.shortPvHint, {
-                          count: activeVariation.moves.length,
-                        })}
-                      </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleAnnotateTreePath(activeTreePath, 'wrong')
+                          }
+                          className="cursor-pointer rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-rose-700"
+                        >
+                          ✕ 标此手错解
+                        </button>
+                      </>
                     )}
-                </div>
-              ) : (
-                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
-                  <div className="flex flex-wrap items-center gap-2">
-                    {rightPoints.length > 0 && (
-                      <span className="font-mono font-semibold text-emerald-700">
-                        ✓{' '}
-                        {rightPoints
-                          .map((p) => toGtpCoord(p.x, p.y, boardSize))
-                          .join(', ')}
-                      </span>
-                    )}
-                    {wrongPoints.length > 0 && (
-                      <span className="font-mono font-semibold text-rose-700">
-                        ✕{' '}
-                        {wrongPoints
-                          .map((p) => toGtpCoord(p.x, p.y, boardSize))
-                          .join(', ')}
-                      </span>
+                    {playStep > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleFreezeCurrentBoardAsSetup}
+                        title="把当前盘面所有棋子锁定为第 0 手初始题面，方便继续出正解/错解分支"
+                        className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-950 hover:bg-amber-100"
+                      >
+                        📌 设为题面
+                      </button>
                     )}
                   </div>
-                  <span className="text-[10px] text-stone-400">
-                    {t.author.tagging.studio.mouseHint}
-                  </span>
                 </div>
-              )}
+                {activeVariation &&
+                  activeVariation.kind !== 'custom' &&
+                  activeVariation.moves.length < 5 && (
+                    <p className="text-[10px] text-amber-700">
+                      {fmt(t.author.tagging.studio.shortPvHint, {
+                        count: activeVariation.moves.length,
+                      })}
+                    </p>
+                  )}
+              </div>
             </div>
 
             {/* RIGHT-SIDE MULTI-GO VISUAL VARIATION TREE (when single-board mode) */}

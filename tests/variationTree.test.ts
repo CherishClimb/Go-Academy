@@ -27,9 +27,10 @@ test('setTreeNodeAnnotation auto-derives right/wrong outcomes from grouped tags'
   assert.equal(bestTree[0].children[0].comment, 'Sharp tesuji');
   assert.equal(bestTree[0].outcome, 'right');
 
-  // Marking root with negative tag ("blunder") auto-sets outcome to 'wrong'
-  const blunderTree = setTreeNodeAnnotation(roots, [0], 'blunder');
-  assert.equal(blunderTree[0].annotation, 'blunder');
+  // Marking leaf with negative tag ("blunder") auto-propagates 'wrong' up to root when no right child exists
+  const blunderTree = setTreeNodeAnnotation(roots, [0, 0], 'blunder');
+  assert.equal(blunderTree[0].children[0].annotation, 'blunder');
+  assert.equal(blunderTree[0].children[0].outcome, 'wrong');
   assert.equal(blunderTree[0].outcome, 'wrong');
 });
 
