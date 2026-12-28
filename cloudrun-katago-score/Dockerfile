@@ -30,6 +30,7 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY score.cfg scorer.py main.py /app/
+RUN python -c "import main; print('main imported ok')"
 
 EXPOSE 8080
 

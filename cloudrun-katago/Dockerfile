@@ -29,6 +29,7 @@ COPY requirements.txt /app/requirements.txt
 RUN pip3 install --no-cache-dir -r /app/requirements.txt
 
 COPY analysis.cfg sgf_core.py analyzer.py main.py /app/
+RUN python3 -c "import main; print('main imported ok')"
 
 EXPOSE 8080
 

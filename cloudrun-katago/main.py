@@ -17,11 +17,17 @@ from pydantic import BaseModel, Field
 
 from analyzer import KataGoGpuEngine, analyze_sgf_game
 
-# Initialize Firebase Admin using Cloud Run's default project service account
-if not firebase_admin._apps:
-    firebase_admin.initialize_app()
+# Initialize Firebase Admin lazily so uvicorn binds PORT=8080 immediately
+_db = None
 
-db = firestore.client()
+
+def get_db():
+    global _db
+    if not firebase_admin._apps:
+        firebase_admin.initialize_app()
+    if _db is None:
+        _db = firestore.client()
+    return _db
 
 KATAGO_BIN = Path(os.environ.get("KATAGO_BIN", "/app/katago"))
 KATAGO_MODEL = Path(os.environ.get("KATAGO_MODEL", "/app/model.bin.gz"))
@@ -75,7 +81,7 @@ class PositionCheckRequest(BaseModel):
     ruleset: Literal["chinese", "japanese"] = "chinese"
     komi: float = Field(default=7.5, ge=-50.0, le=50.0)
     handicap: int = Field(default=0, ge=0, le=9)
-    moves: list[MoveItem] | None = Field(default=None, max_length=800)
+    moves: list[MoveItem] | None = None
     maxVisits: int = Field(default=180, ge=24, le=250)
 
 
@@ -84,6 +90,8 @@ def verify_staff_caller(authorization: str | None) -> str:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Missing Firebase ID token.")
     token = authorization.split(" ", 1)[1].strip()
+    if not firebase_admin._apps:
+        firebase_admin.initialize_app()
     try:
         decoded = fb_auth.verify_id_token(token)
     except Exception as exc:
@@ -93,7 +101,7 @@ def verify_staff_caller(authorization: str | None) -> str:
     if not uid:
         raise HTTPException(status_code=401, detail="Missing uid in token.")
 
-    user_snap = db.collection("users").document(uid).get()
+    user_snap = get_db().collection("users").document(uid).get()
     if not user_snap.exists:
         raise HTTPException(status_code=403, detail="Academy profile not found.")
     profile = user_snap.to_dict() or {}
@@ -145,7 +153,7 @@ def analyze_endpoint(
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
     actor_uid = verify_staff_caller(authorization)
-    doc_ref = db.collection("gameAnalyses").document(payload.analysisId)
+    doc_ref = get_db().collection("gameAnalyses").document(payload.analysisId)
 
     # Preserve existing hiddenMoveNumbers if the teacher edited this game previously
     existing_snap = doc_ref.get()
@@ -237,6 +245,8 @@ def analyze_position_endpoint(
         if s.x >= size or s.y >= size:
             raise HTTPException(status_code=400, detail="Stone coordinates out of bounds.")
     if payload.moves:
+        if len(payload.moves) > 800:
+            raise HTTPException(status_code=400, detail="Too many moves (max 800).")
         for m in payload.moves:
             if not m.isPass and (m.x < 0 or m.y < 0 or m.x >= size or m.y >= size):
                 raise HTTPException(status_code=400, detail="Move coordinates out of bounds.")

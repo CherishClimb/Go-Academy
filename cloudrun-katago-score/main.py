@@ -21,10 +21,18 @@ from pydantic import BaseModel, Field
 
 from scorer import PersistentKataGoScorer
 
-if not firebase_admin._apps:
-    firebase_admin.initialize_app()
+_db = None
 
-db = firestore.client()
+
+def get_db():
+    global _db
+    if not firebase_admin._apps:
+        firebase_admin.initialize_app()
+    if _db is None:
+        _db = firestore.client()
+    return _db
+
+
 scorer = PersistentKataGoScorer()
 
 ALLOWED_ORIGINS = [
@@ -60,6 +68,8 @@ def verify_academy_caller(
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Missing Firebase ID token.")
     token = authorization.split(" ", 1)[1].strip()
+    if not firebase_admin._apps:
+        firebase_admin.initialize_app()
     try:
         decoded = fb_auth.verify_id_token(token)
     except Exception as exc:
@@ -69,7 +79,7 @@ def verify_academy_caller(
     if not uid:
         raise HTTPException(status_code=401, detail="Missing uid in token.")
 
-    snap = db.collection("users").document(uid).get()
+    snap = get_db().collection("users").document(uid).get()
     if not snap.exists:
         raise HTTPException(status_code=403, detail="Academy profile not found.")
     profile = snap.to_dict() or {}
@@ -97,7 +107,7 @@ class ScoreRequest(BaseModel):
     ruleset: Literal["chinese", "japanese"] = "chinese"
     komi: float = Field(default=7.5, ge=-50.0, le=50.0)
     handicap: int = Field(default=0, ge=0, le=9)
-    moves: list[MovePayload] | None = Field(default=None, max_length=800)
+    moves: list[MovePayload] | None = None
     maxVisits: int = Field(default=24, ge=8, le=80)
 
 
@@ -114,7 +124,7 @@ class PositionCheckRequest(BaseModel):
     ruleset: Literal["chinese", "japanese"] = "chinese"
     komi: float = Field(default=7.5, ge=-50.0, le=50.0)
     handicap: int = Field(default=0, ge=0, le=9)
-    moves: list[MovePayload] | None = Field(default=None, max_length=800)
+    moves: list[MovePayload] | None = None
     maxVisits: int = Field(default=36, ge=12, le=80)
 
 
@@ -130,6 +140,8 @@ def _validate_coords(
                     status_code=400, detail=f"Stone ({s.x},{s.y}) out of {board_size}x{board_size} bounds."
                 )
     if moves:
+        if len(moves) > 800:
+            raise HTTPException(status_code=400, detail="Too many moves (max 800).")
         for m in moves:
             if not m.isPass and (m.x < 0 or m.y < 0 or m.x >= board_size or m.y >= board_size):
                 raise HTTPException(
