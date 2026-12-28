@@ -137,9 +137,6 @@ export function StudentSgfLibraryPage() {
   const [uploadEvent, setUploadEvent] = useState('');
   const [uploadDate, setUploadDate] = useState('');
 
-  // Target class for replaying non-class original SGFs on Live Big Board
-  const [targetReplayClassId, setTargetReplayClassId] = useState('');
-
   // Filters & sorting
   const [classFilter, setClassFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<
@@ -163,10 +160,14 @@ export function StudentSgfLibraryPage() {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const uploadSgfInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Standalone Replay Viewer/Editor, Quick Pool Tagging & Lecture Attach Modals
+  // Standalone Replay Viewer/Editor, Quick Pool Tagging, Class Prep & Lecture Attach Modals
   const [lectures, setLectures] = useState<LectureDoc[]>([]);
   const [editingRow, setEditingRow] = useState<UnifiedGameRow | null>(null);
   const [taggingRow, setTaggingRow] = useState<UnifiedGameRow | null>(null);
+  const [classPrepAttachRow, setClassPrepAttachRow] =
+    useState<UnifiedGameRow | null>(null);
+  const [liveReplayPickRow, setLiveReplayPickRow] =
+    useState<UnifiedGameRow | null>(null);
   const [lectureAttachRow, setLectureAttachRow] =
     useState<UnifiedGameRow | null>(null);
   const [analyzingRows, setAnalyzingRows] = useState<
@@ -207,16 +208,16 @@ export function StudentSgfLibraryPage() {
     };
   }, [profile]);
 
-  useEffect(() => {
-    if (!targetReplayClassId && classes.length > 0) {
-      setTargetReplayClassId(classes[0].id);
+  const classPrepCountByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const cls of classes) {
+      for (const pg of cls.preparedGames) {
+        const k = `${pg.source}:${pg.refId}`;
+        map.set(k, (map.get(k) ?? 0) + 1);
+      }
     }
-  }, [classes, targetReplayClassId]);
-
-  const targetClass = useMemo(
-    () => classes.find((c) => c.id === targetReplayClassId) ?? classes[0] ?? null,
-    [classes, targetReplayClassId]
-  );
+    return map;
+  }, [classes]);
 
   const lectureCountByGameKey = useMemo(() => {
     const map = new Map<string, number>();
@@ -841,14 +842,17 @@ export function StudentSgfLibraryPage() {
       return;
     }
     if (row.origDoc) {
-      const destClassId = targetReplayClassId || classes[0]?.id;
-      if (!destClassId) {
+      if (classes.length === 0) {
         setError(lib.noClassForReplayError);
         return;
       }
-      navigate(
-        `/academy/class/${destClassId}?tab=live&reviewOriginalKey=${encodeURIComponent(row.origDoc.gameKey)}`
-      );
+      if (classes.length === 1) {
+        navigate(
+          `/academy/class/${classes[0].id}?tab=live&reviewOriginalKey=${encodeURIComponent(row.origDoc.gameKey)}`
+        );
+        return;
+      }
+      setLiveReplayPickRow(row);
     }
   };
 
@@ -868,39 +872,35 @@ export function StudentSgfLibraryPage() {
   const getRowPrepRefId = (row: UnifiedGameRow): string =>
     row.source === 'class_game' ? row.gameDoc?.id ?? '' : row.origDoc?.gameKey ?? '';
 
-  const isRowInTargetClassPrep = (row: UnifiedGameRow): boolean => {
-    if (!targetClass) return false;
-    const refId = getRowPrepRefId(row);
-    return targetClass.preparedGames.some(
-      (g) => g.refId === refId && g.source === row.source
-    );
-  };
+  const getRowClassPrepCount = (row: UnifiedGameRow): number =>
+    classPrepCountByKey.get(`${row.source}:${getRowPrepRefId(row)}`) ?? 0;
 
-  const handleToggleClassPrep = async (row: UnifiedGameRow) => {
-    if (!targetClass) {
-      setError(lib.noClassForReplayError);
-      return;
-    }
+  const handleToggleClassPrepForClass = async (
+    cls: ClassDoc,
+    row: UnifiedGameRow
+  ) => {
     const refId = getRowPrepRefId(row);
     if (!refId) return;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const already = isRowInTargetClassPrep(row);
+      const already = cls.preparedGames.some(
+        (g) => g.refId === refId && g.source === row.source
+      );
       if (already) {
         await removePreparedGameFromClass(
-          targetClass.id,
-          targetClass.preparedGames,
+          cls.id,
+          cls.preparedGames,
           refId,
           row.source
         );
         setNotice(
-          fmt(lib.removedFromClassPrepNotice, { className: targetClass.name })
+          fmt(lib.removedFromClassPrepNotice, { className: cls.name })
         );
       } else {
         const displayTitle = `● ${row.blackName}${row.whiteName ? ` vs ○ ${row.whiteName}` : ''}`;
-        await addPreparedGameToClass(targetClass.id, targetClass.preparedGames, {
+        await addPreparedGameToClass(cls.id, cls.preparedGames, {
           refId,
           source: row.source,
           category: row.category,
@@ -912,7 +912,7 @@ export function StudentSgfLibraryPage() {
         setNotice(
           fmt(lib.addedToClassPrepNotice, {
             title: displayTitle,
-            className: targetClass.name,
+            className: cls.name,
           })
         );
       }
@@ -1244,26 +1244,6 @@ export function StudentSgfLibraryPage() {
             </button>
           ))}
         </div>
-
-        {/* Target class picker for Live Replay */}
-        {classes.length > 0 && (
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] font-semibold text-stone-500">
-              {lib.replayClassLabel}
-            </span>
-            <select
-              value={targetReplayClassId}
-              onChange={(e) => setTargetReplayClassId(e.target.value)}
-              className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
-            >
-              {classes.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
       </div>
 
       {/* Inline Upload Original SGFs / Bundle Drawer */}
@@ -1867,20 +1847,22 @@ export function StudentSgfLibraryPage() {
                       </button>
                     )}
 
-                    {/* Add/Remove to Class Prep Tray (ALL categories: student, pro, teacher; 0 SGF reads when class closed) */}
+                    {/* Add/Remove to Class Prep Tray (teacher picks target class in modal; 0 SGF reads when class closed) */}
                     {classes.length > 0 && (
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => void handleToggleClassPrep(row)}
+                        onClick={() => setClassPrepAttachRow(row)}
                         className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-bold transition ${
-                          isRowInTargetClassPrep(row)
+                          getRowClassPrepCount(row) > 0
                             ? 'border border-teal-300 bg-teal-50 text-teal-900 hover:bg-teal-100'
                             : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
                         }`}
                       >
-                        {isRowInTargetClassPrep(row)
-                          ? `✓ ${lib.inClassPrepBadge}`
+                        {getRowClassPrepCount(row) > 0
+                          ? `📋 ${fmt(lib.inClassesPrepBadge, {
+                              count: getRowClassPrepCount(row),
+                            })}`
                           : `📋 ${lib.addToClassPrepBtn}`}
                       </button>
                     )}
@@ -1983,6 +1965,161 @@ export function StudentSgfLibraryPage() {
           }}
           onClose={() => setEditingRow(null)}
         />
+      )}
+
+      {/* Choose Target Class for Class Prep Modal (keeps top header clean & nudges 1–3 games/class) */}
+      {classPrepAttachRow && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/50 p-4"
+          onClick={() => setClassPrepAttachRow(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-stone-900">
+                  📋 {lib.attachClassModalTitle}
+                </h2>
+                <p className="mt-1 text-xs font-bold text-teal-900">
+                  ● {classPrepAttachRow.blackName}
+                  {classPrepAttachRow.whiteName
+                    ? ` vs ○ ${classPrepAttachRow.whiteName}`
+                    : ''}
+                  {classPrepAttachRow.eventName
+                    ? ` · 🏆 ${classPrepAttachRow.eventName}`
+                    : ''}
+                </p>
+                <p className="mt-1 text-[11px] text-stone-500">
+                  {lib.attachClassModalHint}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setClassPrepAttachRow(null)}
+                className="cursor-pointer rounded-lg px-2 py-1 text-xs font-bold text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
+              {classes.map((cls) => {
+                const refId = getRowPrepRefId(classPrepAttachRow);
+                const attached = cls.preparedGames.some(
+                  (g) =>
+                    g.refId === refId && g.source === classPrepAttachRow.source
+                );
+                const prepCount = cls.preparedGames.length;
+                return (
+                  <div
+                    key={cls.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-bold text-stone-900">
+                        {cls.name}
+                      </p>
+                      <p
+                        className={`text-[11px] ${
+                          prepCount >= 3
+                            ? 'font-semibold text-amber-700'
+                            : 'text-stone-500'
+                        }`}
+                      >
+                        {fmt(lib.classPrepCountHint, { count: prepCount })}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void handleToggleClassPrepForClass(
+                          cls,
+                          classPrepAttachRow
+                        )
+                      }
+                      className={`shrink-0 cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold disabled:opacity-40 ${
+                        attached
+                          ? 'bg-teal-600 text-white hover:bg-teal-700'
+                          : 'border border-stone-300 bg-white text-stone-800 hover:bg-stone-50'
+                      }`}
+                    >
+                      {attached
+                        ? `✓ ${lib.attachedShortBtn}`
+                        : `+ ${lib.attachShortBtn}`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setClassPrepAttachRow(null)}
+                className="cursor-pointer rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white hover:bg-stone-800"
+              >
+                {t.common.close}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Choose Target Class for Immediate Live Big-Board Replay (when teacher has 2+ classes) */}
+      {liveReplayPickRow && liveReplayPickRow.origDoc && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/50 p-4"
+          onClick={() => setLiveReplayPickRow(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-stone-900">
+                  🎓 {lib.pickReplayClassTitle}
+                </h2>
+                <p className="mt-1 text-xs font-bold text-amber-900">
+                  ● {liveReplayPickRow.blackName}
+                  {liveReplayPickRow.whiteName
+                    ? ` vs ○ ${liveReplayPickRow.whiteName}`
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLiveReplayPickRow(null)}
+                className="cursor-pointer rounded-lg px-2 py-1 text-xs font-bold text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-1.5">
+              {classes.map((cls) => (
+                <button
+                  key={cls.id}
+                  type="button"
+                  onClick={() => {
+                    const key = liveReplayPickRow.origDoc!.gameKey;
+                    setLiveReplayPickRow(null);
+                    navigate(
+                      `/academy/class/${cls.id}?tab=live&reviewOriginalKey=${encodeURIComponent(key)}`
+                    );
+                  }}
+                  className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-stone-200 px-3.5 py-2.5 text-left text-xs font-bold text-stone-900 hover:border-amber-300 hover:bg-amber-50"
+                >
+                  <span>{cls.name}</span>
+                  <span className="text-amber-700">🎓 →</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Attach Pro/Teacher Game to Lecture (Featured Game Study) Modal */}
