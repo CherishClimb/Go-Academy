@@ -550,54 +550,71 @@ export function AuthorGoBoard({
                 </g>
               )}
 
-              {/* Next-move variation branch letters (A, B, C...) — green for best moves, red for problem moves */}
+              {/* Next-move variation branch letters (A, B, C...) OR clean red/green dot+ring (no letter) on original played key move */}
               {!isRight && !isWrong && branchMarker && (
-                <g pointerEvents="none">
-                  <circle
-                    cx={cx}
-                    cy={cy}
-                    r={cell * 0.4}
-                    fill={
-                      branchMarker.outcome === 'right'
-                        ? stoneColor
-                          ? '#059669'
-                          : 'rgba(16, 185, 129, 0.28)'
-                        : branchMarker.outcome === 'wrong'
+                branchMarker.label ? (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={cell * 0.4}
+                      fill={
+                        branchMarker.outcome === 'right'
                           ? stoneColor
-                            ? '#e11d48'
-                            : 'rgba(225, 29, 72, 0.25)'
-                          : stoneColor
-                            ? '#57534e'
-                            : '#e2be7d'
-                    }
-                    stroke={
-                      branchMarker.outcome === 'right'
-                        ? '#047857'
-                        : branchMarker.outcome === 'wrong'
-                          ? '#be123c'
-                          : '#57534e'
-                    }
-                    strokeWidth={2}
-                  />
-                  <text
-                    x={cx}
-                    y={cy + 4}
-                    textAnchor="middle"
-                    fontSize={12}
-                    fontWeight={800}
-                    fill={
-                      stoneColor
-                        ? '#ffffff'
-                        : branchMarker.outcome === 'right'
-                          ? '#065f46'
+                            ? '#059669'
+                            : 'rgba(16, 185, 129, 0.28)'
                           : branchMarker.outcome === 'wrong'
-                            ? '#9f1239'
-                            : '#1c1917'
-                    }
-                  >
-                    {branchMarker.label}
-                  </text>
-                </g>
+                            ? stoneColor
+                              ? '#e11d48'
+                              : 'rgba(225, 29, 72, 0.25)'
+                            : stoneColor
+                              ? '#57534e'
+                              : '#e2be7d'
+                      }
+                      stroke={
+                        branchMarker.outcome === 'right'
+                          ? '#047857'
+                          : branchMarker.outcome === 'wrong'
+                            ? '#be123c'
+                            : '#57534e'
+                      }
+                      strokeWidth={2}
+                    />
+                    <text
+                      x={cx}
+                      y={cy + 4}
+                      textAnchor="middle"
+                      fontSize={12}
+                      fontWeight={800}
+                      fill={
+                        stoneColor
+                          ? '#ffffff'
+                          : branchMarker.outcome === 'right'
+                            ? '#065f46'
+                            : branchMarker.outcome === 'wrong'
+                              ? '#9f1239'
+                              : '#1c1917'
+                      }
+                    >
+                      {branchMarker.label}
+                    </text>
+                  </g>
+                ) : (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={cell * 0.28}
+                      fill={
+                        branchMarker.outcome === 'right'
+                          ? '#10b981'
+                          : '#ef4444'
+                      }
+                      stroke="#ffffff"
+                      strokeWidth={1.8}
+                    />
+                  </g>
+                )
               )}
 
               {/* Live classroom student pick badge (count or student short name + ✓/✕ color) */}

@@ -151,7 +151,9 @@ interface LoadedSgfState {
 }
 
 interface MomentBranchOption {
+  /** Empty string '' for the original played move (highlighted red/green dot with no letter); 'A','B','C'... for variations. */
   label: string;
+  isPlayedMove?: boolean;
   x: number;
   y: number;
   outcome: 'right' | 'wrong' | 'unknown';
@@ -168,16 +170,23 @@ interface ActiveReplayBranch {
 
 /**
  * Extracts clickable A/B/C... root variations from a key moment's puzzle.
- * Green ('right') best moves appear first, followed by Red ('wrong') problem moves.
+ * - The original played move at `playedPoint` is highlighted red (mistake) or green (brilliant) WITHOUT a letter.
+ * - Alternative best moves ('right') get green A, B...
+ * - Alternative bad variations ('wrong', NOT the original played move) get red C, D...
  */
-function extractMomentBranches(puzzle: AuthorDraftPuzzle): MomentBranchOption[] {
+function extractMomentBranches(
+  puzzle: AuthorDraftPuzzle,
+  playedPoint: BoardPoint | null,
+  momentKind: 'mistake' | 'brilliant'
+): MomentBranchOption[] {
   const roots = buildUnifiedMoveTree(puzzle);
   const rank = (o?: 'right' | 'wrong' | 'unknown') =>
     o === 'right' ? 0 : o === 'wrong' ? 1 : 2;
   const sorted = [...roots].sort((a, b) => rank(a.outcome) - rank(b.outcome));
 
   const seen = new Set<string>();
-  const out: MomentBranchOption[] = [];
+  const letterBranches: MomentBranchOption[] = [];
+  let playedBranch: MomentBranchOption | null = null;
 
   for (const root of sorted) {
     if (root.pass || root.x === undefined || root.y === undefined) continue;
@@ -199,18 +208,47 @@ function extractMomentBranches(puzzle: AuthorDraftPuzzle): MomentBranchOption[] 
       cursor = next;
     }
 
-    const label = String.fromCharCode(65 + out.length);
-    out.push({
+    const isOriginalPlayed =
+      playedPoint !== null &&
+      root.x === playedPoint.x &&
+      root.y === playedPoint.y;
+
+    if (isOriginalPlayed) {
+      playedBranch = {
+        label: '',
+        isPlayedMove: true,
+        x: root.x,
+        y: root.y,
+        outcome: momentKind === 'brilliant' ? 'right' : 'wrong',
+        moves: seq,
+      };
+      continue;
+    }
+
+    if (letterBranches.length >= 12) continue;
+    const label = String.fromCharCode(65 + letterBranches.length);
+    letterBranches.push({
       label,
       x: root.x,
       y: root.y,
       outcome: rootOutcome,
       moves: seq,
     });
-    if (out.length >= 12) break;
   }
 
-  return out;
+  // Always mark the original played stone red (mistake) or green (brilliant) even if no variation starts on it
+  if (!playedBranch && playedPoint) {
+    playedBranch = {
+      label: '',
+      isPlayedMove: true,
+      x: playedPoint.x,
+      y: playedPoint.y,
+      outcome: momentKind === 'brilliant' ? 'right' : 'wrong',
+      moves: [],
+    };
+  }
+
+  return playedBranch ? [...letterBranches, playedBranch] : letterBranches;
 }
 
 function extractMainLineMoves(sgfText: string): {
@@ -534,7 +572,10 @@ export function LiveClassroomStage({
   const currentMomentBranches = useMemo<MomentBranchOption[]>(() => {
     const targetMoment = activeReplayBranch?.moment ?? currentMoveKeyMoment;
     if (!loadedSgf || !targetMoment) return [];
-    return extractMomentBranches(targetMoment.puzzle);
+    const mv = loadedSgf.moves[targetMoment.moveNumber - 1];
+    const playedPt: BoardPoint | null =
+      mv && mv.type === 'play' ? { x: mv.x, y: mv.y } : null;
+    return extractMomentBranches(targetMoment.puzzle, playedPt, targetMoment.kind);
   }, [loadedSgf, activeReplayBranch, currentMoveKeyMoment]);
 
   const teacherBoardBranchMarkers = useMemo<BoardBranchMarker[]>(() => {
@@ -1274,7 +1315,7 @@ export function LiveClassroomStage({
       return;
     }
 
-    // 3) Teacher clicking a green/red A/B/C branch marker directly on the board during SGF replay!
+    // 3) Teacher clicking a green/red A/B/C branch marker (or a played move with a stored refutation) on the board!
     if (
       isTeacherView &&
       !isPollActive &&
@@ -1284,11 +1325,18 @@ export function LiveClassroomStage({
       classroom.trialMoves.length === 0
     ) {
       const hitBranch = currentMomentBranches.find(
-        (b) => b.x === x && b.y === y
+        (b) => b.x === x && b.y === y && b.moves.length > 0
       );
       if (hitBranch) {
         playStoneClick();
-        await handleEnterReplayBranch(currentMoveKeyMoment, hitBranch);
+        await handleEnterReplayBranch(currentMoveKeyMoment, {
+          ...hitBranch,
+          label:
+            hitBranch.label ||
+            (currentMoveKeyMoment.kind === 'brilliant'
+              ? ls.replay.brilliantLabel
+              : ls.replay.mistakeLabel),
+        });
         return;
       }
     }
@@ -2417,7 +2465,9 @@ export function LiveClassroomStage({
                   {/* Quick A/B/C switcher + save-to-recap button */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-200/80 pt-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {currentMomentBranches.map((b) => (
+                      {currentMomentBranches
+                        .filter((b) => Boolean(b.label))
+                        .map((b) => (
                         <button
                           key={b.label}
                           type="button"
