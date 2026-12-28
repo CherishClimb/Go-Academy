@@ -1,40 +1,34 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AuthorGoBoard,
-  computeCropBounds,
-  toGtpCoord,
+  type BoardBranchMarker,
   type BoardPoint,
   type BoardStone,
 } from '../components/AuthorGoBoard';
-import { WarmupRunner } from '../components/WarmupRunner';
+import {
+  DojoPuzzleChallenger,
+  type DojoChallengeItem,
+} from '../components/DojoPuzzleChallenger';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
-import { getDayIndex, getTodayDateKey } from '../data/dailyGoContent';
+import { getTodayDateKey } from '../data/dailyGoContent';
 import { replayVariationToStep } from '../lib/authorPlayback';
-import type { GameMove } from '../lib/goEngine';
+import type { BoardSize, GameMove } from '../lib/goEngine';
 import { replayPositionWithCaptures } from '../lib/goScoring';
-import { puzzleHasLevel } from '../lib/puzzleTags';
 import { parseSgf } from '../lib/sgf';
+import { playStoneClick } from '../lib/stoneSound';
+import { buildUnifiedMoveTree, nodeToGameMove } from '../lib/variationTree';
 import {
-  playCorrectChime,
-  playStoneClick,
-  playWrongTone,
-} from '../lib/stoneSound';
-import {
-  fromAcademyPuzzle,
-  type WarmupDurationSec,
-  type WarmupMode,
-  type WarmupMoveDepth,
-  type WarmupMoveNode,
-  type WarmupPuzzle,
-  type WarmupResultEntry,
-} from '../lib/warmupAdapter';
+  computeBoardWithTrialMoves,
+  type ClassroomTrialMove,
+} from '../services/classroomService';
 import {
   listMergedGameAnalyses,
   type GameAnalysisDoc,
   type GameKeyMoment,
 } from '../services/gameAnalysisService';
+import { listLectures, type LectureDoc } from '../services/lectureService';
 import {
   listOriginalGames,
   toOriginalAnalysisId,
@@ -42,7 +36,6 @@ import {
 } from '../services/originalGameService';
 import {
   fetchPuzzlesByIds,
-  queryProblemPool,
   savePuzzleToPool,
   type PoolPuzzleDoc,
 } from '../services/poolService';
@@ -50,74 +43,145 @@ import {
   addPuzzlesToStudyVault,
   emptyProgress,
   recordWorkbookPuzzleOutcome,
-  recordWorkbookRushSession,
   subscribeToStudentProgress,
   type AcademyProgressDoc,
 } from '../services/progressService';
 import type { StoneColor } from '../types/curriculum';
-import type { PuzzleLevel, PuzzleSourceCategory } from '../types/puzzle';
 
-type DojoTab = 'tsumego' | 'vault' | 'rengo';
-type RengoMode = 'coplay' | 'key_moves';
+type DojoTab = 'study' | 'challenge' | 'vault';
 
-interface DailyDojoRecord {
-  dateKey: string;
-  tsumegoSeconds: number;
-  proGamesDoneIds: string[];
-  vaultSolvedToday: number;
+interface DojoConfig {
+  /** Lecture ID or '__all_library__' */
+  sourceLectureId: string;
+  myGamesPerDay: number;
+  proGamesPerDay: number;
 }
 
-function loadDailyDojoRecord(todayKey: string): DailyDojoRecord {
+interface DojoCycleState {
+  /** Game keys already studied in the current round (so every day picks fresh ones!) */
+  studiedKeys: string[];
+  /** Today's drawn selection keyed by dateKey */
+  dailyDateKey: string;
+  dailyMyKeys: string[];
+  dailyProKeys: string[];
+  /** Keys marked completed specifically today (unlocks Challenge Mode!) */
+  todayCompletedKeys: string[];
+}
+
+interface StudyBranchOption {
+  label: string;
+  isPlayedMove?: boolean;
+  x: number;
+  y: number;
+  outcome: 'right' | 'wrong' | 'unknown';
+  moves: GameMove[];
+}
+
+interface ActiveStudyBranch {
+  moment: GameKeyMoment;
+  label: string;
+  outcome: 'right' | 'wrong' | 'unknown';
+  moves: GameMove[];
+  step: number;
+}
+
+const CONFIG_STORAGE_KEY = 'fwga_dojo_v2_config';
+
+function loadDojoConfig(): DojoConfig {
   try {
-    const raw = localStorage.getItem(`fwga_dojo_daily_${todayKey}`);
+    const raw = localStorage.getItem(CONFIG_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<DailyDojoRecord>;
+      const p = JSON.parse(raw) as Partial<DojoConfig>;
       return {
-        dateKey: todayKey,
-        tsumegoSeconds: Number(parsed.tsumegoSeconds) || 0,
-        proGamesDoneIds: Array.isArray(parsed.proGamesDoneIds)
-          ? parsed.proGamesDoneIds.filter((v): v is string => typeof v === 'string')
-          : [],
-        vaultSolvedToday: Number(parsed.vaultSolvedToday) || 0,
+        sourceLectureId:
+          typeof p.sourceLectureId === 'string' ? p.sourceLectureId : '',
+        myGamesPerDay:
+          typeof p.myGamesPerDay === 'number' &&
+          p.myGamesPerDay >= 0 &&
+          p.myGamesPerDay <= 5
+            ? p.myGamesPerDay
+            : 2,
+        proGamesPerDay:
+          typeof p.proGamesPerDay === 'number' &&
+          p.proGamesPerDay >= 0 &&
+          p.proGamesPerDay <= 5
+            ? p.proGamesPerDay
+            : 2,
       };
     }
   } catch {
-    // ignore storage errors
+    // ignore
   }
-  return {
-    dateKey: todayKey,
-    tsumegoSeconds: 0,
-    proGamesDoneIds: [],
-    vaultSolvedToday: 0,
-  };
+  return { sourceLectureId: '', myGamesPerDay: 2, proGamesPerDay: 2 };
 }
 
-function saveDailyDojoRecord(rec: DailyDojoRecord): void {
+function saveDojoConfig(cfg: DojoConfig): void {
   try {
-    localStorage.setItem(`fwga_dojo_daily_${rec.dateKey}`, JSON.stringify(rec));
+    localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cfg));
   } catch {
     // ignore
   }
 }
 
-function shuffleArray<T>(items: readonly T[]): T[] {
-  const arr = [...items];
-  for (let i = arr.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
+function cycleStorageKey(sourceId: string): string {
+  return `fwga_dojo_v2_cycle_${sourceId || 'all'}`;
 }
 
-function getPreferredReply(
-  children: readonly WarmupMoveNode[],
-  kind: 'right' | 'wrong'
-): WarmupMoveNode | null {
-  if (children.length === 0) return null;
-  if (kind === 'right') {
-    return children.find((c) => c.outcome === 'right') ?? children[0];
+function loadCycleState(sourceId: string, todayKey: string): DojoCycleState {
+  try {
+    const raw = localStorage.getItem(cycleStorageKey(sourceId));
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<DojoCycleState>;
+      const sameDay = p.dailyDateKey === todayKey;
+      return {
+        studiedKeys: Array.isArray(p.studiedKeys)
+          ? p.studiedKeys.filter((v): v is string => typeof v === 'string')
+          : [],
+        dailyDateKey: sameDay ? todayKey : '',
+        dailyMyKeys:
+          sameDay && Array.isArray(p.dailyMyKeys)
+            ? p.dailyMyKeys.filter((v): v is string => typeof v === 'string')
+            : [],
+        dailyProKeys:
+          sameDay && Array.isArray(p.dailyProKeys)
+            ? p.dailyProKeys.filter((v): v is string => typeof v === 'string')
+            : [],
+        todayCompletedKeys:
+          sameDay && Array.isArray(p.todayCompletedKeys)
+            ? p.todayCompletedKeys.filter(
+                (v): v is string => typeof v === 'string'
+              )
+            : [],
+      };
+    }
+  } catch {
+    // ignore
   }
-  return children.find((c) => c.outcome === 'wrong') ?? children[0];
+  return {
+    studiedKeys: [],
+    dailyDateKey: '',
+    dailyMyKeys: [],
+    dailyProKeys: [],
+    todayCompletedKeys: [],
+  };
+}
+
+function saveCycleState(sourceId: string, state: DojoCycleState): void {
+  try {
+    localStorage.setItem(cycleStorageKey(sourceId), JSON.stringify(state));
+  } catch {
+    // ignore
+  }
+}
+
+function pickRandomDistinct<T>(items: readonly T[], count: number): T[] {
+  if (count <= 0 || items.length === 0) return [];
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, count);
 }
 
 function extractMainLineMoves(sgfText: string): {
@@ -145,144 +209,149 @@ function extractMainLineMoves(sgfText: string): {
   };
 }
 
-function boardAtMove(
-  boardSize: number,
-  handicap: number,
-  moves: readonly GameMove[],
-  index: number
-): { stones: BoardStone[]; toPlay: StoneColor; lastMove: BoardPoint | null } {
-  const clamped = Math.max(0, Math.min(index, moves.length));
-  const slice = moves.slice(0, clamped);
-  const replayed = replayPositionWithCaptures(
-    boardSize as 9 | 13 | 19,
-    slice,
-    handicap
-  );
-  const stones: BoardStone[] = [];
-  for (let y = 0; y < boardSize; y += 1) {
-    for (let x = 0; x < boardSize; x += 1) {
-      const c = replayed.board[y]?.[x];
-      if (c === 'B' || c === 'W') stones.push({ x, y, color: c });
+function extractStudyBranches(
+  moment: GameKeyMoment,
+  playedPoint: BoardPoint | null
+): StudyBranchOption[] {
+  const roots = buildUnifiedMoveTree(moment.puzzle);
+  const rank = (o?: string) => (o === 'right' ? 0 : o === 'wrong' ? 1 : 2);
+  const sorted = [...roots].sort((a, b) => rank(a.outcome) - rank(b.outcome));
+  const seen = new Set<string>();
+  const letterBranches: StudyBranchOption[] = [];
+  let playedBranch: StudyBranchOption | null = null;
+
+  for (const root of sorted) {
+    if (root.pass || root.x === undefined || root.y === undefined) continue;
+    const k = `${root.x},${root.y}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const outcome = root.outcome ?? 'unknown';
+    const seq: GameMove[] = [nodeToGameMove(root)];
+    let cur = root;
+    let guard = 0;
+    while (cur.children.length > 0 && guard < 80) {
+      guard += 1;
+      const next =
+        cur.children.find((c) => c.outcome === outcome) ?? cur.children[0];
+      if (!next) break;
+      seq.push(nodeToGameMove(next));
+      cur = next;
     }
+    const isPlayed =
+      playedPoint !== null &&
+      root.x === playedPoint.x &&
+      root.y === playedPoint.y;
+    if (isPlayed) {
+      playedBranch = {
+        label: '',
+        isPlayedMove: true,
+        x: root.x,
+        y: root.y,
+        outcome: moment.kind === 'brilliant' ? 'right' : 'wrong',
+        moves: seq,
+      };
+      continue;
+    }
+    if (letterBranches.length >= 12) continue;
+    letterBranches.push({
+      label: String.fromCharCode(65 + letterBranches.length),
+      x: root.x,
+      y: root.y,
+      outcome,
+      moves: seq,
+    });
   }
-  const latest = slice[slice.length - 1];
-  const lastMove =
-    latest && latest.type === 'play' ? { x: latest.x, y: latest.y } : null;
-  return { stones, toPlay: replayed.toPlay, lastMove };
+
+  if (!playedBranch && playedPoint) {
+    playedBranch = {
+      label: '',
+      isPlayedMove: true,
+      x: playedPoint.x,
+      y: playedPoint.y,
+      outcome: moment.kind === 'brilliant' ? 'right' : 'wrong',
+      moves: [],
+    };
+  }
+  return playedBranch ? [...letterBranches, playedBranch] : letterBranches;
 }
 
 export function TeacherDojoPage() {
   const { profile } = useAuth();
   const { t } = useI18n();
   const d = t.dojo;
+  const ls = t.classPage.liveStage;
 
   const todayKey = useMemo(() => getTodayDateKey(), []);
-  const dayIdx = useMemo(() => getDayIndex(), []);
 
-  const [activeTab, setActiveTab] = useState<DojoTab>('tsumego');
-  const [dailyRec, setDailyRec] = useState<DailyDojoRecord>(() =>
-    loadDailyDojoRecord(todayKey)
+  const [activeTab, setActiveTab] = useState<DojoTab>('study');
+  const [config, setConfig] = useState<DojoConfig>(loadDojoConfig);
+  const [cycle, setCycle] = useState<DojoCycleState>(() =>
+    loadCycleState(config.sourceLectureId, todayKey)
   );
   const [progress, setProgress] = useState<AcademyProgressDoc>(emptyProgress);
 
-  // Pool & Original Pro Games state (loaded on demand)
-  const [poolPuzzles, setPoolPuzzles] = useState<PoolPuzzleDoc[]>([]);
-  const [vaultPuzzles, setVaultPuzzles] = useState<PoolPuzzleDoc[]>([]);
-  const [proGames, setProGames] = useState<OriginalGameDoc[]>([]);
+  const [lectures, setLectures] = useState<LectureDoc[]>([]);
+  const [origGamesByKey, setOrigGamesByKey] = useState<
+    Map<string, OriginalGameDoc>
+  >(() => new Map());
   const [analyses, setAnalyses] = useState<Map<string, GameAnalysisDoc>>(
     () => new Map()
   );
+  const [lectureExtraPuzzles, setLectureExtraPuzzles] = useState<
+    PoolPuzzleDoc[]
+  >([]);
+  const [vaultPuzzles, setVaultPuzzles] = useState<PoolPuzzleDoc[]>([]);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Tab 1: 15-min Fun with Tsumego controls
-  const [sourceFilter, setSourceFilter] = useState<'all' | PuzzleSourceCategory>('all');
-  const [levelFilter, setLevelFilter] = useState<'all' | PuzzleLevel>('all');
-  const [topicFilter, setTopicFilter] = useState<string>('死活');
-  const [sprintDuration, setSprintDuration] = useState<WarmupDurationSec>(900);
-  const [sprintMode, setSprintMode] = useState<WarmupMode>('set');
-  const [sprintDepth, setSprintDepth] = useState<WarmupMoveDepth>(0);
-  const [sprintKey, setSprintKey] = useState(0);
-  const [lastResult, setLastResult] = useState<WarmupResultEntry | null>(null);
-
-  // Tab 2: Study Vault single-puzzle interactive practice OR batch WarmupRunner
-  const [vaultRunMode, setVaultRunMode] = useState<'browse' | 'sprint'>('browse');
-  const [vaultSprintKey, setVaultSprintKey] = useState(0);
-  const [activeVaultIdx, setActiveVaultIdx] = useState(0);
-  const [vaultPlayedMoves, setVaultPlayedMoves] = useState<GameMove[]>([]);
-  const [vaultCursor, setVaultCursor] = useState<WarmupMoveNode[]>([]);
-  const [vaultPuzzleState, setVaultPuzzleState] = useState<
-    'playing' | 'waiting' | 'solved' | 'wrong'
-  >('playing');
-  const [vaultMissedThisTry, setVaultMissedThisTry] = useState(false);
-  const [vaultZoomLocal, setVaultZoomLocal] = useState(true);
-  const vaultTimerRef = useRef<number | null>(null);
-
-  // Tab 3: Practice Rengo (Daily 2 Pro Games)
-  const [proPairOffset, setProPairOffset] = useState(0);
-  const [selectedProKey, setSelectedProKey] = useState<string>('');
-  const [rengoMode, setRengoMode] = useState<RengoMode>('key_moves');
-  const [rengoColor, setRengoColor] = useState<StoneColor>('B');
-  const [rengoStartMove, setRengoStartMove] = useState<number>(30);
-  const [rengoMoveIdx, setRengoMoveIdx] = useState<number>(0);
-  const [rengoKeyMomentIdx, setRengoKeyMomentIdx] = useState<number>(0);
-  const [rengoLastGuess, setRengoLastGuess] = useState<{
-    pt: BoardPoint;
-    verdict: 'exact' | 'good' | 'miss';
-    proMove: BoardPoint | null;
-    proGtp: string;
-  } | null>(null);
-  const [rengoHintActive, setRengoHintActive] = useState(false);
-  const [rengoStats, setRengoStats] = useState({
-    attempts: 0,
-    hits: 0,
-    streak: 0,
-  });
-  const rengoAutoTimerRef = useRef<number | null>(null);
-
-  const updateDaily = useCallback(
-    (updater: (prev: DailyDojoRecord) => DailyDojoRecord) => {
-      setDailyRec((prev) => {
-        const next = updater(prev);
-        saveDailyDojoRecord(next);
-        return next;
-      });
-    },
-    []
+  // Study Board state (Tab 1)
+  const [activeStudyKey, setActiveStudyKey] = useState<string>('');
+  const [studyMoveIdx, setStudyMoveIdx] = useState<number>(0);
+  const [activeBranch, setActiveBranch] = useState<ActiveStudyBranch | null>(
+    null
   );
+  const [trialMoves, setTrialMoves] = useState<ClassroomTrialMove[]>([]);
+  const [stoneMode, setStoneMode] = useState<'auto' | 'B' | 'W'>('auto');
 
-  useEffect(() => {
-    return () => {
-      if (vaultTimerRef.current !== null) window.clearTimeout(vaultTimerRef.current);
-      if (rengoAutoTimerRef.current !== null) {
-        window.clearTimeout(rengoAutoTimerRef.current);
-      }
-    };
-  }, []);
+  // Challenge scope (Tab 2)
+  const [challengeScope, setChallengeScope] = useState<
+    'today_studied' | 'today_all' | 'lecture_puzzles' | string
+  >('today_studied');
 
-  // Subscribe to teacher's own single-doc AcademyProgress (Study Vault + Mastered + SRS!)
+  // Subscribe to teacher's Study Vault progress (1 Spark-safe summary doc!)
   useEffect(() => {
     if (!profile) return;
     return subscribeToStudentProgress(profile.uid, setProgress, () => {});
   }, [profile]);
 
-  // Load problem pool + Pro Original Games + merged analyses once on mount (Spark-safe!)
+  // Load lectures, original games, and merged analyses once on mount
   useEffect(() => {
     if (!profile) return;
     let cancelled = false;
     setLoading(true);
     Promise.all([
-      queryProblemPool({ kind: 'puzzle', maxResults: 400 }),
+      listLectures(),
       listOriginalGames(),
       listMergedGameAnalyses(),
     ])
-      .then(([poolList, origList, mergedRes]) => {
+      .then(([lecList, origList, mergedRes]) => {
         if (cancelled) return;
-        setPoolPuzzles(poolList);
-        const pros = origList.filter((g) => g.category === 'pro');
-        setProGames(pros);
+        setLectures(lecList);
+        const origMap = new Map<string, OriginalGameDoc>();
+        for (const o of origList) origMap.set(o.gameKey, o);
+        setOrigGamesByKey(origMap);
         setAnalyses(mergedRes.analyses);
+
+        // Auto-select the first lecture that has featuredGames if user hasn't picked one yet
+        setConfig((prev) => {
+          if (prev.sourceLectureId) return prev;
+          const withGames = lecList.find((l) => l.featuredGames.length > 0);
+          const nextId = withGames ? withGames.id : '__all_library__';
+          const nextCfg = { ...prev, sourceLectureId: nextId };
+          saveDojoConfig(nextCfg);
+          return nextCfg;
+        });
       })
       .catch((err) => {
         if (!cancelled) {
@@ -297,7 +366,38 @@ export function TeacherDojoPage() {
     };
   }, [profile]);
 
-  // Fetch exact Study Vault puzzle documents whenever vaultPuzzleIds changes
+  // Reload per-source cycle state whenever selected lecture changes
+  useEffect(() => {
+    if (!config.sourceLectureId) return;
+    setCycle(loadCycleState(config.sourceLectureId, todayKey));
+  }, [config.sourceLectureId, todayKey]);
+
+  const selectedLecture = useMemo(
+    () =>
+      config.sourceLectureId && config.sourceLectureId !== '__all_library__'
+        ? lectures.find((l) => l.id === config.sourceLectureId) ?? null
+        : null,
+    [lectures, config.sourceLectureId]
+  );
+
+  // Load any direct puzzles attached to the selected Lecture (optional extra pool)
+  useEffect(() => {
+    if (!selectedLecture || selectedLecture.puzzleIds.length === 0) {
+      setLectureExtraPuzzles([]);
+      return;
+    }
+    let cancelled = false;
+    fetchPuzzlesByIds(selectedLecture.puzzleIds)
+      .then((docs) => {
+        if (!cancelled) setLectureExtraPuzzles(docs);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedLecture]);
+
+  // Load Vault (Missed) puzzles whenever vaultPuzzleIds updates
   const vaultIdsKey = progress.vaultPuzzleIds.join(',');
   useEffect(() => {
     if (progress.vaultPuzzleIds.length === 0) {
@@ -315,1337 +415,1174 @@ export function TeacherDojoPage() {
     };
   }, [vaultIdsKey, progress.vaultPuzzleIds]);
 
-  // Filtered puzzles for Tab 1 (Fun with Tsumego)
-  const filteredPoolPuzzles = useMemo(() => {
-    const filtered = poolPuzzles.filter((p) => {
-      if (sourceFilter !== 'all' && p.sourceCategory !== sourceFilter) {
-        return false;
-      }
-      if (levelFilter !== 'all' && !puzzleHasLevel(p, levelFilter)) {
-        return false;
-      }
-      if (topicFilter !== 'all') {
-        const topics = p.topic ?? [];
-        if (!topics.includes(topicFilter)) return false;
-      }
-      return true;
-    });
-    return shuffleArray(filtered);
-  }, [poolPuzzles, sourceFilter, levelFilter, topicFilter, sprintKey]);
+  // Build available candidate games (My Games = teacher, Pro Games = pro) from selected Lecture OR All Library
+  const { allMyPool, allProPool } = useMemo(() => {
+    const myList: OriginalGameDoc[] = [];
+    const proList: OriginalGameDoc[] = [];
 
-  const sprintWarmupPuzzles = useMemo<WarmupPuzzle[]>(
-    () => filteredPoolPuzzles.slice(0, 60).map(fromAcademyPuzzle),
-    [filteredPoolPuzzles]
+    if (selectedLecture) {
+      for (const fg of selectedLecture.featuredGames) {
+        const docItem = origGamesByKey.get(fg.gameKey);
+        if (!docItem) continue;
+        if (fg.category === 'teacher') myList.push(docItem);
+        else if (fg.category === 'pro') proList.push(docItem);
+      }
+    } else {
+      for (const docItem of origGamesByKey.values()) {
+        if (docItem.category === 'teacher') myList.push(docItem);
+        else if (docItem.category === 'pro') proList.push(docItem);
+      }
+    }
+    return { allMyPool: myList, allProPool: proList };
+  }, [selectedLecture, origGamesByKey]);
+
+  const studiedSet = useMemo(
+    () => new Set(cycle.studiedKeys),
+    [cycle.studiedKeys]
   );
 
-  const vaultWarmupPuzzles = useMemo<WarmupPuzzle[]>(
-    () => vaultPuzzles.map(fromAcademyPuzzle),
+  const remainingMyPool = useMemo(
+    () => allMyPool.filter((g) => !studiedSet.has(g.gameKey)),
+    [allMyPool, studiedSet]
+  );
+  const remainingProPool = useMemo(
+    () => allProPool.filter((g) => !studiedSet.has(g.gameKey)),
+    [allProPool, studiedSet]
+  );
+
+  const updateCycle = useCallback(
+    (updater: (prev: DojoCycleState) => DojoCycleState) => {
+      setCycle((prev) => {
+        const next = updater(prev);
+        if (config.sourceLectureId) {
+          saveCycleState(config.sourceLectureId, next);
+        }
+        return next;
+      });
+    },
+    [config.sourceLectureId]
+  );
+
+  const updateConfig = (patch: Partial<DojoConfig>) => {
+    setConfig((prev) => {
+      const next = { ...prev, ...patch };
+      saveDojoConfig(next);
+      return next;
+    });
+  };
+
+  // Draw today's fresh random games (strictly excluding already-studied keys!)
+  const drawTodayGames = useCallback(
+    (overrideStudied?: string[], overrideCfg?: DojoConfig) => {
+      const cfg = overrideCfg ?? config;
+      const doneSet = new Set(overrideStudied ?? cycle.studiedKeys);
+      const availMy = allMyPool.filter((g) => !doneSet.has(g.gameKey));
+      const availPro = allProPool.filter((g) => !doneSet.has(g.gameKey));
+      const pickedMy = pickRandomDistinct(availMy, cfg.myGamesPerDay).map(
+        (g) => g.gameKey
+      );
+      const pickedPro = pickRandomDistinct(availPro, cfg.proGamesPerDay).map(
+        (g) => g.gameKey
+      );
+      updateCycle((prev) => ({
+        ...prev,
+        studiedKeys: overrideStudied ?? prev.studiedKeys,
+        dailyDateKey: todayKey,
+        dailyMyKeys: pickedMy,
+        dailyProKeys: pickedPro,
+        todayCompletedKeys: overrideStudied ? [] : prev.todayCompletedKeys,
+      }));
+      const firstKey = pickedMy[0] ?? pickedPro[0] ?? '';
+      if (firstKey) setActiveStudyKey(firstKey);
+    },
+    [allMyPool, allProPool, config, cycle.studiedKeys, todayKey, updateCycle]
+  );
+
+  // Auto-draw once on first visit of the day once games are loaded
+  useEffect(() => {
+    if (loading || !config.sourceLectureId) return;
+    if (allMyPool.length === 0 && allProPool.length === 0) return;
+    if (
+      cycle.dailyDateKey === todayKey &&
+      (cycle.dailyMyKeys.length > 0 || cycle.dailyProKeys.length > 0)
+    ) {
+      return;
+    }
+    if (remainingMyPool.length > 0 || remainingProPool.length > 0) {
+      drawTodayGames();
+    }
+  }, [
+    loading,
+    config.sourceLectureId,
+    allMyPool.length,
+    allProPool.length,
+    cycle.dailyDateKey,
+    cycle.dailyMyKeys.length,
+    cycle.dailyProKeys.length,
+    remainingMyPool.length,
+    remainingProPool.length,
+    todayKey,
+    drawTodayGames,
+  ]);
+
+  const todayGames = useMemo(() => {
+    const out: OriginalGameDoc[] = [];
+    const seen = new Set<string>();
+    for (const k of [...cycle.dailyMyKeys, ...cycle.dailyProKeys]) {
+      if (seen.has(k)) continue;
+      const g = origGamesByKey.get(k);
+      if (g) {
+        seen.add(k);
+        out.push(g);
+      }
+    }
+    return out;
+  }, [cycle.dailyMyKeys, cycle.dailyProKeys, origGamesByKey]);
+
+  // Keep activeStudyKey synced to first game of today if empty
+  useEffect(() => {
+    if (todayGames.length === 0) return;
+    if (!activeStudyKey || !todayGames.some((g) => g.gameKey === activeStudyKey)) {
+      setActiveStudyKey(todayGames[0].gameKey);
+    }
+  }, [todayGames, activeStudyKey]);
+
+  const activeStudyGame = useMemo(
+    () =>
+      todayGames.find((g) => g.gameKey === activeStudyKey) ??
+      todayGames[0] ??
+      null,
+    [todayGames, activeStudyKey]
+  );
+
+  const activeStudyParsed = useMemo(() => {
+    if (!activeStudyGame?.sgf) {
+      return { boardSize: 19, handicap: 0, moves: [] as GameMove[] };
+    }
+    try {
+      return extractMainLineMoves(activeStudyGame.sgf);
+    } catch {
+      return { boardSize: 19, handicap: 0, moves: [] as GameMove[] };
+    }
+  }, [activeStudyGame]);
+
+  const activeStudyMoments = useMemo<GameKeyMoment[]>(() => {
+    if (!activeStudyGame) return [];
+    return (
+      analyses.get(toOriginalAnalysisId(activeStudyGame.gameKey))?.moments ?? []
+    );
+  }, [activeStudyGame, analyses]);
+
+  // Reset board cursor when switching today's study game
+  useEffect(() => {
+    setActiveBranch(null);
+    setTrialMoves([]);
+    setStudyMoveIdx(0);
+  }, [activeStudyGame?.gameKey]);
+
+  const currentStudyMoment = useMemo(
+    () => activeStudyMoments.find((m) => m.moveNumber === studyMoveIdx) ?? null,
+    [activeStudyMoments, studyMoveIdx]
+  );
+
+  const playedPointAtStudyMove = useMemo<BoardPoint | null>(() => {
+    if (studyMoveIdx < 1) return null;
+    const mv = activeStudyParsed.moves[studyMoveIdx - 1];
+    return mv && mv.type === 'play' ? { x: mv.x, y: mv.y } : null;
+  }, [activeStudyParsed.moves, studyMoveIdx]);
+
+  const studyBranches = useMemo<StudyBranchOption[]>(() => {
+    const target = activeBranch?.moment ?? currentStudyMoment;
+    if (!target) return [];
+    const mv = activeStudyParsed.moves[target.moveNumber - 1];
+    const playedPt =
+      mv && mv.type === 'play'
+        ? { x: mv.x, y: mv.y }
+        : playedPointAtStudyMove;
+    return extractStudyBranches(target, playedPt);
+  }, [
+    activeBranch,
+    currentStudyMoment,
+    activeStudyParsed.moves,
+    playedPointAtStudyMove,
+  ]);
+
+  const studyBaseBoard = useMemo(() => {
+    if (activeBranch) {
+      const m = activeBranch.moment;
+      const snap = replayVariationToStep(
+        m.puzzle.boardSize,
+        m.puzzle.stones,
+        m.puzzle.toPlay,
+        activeBranch.moves,
+        activeBranch.step
+      );
+      return {
+        boardSize: m.puzzle.boardSize,
+        stones: snap.stones,
+        lastMove: snap.lastMove,
+        toPlay: snap.toPlay,
+      };
+    }
+    const pos = replayPositionWithCaptures(
+      activeStudyParsed.boardSize as BoardSize,
+      activeStudyParsed.moves.slice(0, studyMoveIdx),
+      activeStudyParsed.handicap
+    );
+    const stones: BoardStone[] = [];
+    for (let y = 0; y < activeStudyParsed.boardSize; y += 1) {
+      for (let x = 0; x < activeStudyParsed.boardSize; x += 1) {
+        const c = pos.board[y][x];
+        if (c) stones.push({ x, y, color: c });
+      }
+    }
+    const lastMv =
+      studyMoveIdx > 0 ? activeStudyParsed.moves[studyMoveIdx - 1] : null;
+    const lastMove =
+      lastMv && lastMv.type === 'play' ? { x: lastMv.x, y: lastMv.y } : null;
+    const toPlay: StoneColor =
+      lastMv?.color === 'B'
+        ? 'W'
+        : lastMv?.color === 'W'
+          ? 'B'
+          : activeStudyParsed.handicap >= 2
+            ? 'W'
+            : 'B';
+    return {
+      boardSize: activeStudyParsed.boardSize,
+      stones,
+      lastMove,
+      toPlay,
+    };
+  }, [activeBranch, activeStudyParsed, studyMoveIdx]);
+
+  const studyRenderedBoard = useMemo(() => {
+    if (trialMoves.length === 0) {
+      return {
+        stones: studyBaseBoard.stones,
+        lastMove: studyBaseBoard.lastMove,
+      };
+    }
+    return computeBoardWithTrialMoves(
+      studyBaseBoard.boardSize,
+      studyBaseBoard.stones,
+      trialMoves
+    );
+  }, [studyBaseBoard, trialMoves]);
+
+  const effectiveStudyColor = useMemo<StoneColor>(() => {
+    if (stoneMode === 'B' || stoneMode === 'W') return stoneMode;
+    if (trialMoves.length > 0) {
+      return trialMoves[trialMoves.length - 1].color === 'B' ? 'W' : 'B';
+    }
+    return studyBaseBoard.toPlay;
+  }, [stoneMode, trialMoves, studyBaseBoard.toPlay]);
+
+  const studyBranchMarkers = useMemo<BoardBranchMarker[]>(() => {
+    if (activeBranch || !currentStudyMoment) return [];
+    return studyBranches.map((b) => ({
+      x: b.x,
+      y: b.y,
+      label: b.isPlayedMove ? '' : b.label,
+      outcome: b.outcome,
+    }));
+  }, [activeBranch, currentStudyMoment, studyBranches]);
+
+  const stepStudyMain = (nextIdx: number) => {
+    const clamped = Math.max(
+      0,
+      Math.min(activeStudyParsed.moves.length, nextIdx)
+    );
+    setActiveBranch(null);
+    setTrialMoves([]);
+    setStudyMoveIdx(clamped);
+  };
+
+  const handleStudyBoardAction = (
+    x: number,
+    y: number,
+    button: 'left' | 'right'
+  ) => {
+    if (button === 'right') {
+      setTrialMoves((prev) => prev.slice(0, -1));
+      return;
+    }
+    if (!activeBranch && currentStudyMoment) {
+      const hit = studyBranches.find(
+        (b) => b.x === x && b.y === y && Boolean(b.label)
+      );
+      if (hit) {
+        setTrialMoves([]);
+        setActiveBranch({
+          moment: currentStudyMoment,
+          label: hit.label,
+          outcome: hit.outcome,
+          moves: hit.moves,
+          step: Math.min(1, hit.moves.length),
+        });
+        playStoneClick();
+        return;
+      }
+    }
+    if (studyRenderedBoard.stones.some((s) => s.x === x && s.y === y)) return;
+    setTrialMoves((prev) => [
+      ...prev,
+      {
+        x,
+        y,
+        color: effectiveStudyColor,
+        byUid: profile?.uid ?? '',
+        byName: 'Self',
+      },
+    ]);
+    playStoneClick();
+  };
+
+  const handleMarkGameStudied = (gameKey: string) => {
+    updateCycle((prev) => ({
+      ...prev,
+      studiedKeys: prev.studiedKeys.includes(gameKey)
+        ? prev.studiedKeys
+        : [...prev.studiedKeys, gameKey],
+      todayCompletedKeys: prev.todayCompletedKeys.includes(gameKey)
+        ? prev.todayCompletedKeys
+        : [...prev.todayCompletedKeys, gameKey],
+    }));
+    setNotice(d.markedStudiedNotice);
+  };
+
+  const handleRestartNewRound = () => {
+    setNotice(d.newRoundStartedNotice);
+    drawTodayGames([]);
+  };
+
+  // Exhausted check: did we run out of unstudied My Games or Pro Games?
+  const myPoolExhausted =
+    config.myGamesPerDay > 0 &&
+    allMyPool.length > 0 &&
+    remainingMyPool.length === 0;
+  const proPoolExhausted =
+    config.proGamesPerDay > 0 &&
+    allProPool.length > 0 &&
+    remainingProPool.length === 0;
+  const anyPoolExhausted = myPoolExhausted || proPoolExhausted;
+
+  // Build Challenge Items for Tab 2 based on selected scope
+  const challengeItems = useMemo<DojoChallengeItem[]>(() => {
+    const buildFromGames = (
+      gamesList: readonly OriginalGameDoc[]
+    ): DojoChallengeItem[] => {
+      const out: DojoChallengeItem[] = [];
+      for (const g of gamesList) {
+        const analysis = analyses.get(toOriginalAnalysisId(g.gameKey));
+        const label = `● ${g.blackName || g.fileName}${g.whiteName ? ` vs ○ ${g.whiteName}` : ''}`;
+        for (const m of analysis?.moments ?? []) {
+          out.push({
+            id: m.savedPoolId || m.puzzle.id,
+            puzzle: {
+              ...m.puzzle,
+              sourceGame: g.fileName,
+              sourceCategory: g.category,
+            },
+            sourceLabel: label,
+          });
+        }
+      }
+      return out;
+    };
+
+    if (challengeScope === 'lecture_puzzles') {
+      return lectureExtraPuzzles.map((p) => ({
+        id: p.id,
+        puzzle: p,
+        sourceLabel: selectedLecture?.title,
+      }));
+    }
+    if (challengeScope === 'today_studied') {
+      const studiedToday = todayGames.filter((g) =>
+        cycle.todayCompletedKeys.includes(g.gameKey)
+      );
+      return buildFromGames(studiedToday);
+    }
+    if (challengeScope === 'today_all') {
+      return buildFromGames(todayGames);
+    }
+    // Specific single gameKey
+    const one = origGamesByKey.get(challengeScope);
+    return one ? buildFromGames([one]) : [];
+  }, [
+    challengeScope,
+    todayGames,
+    cycle.todayCompletedKeys,
+    analyses,
+    lectureExtraPuzzles,
+    selectedLecture?.title,
+    origGamesByKey,
+  ]);
+
+  const vaultChallengeItems = useMemo<DojoChallengeItem[]>(
+    () =>
+      vaultPuzzles.map((p) => ({
+        id: p.id,
+        puzzle: p,
+        sourceLabel: p.sourceGame,
+      })),
     [vaultPuzzles]
   );
 
-  // Due SRS count
-  const dueSrsCount = useMemo(() => {
-    const now = Date.now();
-    return Object.values(progress.reviewSchedule).filter(
-      (item) => item.nextDueMs <= now
-    ).length;
-  }, [progress.reviewSchedule]);
-
-  // Handle Tab 1 Fun with Tsumego completion -> auto-log missed puzzles to Vault + log minutes!
-  const handleSprintComplete = async (result: WarmupResultEntry) => {
-    setLastResult(result);
-    updateDaily((prev) => ({
-      ...prev,
-      tsumegoSeconds: prev.tsumegoSeconds + Math.max(10, result.elapsedSec),
-    }));
-    if (!profile) return;
-    try {
-      await recordWorkbookRushSession({
-        uid: profile.uid,
-        solvedCount: result.solvedCount,
-        cleanFirstTryCount: result.cleanFirstTryCount,
-        missedPuzzleIds: result.missedPuzzleIds,
-      });
-      setNotice(
-        fmt(d.sprintSavedNotice, {
-          solved: result.solvedCount,
-          missed: result.missedPuzzleIds.length,
-        })
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  // Handle Vault batch sprint completion -> graduate cleanly solved puzzles out of Vault!
-  const handleVaultSprintComplete = async (result: WarmupResultEntry) => {
-    updateDaily((prev) => ({
-      ...prev,
-      tsumegoSeconds: prev.tsumegoSeconds + Math.max(10, result.elapsedSec),
-      vaultSolvedToday: prev.vaultSolvedToday + result.solvedCount,
-    }));
-    if (!profile) return;
-    try {
-      const missedSet = new Set(result.missedPuzzleIds);
-      const solvedCleanIds = vaultPuzzles
-        .slice(0, result.attemptedCount)
-        .map((p) => p.id)
-        .filter((id) => !missedSet.has(id));
-      for (const pid of solvedCleanIds) {
-        await recordWorkbookPuzzleOutcome({
-          uid: profile.uid,
-          puzzleId: pid,
-          solvedClean: true,
-          fromVault: true,
-        });
+  // Automatically persist any missed puzzle into problemPool + teacher's Study Vault!
+  const handleRecordMiss = useCallback(
+    async (item: DojoChallengeItem) => {
+      if (!profile) return;
+      try {
+        const poolId = await savePuzzleToPool(
+          {
+            ...item.puzzle,
+            id: item.id,
+            status: 'ready',
+          },
+          profile.uid
+        );
+        await addPuzzlesToStudyVault(profile.uid, [poolId]);
+        setNotice(d.missedAddedToVaultNotice);
+      } catch {
+        // non-blocking
       }
-      setNotice(
-        fmt(d.vaultClearedNotice, { count: solvedCleanIds.length })
-      );
-      setVaultRunMode('browse');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  // Add all teacher self-game puzzles into personal Vault in 1 click!
-  const handleImportMyTeacherPuzzlesToVault = async () => {
-    if (!profile) return;
-    const teacherIds = poolPuzzles
-      .filter((p) => p.sourceCategory === 'teacher')
-      .map((p) => p.id);
-    if (teacherIds.length === 0) {
-      setNotice(d.noTeacherPuzzlesNotice);
-      return;
-    }
-    try {
-      const added = await addPuzzlesToStudyVault(profile.uid, teacherIds);
-      setNotice(fmt(d.addedTeacherToVaultNotice, { count: added }));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  // Active single Vault puzzle interactive state
-  const currentVaultPuzzle = vaultPuzzles[activeVaultIdx] ?? vaultPuzzles[0] ?? null;
-  const currentVaultWarmup = useMemo(
-    () => (currentVaultPuzzle ? fromAcademyPuzzle(currentVaultPuzzle) : null),
-    [currentVaultPuzzle]
+    },
+    [profile, d.missedAddedToVaultNotice]
   );
 
-  const resetCurrentVaultBoard = useCallback((wp: WarmupPuzzle | null) => {
-    if (vaultTimerRef.current !== null) {
-      window.clearTimeout(vaultTimerRef.current);
-      vaultTimerRef.current = null;
-    }
-    setVaultPlayedMoves([]);
-    setVaultCursor(wp?.moves ?? []);
-    setVaultPuzzleState('playing');
-    setVaultMissedThisTry(false);
-  }, []);
-
-  useEffect(() => {
-    resetCurrentVaultBoard(currentVaultWarmup);
-  }, [currentVaultWarmup?.id, resetCurrentVaultBoard]);
-
-  const vaultRendered = useMemo(() => {
-    if (!currentVaultWarmup) {
-      return { stones: [] as BoardStone[], lastMove: null as BoardPoint | null, toPlay: 'B' as StoneColor };
-    }
-    return replayVariationToStep(
-      currentVaultWarmup.boardSize,
-      currentVaultWarmup.stones,
-      currentVaultWarmup.toPlay,
-      vaultPlayedMoves,
-      vaultPlayedMoves.length
-    );
-  }, [currentVaultWarmup, vaultPlayedMoves]);
-
-  const vaultCrop = useMemo(() => {
-    if (!currentVaultWarmup || !vaultZoomLocal || currentVaultWarmup.boardSize <= 9) {
-      return null;
-    }
-    const pts: BoardPoint[] = currentVaultWarmup.stones.map((s) => ({
-      x: s.x,
-      y: s.y,
-    }));
-    for (const m of currentVaultWarmup.moves) {
-      if (m.x !== undefined && m.y !== undefined) pts.push({ x: m.x, y: m.y });
-    }
-    return pts.length > 0
-      ? computeCropBounds(currentVaultWarmup.boardSize, pts, 3)
-      : null;
-  }, [currentVaultWarmup, vaultZoomLocal]);
-
-  const handleVaultBoardClick = async (x: number, y: number) => {
-    if (!currentVaultWarmup || !profile || vaultPuzzleState !== 'playing') return;
-    if (vaultRendered.stones.some((s) => s.x === x && s.y === y)) return;
-
-    const match = vaultCursor.find((n) => !n.pass && n.x === x && n.y === y);
-    if (!match) {
-      playWrongTone();
-      setVaultMissedThisTry(true);
-      setVaultPuzzleState('wrong');
-      return;
-    }
-
-    playStoneClick();
-    const move: GameMove = { type: 'play', color: match.color, x, y };
-    const nextMoves = [...vaultPlayedMoves, move];
-    setVaultPlayedMoves(nextMoves);
-
-    if (match.outcome === 'wrong') {
-      playWrongTone();
-      setVaultMissedThisTry(true);
-      setVaultPuzzleState('wrong');
-      return;
-    }
-
-    const reply = getPreferredReply(match.children, 'right');
-    if (!reply) {
-      playCorrectChime();
-      setVaultPuzzleState('solved');
-      updateDaily((prev) => ({
-        ...prev,
-        vaultSolvedToday: prev.vaultSolvedToday + 1,
-      }));
-      if (!vaultMissedThisTry) {
+  const handleMarkVaultMastered = useCallback(
+    async (item: DojoChallengeItem) => {
+      if (!profile) return;
+      try {
         await recordWorkbookPuzzleOutcome({
           uid: profile.uid,
-          puzzleId: currentVaultWarmup.id,
+          puzzleId: item.id,
           solvedClean: true,
           fromVault: true,
         });
         setNotice(d.vaultGraduatedNotice);
-      }
-      return;
-    }
-
-    setVaultPuzzleState('waiting');
-    vaultTimerRef.current = window.setTimeout(() => {
-      const oppMove: GameMove =
-        reply.pass || reply.x === undefined || reply.y === undefined
-          ? { type: 'pass', color: reply.color }
-          : { type: 'play', color: reply.color, x: reply.x, y: reply.y };
-      const afterOpp = [...nextMoves, oppMove];
-      setVaultPlayedMoves(afterOpp);
-      if (reply.children.length === 0) {
-        playCorrectChime();
-        setVaultPuzzleState('solved');
-        updateDaily((prev) => ({
-          ...prev,
-          vaultSolvedToday: prev.vaultSolvedToday + 1,
-        }));
-        if (!vaultMissedThisTry) {
-          void recordWorkbookPuzzleOutcome({
-            uid: profile.uid,
-            puzzleId: currentVaultWarmup.id,
-            solvedClean: true,
-            fromVault: true,
-          }).then(() => setNotice(d.vaultGraduatedNotice));
-        }
-      } else {
-        setVaultCursor(reply.children);
-        setVaultPuzzleState('playing');
-      }
-    }, 260);
-  };
-
-  // =========================================================================
-  // TAB 3: DAILY 2 PRO GAMES — PRACTICE RENGO (Guess-the-Move & Key Moments)
-  // =========================================================================
-  const dailyTwoProGames = useMemo(() => {
-    if (proGames.length === 0) return [] as OriginalGameDoc[];
-    // Prefer pro games that already have annotated key moments!
-    const sorted = [...proGames].sort((a, b) => {
-      const ma = analyses.get(toOriginalAnalysisId(a.gameKey))?.moments.length ?? 0;
-      const mb = analyses.get(toOriginalAnalysisId(b.gameKey))?.moments.length ?? 0;
-      if ((mb > 0 ? 1 : 0) !== (ma > 0 ? 1 : 0)) return (mb > 0 ? 1 : 0) - (ma > 0 ? 1 : 0);
-      return a.gameKey.localeCompare(b.gameKey);
-    });
-    const start = ((dayIdx * 2 + proPairOffset * 2) % sorted.length + sorted.length) % sorted.length;
-    const pair: OriginalGameDoc[] = [sorted[start]];
-    if (sorted.length > 1) {
-      pair.push(sorted[(start + 1) % sorted.length]);
-    }
-    return pair;
-  }, [proGames, analyses, dayIdx, proPairOffset]);
-
-  useEffect(() => {
-    if (!selectedProKey && dailyTwoProGames[0]) {
-      setSelectedProKey(dailyTwoProGames[0].gameKey);
-    }
-  }, [selectedProKey, dailyTwoProGames]);
-
-  const activeProGame = useMemo(
-    () => proGames.find((g) => g.gameKey === selectedProKey) ?? dailyTwoProGames[0] ?? null,
-    [proGames, selectedProKey, dailyTwoProGames]
-  );
-
-  const parsedProGame = useMemo(() => {
-    if (!activeProGame) return null;
-    try {
-      return extractMainLineMoves(activeProGame.sgf);
-    } catch {
-      return null;
-    }
-  }, [activeProGame]);
-
-  const activeProMoments = useMemo<GameKeyMoment[]>(() => {
-    if (!activeProGame) return [];
-    return analyses.get(toOriginalAnalysisId(activeProGame.gameKey))?.moments ?? [];
-  }, [activeProGame, analyses]);
-
-  // Reset Rengo session when game / mode / color / startMove changes
-  const resetRengoSession = useCallback(
-    (
-      parsed: { moves: GameMove[] } | null,
-      mode: RengoMode,
-      color: StoneColor,
-      startMv: number,
-      moments: readonly GameKeyMoment[]
-    ) => {
-      if (rengoAutoTimerRef.current !== null) {
-        window.clearTimeout(rengoAutoTimerRef.current);
-        rengoAutoTimerRef.current = null;
-      }
-      setRengoLastGuess(null);
-      setRengoHintActive(false);
-      setRengoStats({ attempts: 0, hits: 0, streak: 0 });
-      setRengoKeyMomentIdx(0);
-
-      if (!parsed || parsed.moves.length === 0) {
-        setRengoMoveIdx(0);
-        return;
-      }
-      if (mode === 'key_moves' && moments.length > 0) {
-        setRengoMoveIdx(Math.max(0, moments[0].moveNumber - 1));
-        return;
-      }
-      let idx = Math.max(0, Math.min(startMv, parsed.moves.length - 1));
-      // Advance 1 move if it's opponent's turn so user always starts on their own turn!
-      if (parsed.moves[idx] && parsed.moves[idx].color !== color && idx + 1 < parsed.moves.length) {
-        idx += 1;
-      }
-      setRengoMoveIdx(idx);
-    },
-    []
-  );
-
-  useEffect(() => {
-    const effectiveMode: RengoMode =
-      rengoMode === 'key_moves' && activeProMoments.length === 0
-        ? 'coplay'
-        : rengoMode;
-    if (effectiveMode !== rengoMode) {
-      setRengoMode(effectiveMode);
-      return;
-    }
-    resetRengoSession(
-      parsedProGame,
-      effectiveMode,
-      rengoColor,
-      rengoStartMove,
-      activeProMoments
-    );
-  }, [
-    activeProGame?.gameKey,
-    rengoMode,
-    rengoColor,
-    rengoStartMove,
-    activeProMoments.length,
-    parsedProGame,
-    resetRengoSession,
-  ]);
-
-  const rengoBoard = useMemo(() => {
-    if (!parsedProGame) {
-      return { stones: [] as BoardStone[], toPlay: 'B' as StoneColor, lastMove: null as BoardPoint | null };
-    }
-    return boardAtMove(
-      parsedProGame.boardSize,
-      parsedProGame.handicap,
-      parsedProGame.moves,
-      rengoMoveIdx
-    );
-  }, [parsedProGame, rengoMoveIdx]);
-
-  const currentRengoMoment = useMemo(() => {
-    if (rengoMode === 'key_moves') {
-      return activeProMoments[rengoKeyMomentIdx] ?? null;
-    }
-    return (
-      activeProMoments.find((m) => m.moveNumber === rengoMoveIdx + 1) ?? null
-    );
-  }, [rengoMode, activeProMoments, rengoKeyMomentIdx, rengoMoveIdx]);
-
-  const advanceCoplayTurn = useCallback(
-    (fromIndex: number) => {
-      if (!parsedProGame) return;
-      // Step past user's move + opponent's reply to reach user's next turn
-      let nextIdx = fromIndex + 1;
-      if (nextIdx >= parsedProGame.moves.length) {
-        setRengoMoveIdx(parsedProGame.moves.length);
-        return;
-      }
-      setRengoMoveIdx(nextIdx);
-      if (parsedProGame.moves[nextIdx]?.color !== rengoColor) {
-        rengoAutoTimerRef.current = window.setTimeout(() => {
-          playStoneClick();
-          setRengoMoveIdx(Math.min(nextIdx + 1, parsedProGame.moves.length));
-          setRengoLastGuess(null);
-          setRengoHintActive(false);
-        }, 420);
-      } else {
-        setRengoLastGuess(null);
-        setRengoHintActive(false);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [parsedProGame, rengoColor]
+    [profile, d.vaultGraduatedNotice]
   );
-
-  const handleRengoNextKeyMoment = () => {
-    if (activeProMoments.length === 0) return;
-    const next = rengoKeyMomentIdx + 1;
-    if (next >= activeProMoments.length) {
-      if (activeProGame && !dailyRec.proGamesDoneIds.includes(activeProGame.gameKey)) {
-        updateDaily((prev) => ({
-          ...prev,
-          proGamesDoneIds: [...prev.proGamesDoneIds, activeProGame.gameKey],
-        }));
-      }
-      setNotice(d.rengo.finishedGameNotice);
-      return;
-    }
-    setRengoKeyMomentIdx(next);
-    setRengoMoveIdx(Math.max(0, activeProMoments[next].moveNumber - 1));
-    setRengoLastGuess(null);
-    setRengoHintActive(false);
-  };
-
-  const handleRengoBoardClick = (x: number, y: number) => {
-    if (!parsedProGame || !activeProGame) return;
-    if (rengoMoveIdx >= parsedProGame.moves.length) return;
-    if (rengoBoard.stones.some((s) => s.x === x && s.y === y)) return;
-
-    const targetMove = parsedProGame.moves[rengoMoveIdx];
-    if (!targetMove || targetMove.type !== 'play') {
-      advanceCoplayTurn(rengoMoveIdx);
-      return;
-    }
-
-    const proPt: BoardPoint = { x: targetMove.x, y: targetMove.y };
-    const proGtp = toGtpCoord(proPt.x, proPt.y, parsedProGame.boardSize);
-    const isExactPro = x === proPt.x && y === proPt.y;
-    const isGreenBest =
-      currentRengoMoment?.puzzle.rightMoves?.some(
-        (r) => 'x' in r && 'y' in r && r.x === x && r.y === y
-      ) ?? false;
-
-    const verdict: 'exact' | 'good' | 'miss' = isExactPro
-      ? 'exact'
-      : isGreenBest
-        ? 'good'
-        : 'miss';
-
-    if (verdict === 'miss') {
-      playWrongTone();
-    } else {
-      playCorrectChime();
-    }
-
-    setRengoLastGuess({
-      pt: { x, y },
-      verdict,
-      proMove: proPt,
-      proGtp,
-    });
-    setRengoStats((prev) => ({
-      attempts: prev.attempts + 1,
-      hits: prev.hits + (verdict === 'miss' ? 0 : 1),
-      streak: verdict === 'miss' ? 0 : prev.streak + 1,
-    }));
-
-    if (verdict !== 'miss' && rengoMode === 'coplay') {
-      rengoAutoTimerRef.current = window.setTimeout(() => {
-        advanceCoplayTurn(rengoMoveIdx);
-      }, 600);
-    }
-  };
-
-  const handleSaveRengoMomentToVault = async () => {
-    if (!profile || !currentRengoMoment || !activeProGame) return;
-    try {
-      const poolId =
-        currentRengoMoment.savedPoolId ||
-        (await savePuzzleToPool(
-          {
-            ...currentRengoMoment.puzzle,
-            sourceGame: activeProGame.fileName,
-            sourceCategory: 'pro',
-            moveNumber: currentRengoMoment.moveNumber,
-            level: '4d+',
-            levels: ['4d+'],
-            status: 'ready',
-          },
-          profile.uid
-        ));
-      await addPuzzlesToStudyVault(profile.uid, [poolId]);
-      setNotice(d.rengo.addedToVaultNotice);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleMarkProGameDone = () => {
-    if (!activeProGame) return;
-    if (!dailyRec.proGamesDoneIds.includes(activeProGame.gameKey)) {
-      updateDaily((prev) => ({
-        ...prev,
-        proGamesDoneIds: [...prev.proGamesDoneIds, activeProGame.gameKey],
-      }));
-    }
-    setNotice(d.rengo.finishedGameNotice);
-  };
 
   if (!profile) return null;
 
-  const tsumegoMinDone = Math.floor(dailyRec.tsumegoSeconds / 60);
-  const tsumegoPct = Math.min(100, Math.round((dailyRec.tsumegoSeconds / 900) * 100));
-  const proDoneCount = dailyRec.proGamesDoneIds.length;
+  const myTodayCount = cycle.dailyMyKeys.filter((k) =>
+    origGamesByKey.has(k)
+  ).length;
+  const proTodayCount = cycle.dailyProKeys.filter((k) =>
+    origGamesByKey.has(k)
+  ).length;
+  const studiedTodayCount = todayGames.filter((g) =>
+    cycle.todayCompletedKeys.includes(g.gameKey)
+  ).length;
 
   return (
-    <main className="mx-auto max-w-6xl space-y-5 px-4 py-6 sm:px-6">
-      {/* Header + 5D→6D Daily Routine Strip */}
-      <section className="rounded-2xl border border-amber-200/80 bg-gradient-to-br from-stone-900 via-stone-900 to-amber-950 p-5 text-white shadow-sm">
-        <div className="flex flex-wrap items-start justify-between gap-4">
+    <main className="mx-auto max-w-7xl space-y-4 px-4 py-5 sm:px-6">
+      {/* Header + Lecture & Daily Quota Bar */}
+      <section className="rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/20 px-3 py-0.5 text-[11px] font-bold text-amber-200">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
               🔥 {d.badge}
             </span>
-            <h1 className="mt-2 text-2xl font-extrabold tracking-tight">
+            <h1 className="mt-1.5 text-xl font-extrabold tracking-tight text-stone-900">
               {d.title}
             </h1>
-            <p className="mt-1 max-w-2xl text-xs text-stone-300">
-              {d.subtitle}
-            </p>
+            <p className="mt-0.5 text-xs text-stone-600">{d.subtitle}</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Link
               to="/sgf-library"
-              className="rounded-xl border border-white/20 bg-white/10 px-3.5 py-2 text-xs font-bold text-white hover:bg-white/20"
+              className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-800 hover:bg-stone-50"
             >
-              📚 {d.goUploadMyGameBtn}
+              📚 {d.goSgfLibraryBtn}
             </Link>
             <Link
-              to="/curriculum?tab=pool"
-              className="rounded-xl border border-white/20 bg-white/10 px-3.5 py-2 text-xs font-bold text-white hover:bg-white/20"
+              to="/curriculum?tab=lectures"
+              className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-800 hover:bg-stone-50"
             >
-              🧩 {t.curriculum.tabs.pool}
+              📘 {d.goLecturesBtn}
             </Link>
           </div>
         </div>
 
-        {/* Today's 3-Pillar High-Dan Checklist */}
-        <div className="mt-4 grid gap-3 sm:grid-cols-3">
-          <button
-            type="button"
-            onClick={() => setActiveTab('tsumego')}
-            className="cursor-pointer rounded-xl border border-white/15 bg-white/10 p-3 text-left transition hover:bg-white/15"
-          >
-            <div className="flex items-center justify-between text-xs font-bold">
-              <span>⏱ {d.dailyTsumegoGoal}</span>
-              <span className="text-amber-300">
-                {tsumegoMinDone} / 15 min {tsumegoMinDone >= 15 ? '✓' : ''}
-              </span>
-            </div>
-            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/15">
-              <div
-                className="h-full rounded-full bg-amber-400 transition-all"
-                style={{ width: `${tsumegoPct}%` }}
-              />
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('vault')}
-            className="cursor-pointer rounded-xl border border-white/15 bg-white/10 p-3 text-left transition hover:bg-white/15"
-          >
-            <div className="flex items-center justify-between text-xs font-bold">
-              <span>🔒 {d.dailyVaultGoal}</span>
-              <span className="text-emerald-300">
-                {fmt(d.vaultCountsShort, {
-                  vault: progress.vaultPuzzleIds.length,
-                  mastered: progress.masteredPuzzleIds.length,
-                })}
-              </span>
-            </div>
-            <p className="mt-1.5 text-[11px] text-stone-300">
-              {fmt(d.dueTodayShort, {
-                due: dueSrsCount,
-                done: dailyRec.vaultSolvedToday,
+        {/* Source Lecture Picker & Daily Draw Quotas */}
+        <div className="mt-3 flex flex-wrap items-center gap-2.5 border-t border-stone-100 pt-3 text-xs">
+          <label className="flex items-center gap-1.5 font-bold text-stone-700">
+            <span>📘 {d.sourceLectureLabel}:</span>
+            <select
+              value={config.sourceLectureId}
+              onChange={(e) => updateConfig({ sourceLectureId: e.target.value })}
+              className="max-w-[260px] rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-900"
+            >
+              <option value="__all_library__">{d.allLibraryOption}</option>
+              {lectures.map((lec) => {
+                const myC = lec.featuredGames.filter(
+                  (g) => g.category === 'teacher'
+                ).length;
+                const proC = lec.featuredGames.filter(
+                  (g) => g.category === 'pro'
+                ).length;
+                return (
+                  <option key={lec.id} value={lec.id}>
+                    {lec.title} (👨‍🏫 {myC} · 🏆 {proC})
+                  </option>
+                );
               })}
-            </p>
-          </button>
+            </select>
+          </label>
+
+          <label className="flex items-center gap-1.5 font-semibold text-stone-700">
+            <span>👨‍🏫 {d.myQuotaLabel}:</span>
+            <select
+              value={config.myGamesPerDay}
+              onChange={(e) => {
+                const next = {
+                  ...config,
+                  myGamesPerDay: Number(e.target.value),
+                };
+                updateConfig({ myGamesPerDay: next.myGamesPerDay });
+                drawTodayGames(undefined, next);
+              }}
+              className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs font-bold"
+            >
+              {[0, 1, 2, 3, 4, 5].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex items-center gap-1.5 font-semibold text-stone-700">
+            <span>🏆 {d.proQuotaLabel}:</span>
+            <select
+              value={config.proGamesPerDay}
+              onChange={(e) => {
+                const next = {
+                  ...config,
+                  proGamesPerDay: Number(e.target.value),
+                };
+                updateConfig({ proGamesPerDay: next.proGamesPerDay });
+                drawTodayGames(undefined, next);
+              }}
+              className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs font-bold"
+            >
+              {[0, 1, 2, 3, 4, 5].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
 
           <button
             type="button"
-            onClick={() => setActiveTab('rengo')}
-            className="cursor-pointer rounded-xl border border-white/15 bg-white/10 p-3 text-left transition hover:bg-white/15"
+            onClick={() => drawTodayGames()}
+            className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
           >
-            <div className="flex items-center justify-between text-xs font-bold">
-              <span>🤝 {d.dailyProGoal}</span>
-              <span className="text-sky-300">
-                {proDoneCount} / 2 {proDoneCount >= 2 ? '✓' : ''}
-              </span>
-            </div>
-            <p className="mt-1.5 text-[11px] text-stone-300">
-              {fmt(d.proAvailableShort, { count: proGames.length })}
-            </p>
+            🎲 {d.drawTodayBtn}
           </button>
+
+          <span className="ml-auto text-[11px] font-semibold text-stone-500">
+            {fmt(d.poolProgressSummary, {
+              myLeft: remainingMyPool.length,
+              myTotal: allMyPool.length,
+              proLeft: remainingProPool.length,
+              proTotal: allProPool.length,
+            })}
+          </span>
         </div>
       </section>
 
-      {/* Main 3-Tab Switcher */}
-      <nav className="grid grid-cols-3 gap-2 rounded-2xl border border-stone-200 bg-white p-2 shadow-xs">
-        {(
-          [
-            { id: 'tsumego' as const, icon: '⚔️', label: d.tabTsumego },
-            {
-              id: 'vault' as const,
-              icon: '🔒',
-              label: `${d.tabVault} (${progress.vaultPuzzleIds.length})`,
-            },
-            { id: 'rengo' as const, icon: '🤝', label: d.tabRengo },
-          ] as const
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setActiveTab(tab.id)}
-            className={`cursor-pointer rounded-xl px-3 py-2.5 text-xs font-bold transition sm:text-sm ${
-              activeTab === tab.id
-                ? 'bg-stone-900 text-white shadow-xs'
-                : 'text-stone-700 hover:bg-stone-100'
-            }`}
-          >
-            {tab.icon} {tab.label}
-          </button>
-        ))}
-      </nav>
+      {/* Pool Exhausted Prompt: Add New Games OR Restart Another Round! */}
+      {!loading && anyPoolExhausted && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-xs">
+          <div>
+            <p className="font-extrabold text-amber-950">
+              🎉 {d.poolExhaustedTitle}
+            </p>
+            <p className="mt-0.5 text-amber-900/80">{d.poolExhaustedDesc}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              to="/sgf-library"
+              className="rounded-xl bg-stone-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-stone-800"
+            >
+              ➕ {d.addNewGamesBtn}
+            </Link>
+            <button
+              type="button"
+              onClick={handleRestartNewRound}
+              className="cursor-pointer rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-700"
+            >
+              🔄 {d.restartRoundBtn}
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
-          {error}
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-800">
+          ⚠ {error}
         </div>
       )}
       {notice && (
-        <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900">
+        <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-900">
           <span>✓ {notice}</span>
           <button
             type="button"
             onClick={() => setNotice(null)}
-            className="text-emerald-700 hover:underline"
+            className="cursor-pointer text-emerald-700"
           >
             ✕
           </button>
         </div>
       )}
 
+      {/* 3-Stage Navigation Tabs */}
+      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-stone-200 bg-white p-2 shadow-xs">
+        <button
+          type="button"
+          onClick={() => setActiveTab('study')}
+          className={`cursor-pointer rounded-xl px-4 py-2 text-xs font-bold transition ${
+            activeTab === 'study'
+              ? 'bg-stone-900 text-white shadow-xs'
+              : 'text-stone-700 hover:bg-stone-100'
+          }`}
+        >
+          📖 {fmt(d.tabStudy, { done: studiedTodayCount, total: todayGames.length })}
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('challenge')}
+          className={`cursor-pointer rounded-xl px-4 py-2 text-xs font-bold transition ${
+            activeTab === 'challenge'
+              ? 'bg-emerald-600 text-white shadow-xs'
+              : 'text-stone-700 hover:bg-stone-100'
+          }`}
+        >
+          ⚔️ {d.tabChallenge} ({challengeItems.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('vault')}
+          className={`cursor-pointer rounded-xl px-4 py-2 text-xs font-bold transition ${
+            activeTab === 'vault'
+              ? 'bg-rose-600 text-white shadow-xs'
+              : 'text-stone-700 hover:bg-stone-100'
+          }`}
+        >
+          📕 {d.tabVault} ({vaultPuzzles.length})
+        </button>
+      </div>
+
       {loading ? (
         <div className="rounded-2xl border border-stone-200 bg-white p-12 text-center text-sm text-stone-500">
           {t.common.loading}
         </div>
-      ) : activeTab === 'tsumego' ? (
-        /* ================================================================
-         * TAB 1: 15-MINUTE FUN WITH TSUMEGO SPRINT
-         * ================================================================ */
-        <section className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={sourceFilter}
-                onChange={(e) => {
-                  setSourceFilter(e.target.value as 'all' | PuzzleSourceCategory);
-                  setSprintKey((k) => k + 1);
-                }}
-                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
+      ) : activeTab === 'study' ? (
+        /* ===============================================================
+         * STAGE 1: STUDY TODAY'S RANDOMLY DRAWN GAMES FIRST!
+         * =============================================================== */
+        todayGames.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center">
+            <p className="text-3xl">📚</p>
+            <p className="mt-2 text-sm font-bold text-stone-800">
+              {d.emptyTodayTitle}
+            </p>
+            <p className="mt-1 text-xs text-stone-500">{d.emptyTodayDesc}</p>
+            <div className="mt-4 flex flex-wrap justify-center gap-2">
+              <Link
+                to="/sgf-library"
+                className="rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white hover:bg-stone-800"
               >
-                <option value="all">{d.sourceAll}</option>
-                <option value="teacher">👨‍🏫 {d.sourceMyGames}</option>
-                <option value="pro">🏆 {d.sourcePro}</option>
-                <option value="student">👦 {d.sourceStudent}</option>
-              </select>
-
-              <select
-                value={levelFilter}
-                onChange={(e) => {
-                  setLevelFilter(e.target.value as 'all' | PuzzleLevel);
-                  setSprintKey((k) => k + 1);
-                }}
-                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
-              >
-                <option value="all">{d.levelAll}</option>
-                <option value="4d+">4d+（高段）</option>
-                <option value="1d-3d">1d–3d</option>
-                <option value="3k-1k">3k–1k</option>
-                <option value="8k-4k">8k–4k</option>
-              </select>
-
-              <select
-                value={topicFilter}
-                onChange={(e) => {
-                  setTopicFilter(e.target.value);
-                  setSprintKey((k) => k + 1);
-                }}
-                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
-              >
-                <option value="all">{d.topicAll}</option>
-                <option value="死活">死活</option>
-                <option value="手筋">手筋</option>
-                <option value="对杀">对杀</option>
-                <option value="方向">方向</option>
-                <option value="厚薄/攻防">厚薄/攻防</option>
-                <option value="定式">定式</option>
-                <option value="官子">官子</option>
-              </select>
-
-              <select
-                value={sprintDuration}
-                onChange={(e) => {
-                  setSprintDuration(Number(e.target.value) as WarmupDurationSec);
-                  setSprintKey((k) => k + 1);
-                }}
-                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
-              >
-                <option value={900}>⏱ 15 min ({d.modeStandard})</option>
-                <option value={300}>⚡ 5 min</option>
-                <option value={180}>🔥 3 min</option>
-              </select>
-
-              <select
-                value={sprintMode}
-                onChange={(e) => {
-                  setSprintMode(e.target.value as WarmupMode);
-                  setSprintKey((k) => k + 1);
-                }}
-                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
-              >
-                <option value="set">{d.formatTimedSet}</option>
-                <option value="rush">{d.formatThreeLives}</option>
-              </select>
-
-              <select
-                value={sprintDepth}
-                onChange={(e) => {
-                  setSprintDepth(Number(e.target.value) as WarmupMoveDepth);
-                  setSprintKey((k) => k + 1);
-                }}
-                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
-              >
-                <option value={0}>{t.classPage.liveStage.depthFull}</option>
-                <option value={1}>{t.classPage.liveStage.depthOneMove}</option>
-                <option value={2}>{t.classPage.liveStage.depthTwoMoves}</option>
-              </select>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-stone-500">
-                {fmt(d.matchedPuzzlesCount, { count: filteredPoolPuzzles.length })}
-              </span>
-              <button
-                type="button"
-                onClick={() => setSprintKey((k) => k + 1)}
-                className="cursor-pointer rounded-lg border border-stone-300 bg-stone-50 px-3 py-1.5 text-xs font-bold text-stone-700 hover:bg-stone-100"
-              >
-                ↻ {d.reshuffleBtn}
-              </button>
-            </div>
-          </div>
-
-          {sprintWarmupPuzzles.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center">
-              <p className="text-sm font-bold text-stone-700">
-                {d.emptySprintTitle}
-              </p>
-              <p className="mt-1 text-xs text-stone-500">{d.emptySprintDesc}</p>
-              <button
-                type="button"
-                onClick={() => {
-                  setSourceFilter('all');
-                  setLevelFilter('all');
-                  setTopicFilter('all');
-                }}
-                className="mt-3 cursor-pointer rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white hover:bg-stone-800"
-              >
-                {d.resetFiltersBtn}
-              </button>
-            </div>
-          ) : (
-            <WarmupRunner
-              key={`dojo-sprint-${sprintKey}`}
-              title={d.sprintRunnerTitle}
-              puzzles={sprintWarmupPuzzles}
-              mode={sprintMode}
-              durationSec={sprintDuration}
-              maxPlayerMoves={sprintDepth}
-              studentUid={profile.uid}
-              displayName={profile.displayName}
-              onComplete={(res) => void handleSprintComplete(res)}
-            />
-          )}
-
-          {lastResult && lastResult.missedPuzzleIds.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950">
-              <span>
-                🔒{' '}
-                {fmt(d.missedAutoVaultHint, {
-                  count: lastResult.missedPuzzleIds.length,
-                })}
-              </span>
-              <button
-                type="button"
-                onClick={() => setActiveTab('vault')}
-                className="cursor-pointer rounded-lg bg-amber-600 px-3 py-1.5 font-bold text-white hover:bg-amber-700"
-              >
-                {d.goDrillVaultBtn} →
-              </button>
-            </div>
-          )}
-        </section>
-      ) : activeTab === 'vault' ? (
-        /* ================================================================
-         * TAB 2: PERSONAL STUDY VAULT (Spaced Repetition Re-Drilling)
-         * ================================================================ */
-        <section className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
-            <div>
-              <h2 className="text-base font-extrabold text-stone-900">
-                🔒 {d.vaultHeading} ({vaultPuzzles.length})
-              </h2>
-              <p className="mt-0.5 text-xs text-stone-500">{d.vaultDesc}</p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleImportMyTeacherPuzzlesToVault()}
-                className="cursor-pointer rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100"
-              >
-                + {d.addMyGamesToVaultBtn}
-              </button>
-              {vaultWarmupPuzzles.length > 0 && (
+                📚 {d.goSgfLibraryBtn}
+              </Link>
+              {cycle.studiedKeys.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => {
-                    if (vaultRunMode === 'sprint') {
-                      setVaultRunMode('browse');
-                    } else {
-                      setVaultSprintKey((k) => k + 1);
-                      setVaultRunMode('sprint');
-                    }
-                  }}
-                  className="cursor-pointer rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white hover:bg-stone-800"
+                  onClick={handleRestartNewRound}
+                  className="cursor-pointer rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white hover:bg-amber-700"
                 >
-                  {vaultRunMode === 'sprint'
-                    ? `← ${d.backToVaultSingleBtn}`
-                    : `⚔️ ${d.startVaultSprintBtn}`}
+                  🔄 {d.restartRoundBtn}
                 </button>
               )}
             </div>
           </div>
-
-          {vaultPuzzles.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-emerald-300 bg-emerald-50/40 p-10 text-center">
-              <p className="text-3xl">🎉</p>
-              <p className="mt-2 text-sm font-bold text-emerald-950">
-                {d.vaultEmptyTitle}
-              </p>
-              <p className="mt-1 text-xs text-emerald-800">
-                {d.vaultEmptyDesc}
-              </p>
+        ) : (
+          <div className="space-y-3">
+            {/* Today's Drawn Game Cards */}
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              {todayGames.map((g) => {
+                const isSelected = activeStudyGame?.gameKey === g.gameKey;
+                const isDone = cycle.todayCompletedKeys.includes(g.gameKey);
+                const mCount =
+                  analyses.get(toOriginalAnalysisId(g.gameKey))?.moments
+                    .length ?? 0;
+                return (
+                  <button
+                    key={g.gameKey}
+                    type="button"
+                    onClick={() => setActiveStudyKey(g.gameKey)}
+                    className={`cursor-pointer rounded-xl border p-3 text-left transition ${
+                      isSelected
+                        ? 'border-stone-900 bg-stone-900 text-white shadow-xs'
+                        : isDone
+                          ? 'border-emerald-300 bg-emerald-50/60 text-stone-900 hover:bg-emerald-50'
+                          : 'border-stone-200 bg-white text-stone-900 hover:border-stone-300 hover:bg-stone-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5 text-[10px] font-bold">
+                      <span>
+                        {g.category === 'teacher'
+                          ? `👨‍🏫 ${d.myGameBadge}`
+                          : `🏆 ${d.proGameBadge}`}
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 ${
+                          isDone
+                            ? isSelected
+                              ? 'bg-emerald-500 text-white'
+                              : 'bg-emerald-100 text-emerald-900'
+                            : isSelected
+                              ? 'bg-white/20 text-white'
+                              : 'bg-stone-100 text-stone-600'
+                        }`}
+                      >
+                        {isDone ? `✅ ${d.studiedBadge}` : d.toStudyBadge}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 truncate text-xs font-extrabold">
+                      ● {g.blackName || g.fileName}
+                      {g.whiteName ? ` vs ○ ${g.whiteName}` : ''}
+                    </p>
+                    <div className="mt-1 flex items-center justify-between text-[10px] opacity-80">
+                      <span className="truncate">
+                        {g.event ? `🏆 ${g.event}` : g.result || '—'}
+                      </span>
+                      <span className="shrink-0 font-bold">✨ {mCount}</span>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
-          ) : vaultRunMode === 'sprint' ? (
-            <WarmupRunner
-              key={`dojo-vault-${vaultSprintKey}`}
-              title={d.vaultHeading}
-              puzzles={vaultWarmupPuzzles}
-              mode="set"
-              durationSec={900}
-              maxPlayerMoves={0}
-              autoStart
-              studentUid={profile.uid}
-              displayName={profile.displayName}
-              onComplete={(res) => void handleVaultSprintComplete(res)}
-            />
-          ) : (
-            <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
-              {/* Interactive Single Vault Puzzle Board */}
-              <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
-                {currentVaultWarmup && (
-                  <>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span className="text-xs font-bold text-amber-700">
-                          {activeVaultIdx + 1} / {vaultPuzzles.length}
+
+            {/* Study Stage for Active Game */}
+            {activeStudyGame && (
+              <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
+                {/* LEFT: Clean Full-Visible Study Board */}
+                <div className="flex flex-col gap-2 rounded-2xl border border-stone-200 bg-white p-3 shadow-xs">
+                  {/* Stepper / Variation Bar */}
+                  <div className="rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
+                    {activeBranch ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-extrabold text-white ${
+                            activeBranch.outcome === 'right'
+                              ? 'bg-emerald-600'
+                              : 'bg-rose-600'
+                          }`}
+                        >
+                          {fmt(ls.replay.variationChipLabel, {
+                            label: activeBranch.label,
+                          })}
                         </span>
-                        <h3 className="text-sm font-extrabold text-stone-900">
-                          {currentVaultWarmup.title}
-                        </h3>
-                        <p className="text-xs text-stone-500">
-                          {currentVaultWarmup.toPlay === 'B'
-                            ? `● ${t.classPage.liveStage.blackToPlay}`
-                            : `○ ${t.classPage.liveStage.whiteToPlay}`}{' '}
-                          · {currentVaultWarmup.objective}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setVaultZoomLocal((v) => !v)}
-                          className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700"
-                        >
-                          {vaultZoomLocal
-                            ? t.classPage.liveStage.fullBoardBtn
-                            : t.classPage.liveStage.localZoomBtn}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => resetCurrentVaultBoard(currentVaultWarmup)}
-                          className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700"
-                        >
-                          ↺ {t.home.dailyPuzzle.retryBtn}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="mx-auto max-w-[540px]">
-                      <AuthorGoBoard
-                        boardSize={currentVaultWarmup.boardSize}
-                        stones={vaultRendered.stones}
-                        lastMove={vaultRendered.lastMove}
-                        cropBounds={vaultCrop}
-                        interactive={vaultPuzzleState === 'playing'}
-                        activeTool="play"
-                        playColor={vaultRendered.toPlay}
-                        onPointAction={(x, y) => void handleVaultBoardClick(x, y)}
-                        ariaLabel={currentVaultWarmup.title}
-                      />
-                    </div>
-
-                    {vaultPuzzleState === 'solved' && (
-                      <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900">
-                        <span>🎉 {t.home.dailyPuzzle.solvedPraise}</span>
                         <button
                           type="button"
                           onClick={() =>
-                            setActiveVaultIdx((i) => (i + 1) % vaultPuzzles.length)
+                            setActiveBranch((b) =>
+                              b ? { ...b, step: Math.max(0, b.step - 1) } : null
+                            )
                           }
-                          className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1 text-white"
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-bold"
                         >
-                          {d.nextVaultBtn} →
+                          ◀
                         </button>
-                      </div>
-                    )}
-
-                    {vaultPuzzleState === 'wrong' && (
-                      <div className="flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-900">
-                        <span>{t.home.dailyPuzzle.wrongTryAgain}</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={activeBranch.moves.length}
+                          value={activeBranch.step}
+                          onChange={(e) =>
+                            setActiveBranch((b) =>
+                              b ? { ...b, step: Number(e.target.value) } : null
+                            )
+                          }
+                          className="min-w-[80px] flex-1 accent-emerald-600"
+                        />
                         <button
                           type="button"
-                          onClick={() => resetCurrentVaultBoard(currentVaultWarmup)}
-                          className="cursor-pointer rounded-lg bg-rose-600 px-3 py-1 text-white"
+                          onClick={() =>
+                            setActiveBranch((b) =>
+                              b
+                                ? {
+                                    ...b,
+                                    step: Math.min(
+                                      b.moves.length,
+                                      b.step + 1
+                                    ),
+                                  }
+                                : null
+                            )
+                          }
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-bold"
                         >
-                          ↺ {t.home.dailyPuzzle.retryBtn}
+                          ▶
+                        </button>
+                        <span className="font-mono text-xs font-semibold text-stone-600">
+                          {activeBranch.step}/{activeBranch.moves.length}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveBranch(null);
+                            setTrialMoves([]);
+                          }}
+                          className="ml-auto cursor-pointer rounded-md bg-stone-900 px-2.5 py-0.5 text-xs font-bold text-white"
+                        >
+                          ↩ {ls.replay.returnToMainShort}
                         </button>
                       </div>
-                    )}
-                  </>
-                )}
-              </div>
-
-              {/* Vault Queue Sidebar */}
-              <aside className="max-h-[600px] space-y-2 overflow-y-auto rounded-2xl border border-stone-200 bg-stone-50/70 p-3">
-                <p className="px-1 text-xs font-bold text-stone-700">
-                  {d.vaultQueueLabel}
-                </p>
-                {vaultPuzzles.map((p, idx) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => setActiveVaultIdx(idx)}
-                    className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition ${
-                      idx === activeVaultIdx
-                        ? 'border-stone-900 bg-white font-bold text-stone-900 shadow-xs'
-                        : 'border-stone-200 bg-white text-stone-700 hover:border-stone-300'
-                    }`}
-                  >
-                    <span className="truncate">
-                      {idx + 1}. {p.title}
-                    </span>
-                    <span className="shrink-0 rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
-                      {p.stage}
-                    </span>
-                  </button>
-                ))}
-              </aside>
-            </div>
-          )}
-        </section>
-      ) : (
-        /* ================================================================
-         * TAB 3: DAILY 2 PRO GAMES — PRACTICE RENGO (Co-Play & Key Guess)
-         * ================================================================ */
-        <section className="space-y-4">
-          {/* Today's 2 Recommended Pro Games Strip */}
-          <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-extrabold text-stone-900">
-                  🏆 {d.rengo.dailyTwoHeading}
-                </h2>
-                <p className="text-xs text-stone-500">{d.rengo.dailyTwoDesc}</p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setProPairOffset((o) => o + 1)}
-                  className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-700 hover:bg-stone-50"
-                >
-                  ↻ {d.rengo.swapPairBtn}
-                </button>
-                {proGames.length > 0 && (
-                  <select
-                    value={activeProGame?.gameKey ?? ''}
-                    onChange={(e) => setSelectedProKey(e.target.value)}
-                    className="max-w-[240px] rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
-                  >
-                    {proGames.map((g) => {
-                      const mc =
-                        analyses.get(toOriginalAnalysisId(g.gameKey))?.moments
-                          .length ?? 0;
-                      const label =
-                        g.blackName || g.whiteName
-                          ? `${g.blackName || '?'} vs ${g.whiteName || '?'}`
-                          : g.fileName.replace(/\.sgf$/i, '');
-                      return (
-                        <option key={g.gameKey} value={g.gameKey}>
-                          {label} {mc > 0 ? `(✨${mc})` : ''}
-                        </option>
-                      );
-                    })}
-                  </select>
-                )}
-              </div>
-            </div>
-
-            {dailyTwoProGames.length > 0 && (
-              <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
-                {dailyTwoProGames.map((g, idx) => {
-                  const isActive = activeProGame?.gameKey === g.gameKey;
-                  const isDone = dailyRec.proGamesDoneIds.includes(g.gameKey);
-                  const mc =
-                    analyses.get(toOriginalAnalysisId(g.gameKey))?.moments
-                      .length ?? 0;
-                  return (
-                    <button
-                      key={g.gameKey}
-                      type="button"
-                      onClick={() => setSelectedProKey(g.gameKey)}
-                      className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border p-3 text-left transition ${
-                        isActive
-                          ? 'border-stone-900 bg-stone-900 text-white shadow-xs'
-                          : 'border-stone-200 bg-stone-50 text-stone-800 hover:border-stone-300'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <p className="text-[11px] font-bold opacity-75">
-                          {fmt(d.rengo.proSlotLabel, { num: idx + 1 })}
-                          {isDone ? ' · ✓' : ''}
-                        </p>
-                        <p className="truncate text-sm font-extrabold">
-                          ● {g.blackName || g.fileName.replace(/\.sgf$/i, '')}
-                          {g.whiteName ? ` vs ○ ${g.whiteName}` : ''}
-                        </p>
-                      </div>
-                      {mc > 0 && (
-                        <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                            isActive
-                              ? 'bg-emerald-500/25 text-emerald-200'
-                              : 'bg-emerald-100 text-emerald-900'
-                          }`}
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => stepStudyMain(0)}
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-xs font-semibold"
                         >
-                          ✨ {mc}
+                          |◀
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => stepStudyMain(studyMoveIdx - 5)}
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-xs font-semibold"
+                        >
+                          -5
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => stepStudyMain(studyMoveIdx - 1)}
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-xs font-semibold"
+                        >
+                          ◀
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={activeStudyParsed.moves.length}
+                          value={studyMoveIdx}
+                          onChange={(e) => stepStudyMain(Number(e.target.value))}
+                          className="min-w-[80px] flex-1 accent-stone-900"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => stepStudyMain(studyMoveIdx + 1)}
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-xs font-semibold"
+                        >
+                          ▶
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => stepStudyMain(studyMoveIdx + 5)}
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-xs font-semibold"
+                        >
+                          +5
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            stepStudyMain(activeStudyParsed.moves.length)
+                          }
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-xs font-semibold"
+                        >
+                          ▶|
+                        </button>
+                        <span className="font-mono text-xs font-semibold text-stone-600">
+                          #{studyMoveIdx}/{activeStudyParsed.moves.length}
                         </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+                      </div>
+                    )}
+                  </div>
 
-          {!activeProGame || !parsedProGame ? (
-            <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center text-xs text-stone-500">
-              {d.rengo.noProGamesHint}
-            </div>
-          ) : (
-            <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_330px]">
-              {/* Big Interactive Rengo Board */}
-              <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {/* Full-Visible Square Study Board */}
+                  <div className="mx-auto w-full max-w-[min(100%,calc(100vh-260px))]">
+                    <AuthorGoBoard
+                      boardSize={studyBaseBoard.boardSize}
+                      stones={studyRenderedBoard.stones}
+                      lastMove={studyRenderedBoard.lastMove}
+                      branchMarkers={studyBranchMarkers}
+                      interactive
+                      activeTool="play"
+                      playColor={effectiveStudyColor}
+                      onPointAction={handleStudyBoardAction}
+                      ariaLabel={activeStudyGame.fileName}
+                    />
+                  </div>
+
+                  {/* Free-play Stone Controls */}
+                  <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-100 pt-1.5">
+                    {(['auto', 'B', 'W'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setStoneMode(m)}
+                        className={`cursor-pointer rounded-md px-2 py-0.5 text-xs font-semibold ${
+                          stoneMode === m
+                            ? 'bg-stone-900 text-white'
+                            : 'border border-stone-200 bg-stone-50 text-stone-700'
+                        }`}
+                      >
+                        {m === 'auto'
+                          ? ls.stoneModeAuto
+                          : m === 'B'
+                            ? `● ${ls.playBlack}`
+                            : `○ ${ls.playWhite}`}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      disabled={trialMoves.length === 0}
+                      onClick={() => setTrialMoves((prev) => prev.slice(0, -1))}
+                      className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-0.5 text-xs font-semibold disabled:opacity-40"
+                    >
+                      ↩ {ls.undoMove}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={trialMoves.length === 0}
+                      onClick={() => setTrialMoves([])}
+                      className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-bold text-amber-900 disabled:opacity-40"
+                    >
+                      ↺ {ls.resetBoardBtn}
+                    </button>
+                  </div>
+                </div>
+
+                {/* RIGHT: Key Moments List + Mark Studied -> Launch Challenge! */}
+                <aside className="flex flex-col gap-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
                   <div>
-                    <h3 className="text-sm font-extrabold text-stone-900">
-                      ● {activeProGame.blackName || activeProGame.fileName}
-                      {activeProGame.whiteName
-                        ? ` vs ○ ${activeProGame.whiteName}`
-                        : ''}{' '}
-                      {activeProGame.result ? `(${activeProGame.result})` : ''}
-                    </h3>
-                    <p className="text-xs text-stone-500">
-                      {rengoMode === 'key_moves'
-                        ? fmt(d.rengo.keyMoveProgress, {
-                            cur: rengoKeyMomentIdx + 1,
-                            total: activeProMoments.length,
-                            moveNum: rengoMoveIdx + 1,
-                          })
-                        : fmt(d.rengo.coplayProgress, {
-                            moveNum: rengoMoveIdx + 1,
-                            total: parsedProGame.moves.length,
-                          })}
+                    <h2 className="text-sm font-extrabold text-stone-900">
+                      ● {activeStudyGame.blackName || activeStudyGame.fileName}
+                      {activeStudyGame.whiteName
+                        ? ` vs ○ ${activeStudyGame.whiteName}`
+                        : ''}
+                    </h2>
+                    {activeStudyGame.event && (
+                      <p className="mt-0.5 text-xs font-semibold text-indigo-800">
+                        🏆 {activeStudyGame.event}
+                      </p>
+                    )}
+                    <p className="mt-1 text-[11px] text-stone-500">
+                      {d.studyPanelHint}
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="rounded-full bg-stone-100 px-2.5 py-1 text-xs font-bold text-stone-800">
-                      {rengoBoard.toPlay === 'B'
-                        ? `● ${t.classPage.liveStage.blackToPlay}`
-                        : `○ ${t.classPage.liveStage.whiteToPlay}`}
-                    </span>
+                  {/* Key Moments Jump List */}
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-bold text-stone-700">
+                      ✨{' '}
+                      {fmt(d.keyMomentsHeading, {
+                        count: activeStudyMoments.length,
+                      })}
+                    </p>
+                    {activeStudyMoments.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-stone-200 bg-stone-50 p-3 text-xs text-stone-500">
+                        {d.noMomentsOnGameHint}{' '}
+                        <Link
+                          to="/sgf-library"
+                          className="font-bold text-emerald-700 underline"
+                        >
+                          {d.goAnalyzeBtn} →
+                        </Link>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {activeStudyMoments.map((m) => (
+                          <button
+                            key={m.moveNumber}
+                            type="button"
+                            onClick={() => stepStudyMain(m.moveNumber)}
+                            className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-bold transition ${
+                              studyMoveIdx === m.moveNumber
+                                ? 'bg-stone-900 text-white'
+                                : m.kind === 'brilliant'
+                                  ? 'border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                                  : 'border border-rose-200 bg-rose-50 text-rose-900 hover:bg-rose-100'
+                            }`}
+                          >
+                            #{m.moveNumber} ·{' '}
+                            {m.kind === 'brilliant'
+                              ? ls.replay.brilliantLabel
+                              : ls.replay.mistakeLabel}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Finish Studying -> Enter Challenge Mode */}
+                  <div className="mt-auto space-y-2 border-t border-stone-100 pt-3">
                     <button
                       type="button"
-                      onClick={() => setRengoHintActive(true)}
-                      className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 hover:bg-amber-100"
+                      onClick={() =>
+                        handleMarkGameStudied(activeStudyGame.gameKey)
+                      }
+                      className={`w-full cursor-pointer rounded-xl px-4 py-2.5 text-xs font-extrabold shadow-xs transition ${
+                        cycle.todayCompletedKeys.includes(
+                          activeStudyGame.gameKey
+                        )
+                          ? 'border border-emerald-300 bg-emerald-50 text-emerald-900'
+                          : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                      }`}
                     >
-                      💡 {d.rengo.hintBtn}
+                      {cycle.todayCompletedKeys.includes(
+                        activeStudyGame.gameKey
+                      )
+                        ? `✅ ${d.alreadyStudiedBtn}`
+                        : `✅ ${d.markStudiedBtn}`}
                     </button>
-                  </div>
-                </div>
 
-                <div className="mx-auto max-w-[580px]">
-                  <AuthorGoBoard
-                    boardSize={parsedProGame.boardSize}
-                    stones={rengoBoard.stones}
-                    lastMove={rengoBoard.lastMove}
-                    rightMoves={
-                      rengoLastGuess?.proMove ? [rengoLastGuess.proMove] : []
-                    }
-                    wrongMoves={
-                      rengoLastGuess?.verdict === 'miss'
-                        ? [rengoLastGuess.pt]
-                        : []
-                    }
-                    branchMarkers={
-                      rengoHintActive &&
-                      !rengoLastGuess &&
-                      parsedProGame.moves[rengoMoveIdx]?.type === 'play'
-                        ? [
-                            {
-                              x: (
-                                parsedProGame.moves[rengoMoveIdx] as Extract<
-                                  GameMove,
-                                  { type: 'play' }
-                                >
-                              ).x,
-                              y: (
-                                parsedProGame.moves[rengoMoveIdx] as Extract<
-                                  GameMove,
-                                  { type: 'play' }
-                                >
-                              ).y,
-                              label: '?',
-                              outcome: 'right',
-                            },
-                          ]
-                        : []
-                    }
-                    interactive={
-                      rengoMoveIdx < parsedProGame.moves.length &&
-                      rengoLastGuess === null
-                    }
-                    activeTool="play"
-                    playColor={rengoBoard.toPlay}
-                    onPointAction={(x, y) => handleRengoBoardClick(x, y)}
-                    ariaLabel="Rengo Practice Board"
-                  />
-                </div>
-
-                {/* Guess Result Feedback */}
-                {rengoLastGuess && (
-                  <div
-                    className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-bold ${
-                      rengoLastGuess.verdict === 'miss'
-                        ? 'border-rose-200 bg-rose-50 text-rose-900'
-                        : 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                    }`}
-                  >
-                    <span>
-                      {rengoLastGuess.verdict === 'exact'
-                        ? `🎯 ${d.rengo.exactProHit}`
-                        : rengoLastGuess.verdict === 'good'
-                          ? `✨ ${fmt(d.rengo.goodMoveHit, { gtp: rengoLastGuess.proGtp })}`
-                          : `📌 ${fmt(d.rengo.missedMoveMsg, { gtp: rengoLastGuess.proGtp })}`}
-                    </span>
-
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {rengoLastGuess.verdict === 'miss' && currentRengoMoment && (
-                        <button
-                          type="button"
-                          onClick={() => void handleSaveRengoMomentToVault()}
-                          className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-50"
-                        >
-                          🔒 {d.rengo.addToVaultBtn}
-                        </button>
-                      )}
+                    {activeStudyMoments.length > 0 && (
                       <button
                         type="button"
                         onClick={() => {
-                          if (rengoMode === 'key_moves') {
-                            handleRengoNextKeyMoment();
-                          } else {
-                            advanceCoplayTurn(rengoMoveIdx);
-                          }
+                          handleMarkGameStudied(activeStudyGame.gameKey);
+                          setChallengeScope(activeStudyGame.gameKey);
+                          setActiveTab('challenge');
                         }}
-                        className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1 text-[11px] font-bold text-white hover:bg-stone-800"
+                        className="w-full cursor-pointer rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white hover:bg-stone-800"
                       >
-                        {d.rengo.nextMoveBtn} →
+                        ⚔️{' '}
+                        {fmt(d.challengeThisGameBtn, {
+                          count: activeStudyMoments.length,
+                        })}
                       </button>
-                    </div>
+                    )}
+
+                    {studiedTodayCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChallengeScope('today_studied');
+                          setActiveTab('challenge');
+                        }}
+                        className="w-full cursor-pointer rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-bold text-amber-950 hover:bg-amber-100"
+                      >
+                        🔥{' '}
+                        {fmt(d.challengeAllStudiedBtn, {
+                          games: studiedTodayCount,
+                        })}
+                      </button>
+                    )}
+
+                    <p className="text-center text-[11px] text-stone-400">
+                      {fmt(d.todaySummaryLine, {
+                        my: myTodayCount,
+                        pro: proTodayCount,
+                      })}
+                    </p>
                   </div>
-                )}
+                </aside>
               </div>
+            )}
+          </div>
+        )
+      ) : activeTab === 'challenge' ? (
+        /* ===============================================================
+         * STAGE 2: CHALLENGE MODE (1-step OR 5/10/Full Variation Tree!)
+         * =============================================================== */
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-stone-200 bg-white px-4 py-2.5 text-xs shadow-xs">
+            <span className="font-bold text-stone-600">
+              🎯 {d.challengeScopeLabel}:
+            </span>
+            <button
+              type="button"
+              onClick={() => setChallengeScope('today_studied')}
+              className={`cursor-pointer rounded-full px-3 py-1 font-bold ${
+                challengeScope === 'today_studied'
+                  ? 'bg-emerald-600 text-white'
+                  : 'border border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              {d.scopeTodayStudied} ({studiedTodayCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setChallengeScope('today_all')}
+              className={`cursor-pointer rounded-full px-3 py-1 font-bold ${
+                challengeScope === 'today_all'
+                  ? 'bg-stone-900 text-white'
+                  : 'border border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              {d.scopeTodayAll} ({todayGames.length})
+            </button>
+            {lectureExtraPuzzles.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setChallengeScope('lecture_puzzles')}
+                className={`cursor-pointer rounded-full px-3 py-1 font-bold ${
+                  challengeScope === 'lecture_puzzles'
+                    ? 'bg-indigo-600 text-white'
+                    : 'border border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+                }`}
+              >
+                📘 {d.scopeLecturePuzzles} ({lectureExtraPuzzles.length})
+              </button>
+            )}
+          </div>
 
-              {/* Right Column: Rengo Mode & Score Controls */}
-              <aside className="space-y-3 rounded-2xl border border-stone-200 bg-stone-50/70 p-4">
-                <h3 className="text-sm font-extrabold text-stone-900">
-                  🤝 {d.rengo.controlsHeading}
-                </h3>
-
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    type="button"
-                    disabled={activeProMoments.length === 0}
-                    onClick={() => setRengoMode('key_moves')}
-                    className={`cursor-pointer rounded-xl px-2.5 py-2 text-xs font-bold transition disabled:opacity-40 ${
-                      rengoMode === 'key_moves'
-                        ? 'bg-stone-900 text-white'
-                        : 'border border-stone-200 bg-white text-stone-700'
-                    }`}
-                  >
-                    ⚡ {d.rengo.modeKeyMoves}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRengoMode('coplay')}
-                    className={`cursor-pointer rounded-xl px-2.5 py-2 text-xs font-bold transition ${
-                      rengoMode === 'coplay'
-                        ? 'bg-stone-900 text-white'
-                        : 'border border-stone-200 bg-white text-stone-700'
-                    }`}
-                  >
-                    🤝 {d.rengo.modeCoplay}
-                  </button>
-                </div>
-
-                {rengoMode === 'coplay' && (
-                  <div className="space-y-2 rounded-xl border border-stone-200 bg-white p-3">
-                    <div>
-                      <p className="text-[11px] font-bold text-stone-500">
-                        {d.rengo.yourColorLabel}
-                      </p>
-                      <div className="mt-1 grid grid-cols-2 gap-1.5">
-                        {(['B', 'W'] as const).map((col) => (
-                          <button
-                            key={col}
-                            type="button"
-                            onClick={() => setRengoColor(col)}
-                            className={`cursor-pointer rounded-lg py-1.5 text-xs font-bold ${
-                              rengoColor === col
-                                ? 'bg-stone-900 text-white'
-                                : 'border border-stone-200 bg-stone-50 text-stone-700'
-                            }`}
-                          >
-                            {col === 'B'
-                              ? `● ${t.classPage.liveStage.playBlack}`
-                              : `○ ${t.classPage.liveStage.playWhite}`}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div>
-                      <p className="text-[11px] font-bold text-stone-500">
-                        {d.rengo.startFromMoveLabel}
-                      </p>
-                      <div className="mt-1 grid grid-cols-3 gap-1">
-                        {[0, 30, 60].map((mv) => (
-                          <button
-                            key={mv}
-                            type="button"
-                            onClick={() => setRengoStartMove(mv)}
-                            className={`cursor-pointer rounded-lg py-1 text-xs font-bold ${
-                              rengoStartMove === mv
-                                ? 'bg-amber-600 text-white'
-                                : 'border border-stone-200 bg-stone-50 text-stone-700'
-                            }`}
-                          >
-                            #{mv + 1}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Live Accuracy Metrics */}
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="rounded-xl border border-stone-200 bg-white p-3 text-center">
-                    <p className="text-[11px] font-semibold text-stone-500">
-                      {d.rengo.accuracyLabel}
-                    </p>
-                    <p className="mt-1 text-xl font-extrabold text-stone-900">
-                      {rengoStats.attempts > 0
-                        ? `${Math.round((rengoStats.hits / rengoStats.attempts) * 100)}%`
-                        : '—'}
-                    </p>
-                    <p className="text-[10px] text-stone-400">
-                      {rengoStats.hits} / {rengoStats.attempts}
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-stone-200 bg-white p-3 text-center">
-                    <p className="text-[11px] font-semibold text-stone-500">
-                      {d.rengo.streakLabel}
-                    </p>
-                    <p className="mt-1 text-xl font-extrabold text-emerald-700">
-                      {rengoStats.streak}
-                    </p>
-                    <p className="text-[10px] text-stone-400">🔥 streak</p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleMarkProGameDone}
-                  className="w-full cursor-pointer rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-emerald-700"
-                >
-                  ✓ {d.rengo.markDoneBtn}
-                </button>
-              </aside>
+          <DojoPuzzleChallenger
+            key={`challenge-${challengeScope}`}
+            items={challengeItems}
+            emptyMessage={
+              challengeScope === 'today_studied'
+                ? d.studyFirstEmptyChallengeMsg
+                : d.noChallengeItemsMsg
+            }
+            onRecordMiss={(it) => void handleRecordMiss(it)}
+          />
+        </div>
+      ) : (
+        /* ===============================================================
+         * STAGE 3: MISSED PUZZLES VAULT REVIEW
+         * =============================================================== */
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-200 bg-rose-50/50 px-4 py-3 text-xs">
+            <div>
+              <h2 className="font-extrabold text-rose-950">
+                📕 {d.vaultHeading} ({vaultPuzzles.length})
+              </h2>
+              <p className="mt-0.5 text-rose-900/80">{d.vaultDesc}</p>
             </div>
-          )}
-        </section>
+            <span className="rounded-full bg-white px-3 py-1 font-bold text-stone-700 shadow-2xs">
+              {fmt(d.vaultCountsShort, {
+                vault: progress.vaultPuzzleIds.length,
+                mastered: progress.masteredPuzzleIds.length,
+              })}
+            </span>
+          </div>
+
+          <DojoPuzzleChallenger
+            key={`vault-${vaultIdsKey}`}
+            items={vaultChallengeItems}
+            emptyMessage={d.vaultEmptyTitle}
+            onRecordMiss={(it) => void handleRecordMiss(it)}
+            onMarkMastered={(it) => void handleMarkVaultMastered(it)}
+            isVaultMode
+          />
+        </div>
       )}
     </main>
   );
 }
+
+export default TeacherDojoPage;
