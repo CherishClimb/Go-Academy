@@ -9,6 +9,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import type {
+  BoardAnnotation,
   BoardPoint,
   BoardStone,
   ViewportBounds,
@@ -55,6 +56,8 @@ export interface LiveClassroomDoc {
   baseLastMove: BoardPoint | null;
   cropBounds: ViewportBounds | null;
   trialMoves: ClassroomTrialMove[];
+  /** Synced teacher demonstration markers (△, □, ○, ✕, A/B/C, 1/2/3). */
+  markers: BoardAnnotation[];
   trialAllowedUid: string | null;
   trialAllowedName: string | null;
   handRaises: ClassroomHandRaise[];
@@ -121,6 +124,16 @@ function mapClassroomDoc(data: Record<string, unknown>): LiveClassroomDoc {
         : null,
     trialMoves: Array.isArray(data.trialMoves)
       ? (data.trialMoves as ClassroomTrialMove[])
+      : [],
+    markers: Array.isArray(data.markers)
+      ? (data.markers as BoardAnnotation[]).filter(
+          (m) =>
+            m &&
+            typeof m === 'object' &&
+            typeof m.x === 'number' &&
+            typeof m.y === 'number' &&
+            typeof m.kind === 'string'
+        )
       : [],
     trialAllowedUid:
       typeof data.trialAllowedUid === 'string' ? data.trialAllowedUid : null,
@@ -286,6 +299,7 @@ export async function publishClassroomBoard(params: {
     baseLastMove: params.baseLastMove ?? null,
     cropBounds: params.cropBounds ?? null,
     trialMoves: [],
+    markers: [],
     trialAllowedUid: null,
     trialAllowedName: null,
     handRaises: params.preserveHandRaises
@@ -447,8 +461,97 @@ export async function resetTrialMoves(
 ): Promise<void> {
   await updateDoc(liveClassroomRef(classId), {
     trialMoves: [],
+    markers: [],
     updatedBy: actorUid,
     updatedAt: serverTimestamp(),
+  });
+}
+
+/**
+ * Toggles or sets a live teacher annotation marker (△, □, ○, ✕, A/B/C, 1/2/3) on (x, y).
+ * Clicking an intersection that already has a marker removes it cleanly.
+ */
+export async function toggleClassroomMarker(
+  classId: string,
+  actorUid: string,
+  marker: BoardAnnotation
+): Promise<void> {
+  const ref = liveClassroomRef(classId);
+  await runTransaction(requireDb(), async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const current = mapClassroomDoc(snap.data() as Record<string, unknown>);
+    const existsAtPoint = current.markers.some(
+      (m) => m.x === marker.x && m.y === marker.y
+    );
+    const filtered = current.markers.filter(
+      (m) => !(m.x === marker.x && m.y === marker.y)
+    );
+    const next = existsAtPoint
+      ? filtered
+      : [
+          ...filtered,
+          {
+            x: marker.x,
+            y: marker.y,
+            kind: marker.kind,
+            ...(marker.text ? { text: marker.text } : {}),
+          },
+        ];
+    tx.update(ref, {
+      markers: next,
+      updatedBy: actorUid,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+/**
+ * Clears all teacher annotation markers without touching the stones on the board.
+ */
+export async function clearClassroomMarkers(
+  classId: string,
+  actorUid: string
+): Promise<void> {
+  await updateDoc(liveClassroomRef(classId), {
+    markers: [],
+    updatedBy: actorUid,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+/**
+ * Erases a stone at (x, y) from either trialMoves or baseStones (handy for blank-board setup!).
+ */
+export async function eraseClassroomStone(
+  classId: string,
+  actorUid: string,
+  x: number,
+  y: number
+): Promise<void> {
+  const ref = liveClassroomRef(classId);
+  await runTransaction(requireDb(), async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const current = mapClassroomDoc(snap.data() as Record<string, unknown>);
+    const nextTrial = current.trialMoves.filter(
+      (m) => !(m.x === x && m.y === y)
+    );
+    const nextBase = current.baseStones.filter(
+      (s) => !(s.x === x && s.y === y)
+    );
+    if (
+      nextTrial.length === current.trialMoves.length &&
+      nextBase.length === current.baseStones.length
+    ) {
+      return;
+    }
+    tx.update(ref, {
+      trialMoves: nextTrial,
+      baseStones: nextBase,
+      updatedBy: actorUid,
+      updatedAt: serverTimestamp(),
+    });
   });
 }
 

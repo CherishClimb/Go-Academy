@@ -24,6 +24,20 @@ export interface BoardBranchMarker {
   outcome?: 'right' | 'wrong' | 'unknown';
 }
 
+export type BoardAnnotationKind =
+  | 'triangle'
+  | 'square'
+  | 'circle'
+  | 'cross'
+  | 'label';
+
+export interface BoardAnnotation {
+  x: number;
+  y: number;
+  kind: BoardAnnotationKind;
+  text?: string;
+}
+
 export interface BoardStudentPick {
   x: number;
   y: number;
@@ -130,6 +144,8 @@ interface AuthorGoBoardProps {
   wrongMoves?: readonly BoardPoint[];
   /** Next-move branch letters (A, B, C...) rendered on empty intersections. */
   branchMarkers?: readonly BoardBranchMarker[];
+  /** Synced teacher demonstration markers (△, □, ○, ✕, A/B/C, 1/2/3) rendered on stones or empty points. */
+  annotations?: readonly BoardAnnotation[];
   /** Classic single last-move indicator (hollow circle on the latest stone played). */
   lastMove?: BoardPoint | null;
   cropBounds?: ViewportBounds | null;
@@ -159,6 +175,7 @@ export function AuthorGoBoard({
   rightMoves = [],
   wrongMoves = [],
   branchMarkers = [],
+  annotations = [],
   lastMove = null,
   cropBounds = null,
   focusBox = null,
@@ -213,6 +230,12 @@ export function AuthorGoBoard({
     for (const m of branchMarkers) map.set(`${m.x},${m.y}`, m);
     return map;
   }, [branchMarkers]);
+
+  const annotationMap = useMemo(() => {
+    const map = new Map<string, BoardAnnotation>();
+    for (const a of annotations) map.set(`${a.x},${a.y}`, a);
+    return map;
+  }, [annotations]);
 
   const deadSet = useMemo(() => new Set(deadStones), [deadStones]);
 
@@ -390,6 +413,7 @@ export function AuthorGoBoard({
           const isRight = rightSet.has(key);
           const isWrong = wrongSet.has(key);
           const branchMarker = branchMarkerMap.get(key);
+          const annotation = annotationMap.get(key);
           const studentPick = studentPickMap.get(key);
           const isLastMove =
             lastMove !== null && lastMove.x === x && lastMove.y === y;
@@ -491,8 +515,8 @@ export function AuthorGoBoard({
                 />
               )}
 
-              {/* Classic single last-move indicator (clean hollow circle, suppressed if a branch letter sits on this stone) */}
-              {isLastMove && stoneColor && !branchMarker && (
+              {/* Classic single last-move indicator (clean hollow circle, suppressed if a branch letter or teacher marker sits on this stone) */}
+              {isLastMove && stoneColor && !branchMarker && !annotation && (
                 <circle
                   cx={cx}
                   cy={cy}
@@ -502,6 +526,89 @@ export function AuthorGoBoard({
                   strokeWidth={2}
                 />
               )}
+
+              {/* Synced teacher demonstration annotations (△, □, ○, ✕, A/B/C, 1/2/3) */}
+              {annotation && (() => {
+                const ink =
+                  annotation.kind === 'cross'
+                    ? stoneColor === 'B'
+                      ? '#fca5a5'
+                      : '#dc2626'
+                    : stoneColor === 'B'
+                      ? '#ffffff'
+                      : '#1c1917';
+                return (
+                  <g pointerEvents="none">
+                    {!stoneColor && (
+                      <circle
+                        cx={cx}
+                        cy={cy}
+                        r={cell * 0.36}
+                        fill="#e2be7d"
+                      />
+                    )}
+                    {annotation.kind === 'triangle' && (
+                      <polygon
+                        points={`${cx},${cy - cell * 0.28} ${cx + cell * 0.25},${cy + cell * 0.18} ${cx - cell * 0.25},${cy + cell * 0.18}`}
+                        fill="none"
+                        stroke={ink}
+                        strokeWidth={2.2}
+                        strokeLinejoin="round"
+                      />
+                    )}
+                    {annotation.kind === 'square' && (
+                      <rect
+                        x={cx - cell * 0.22}
+                        y={cy - cell * 0.22}
+                        width={cell * 0.44}
+                        height={cell * 0.44}
+                        rx={1.5}
+                        fill="none"
+                        stroke={ink}
+                        strokeWidth={2.2}
+                      />
+                    )}
+                    {annotation.kind === 'circle' && (
+                      <circle
+                        cx={cx}
+                        cy={cy}
+                        r={cell * 0.25}
+                        fill="none"
+                        stroke={ink}
+                        strokeWidth={2.2}
+                      />
+                    )}
+                    {annotation.kind === 'cross' && (
+                      <g stroke={ink} strokeWidth={2.4} strokeLinecap="round">
+                        <line
+                          x1={cx - cell * 0.21}
+                          y1={cy - cell * 0.21}
+                          x2={cx + cell * 0.21}
+                          y2={cy + cell * 0.21}
+                        />
+                        <line
+                          x1={cx + cell * 0.21}
+                          y1={cy - cell * 0.21}
+                          x2={cx - cell * 0.21}
+                          y2={cy + cell * 0.21}
+                        />
+                      </g>
+                    )}
+                    {annotation.kind === 'label' && annotation.text && (
+                      <text
+                        x={cx}
+                        y={cy + 4.5}
+                        textAnchor="middle"
+                        fontSize={annotation.text.length > 1 ? 11.5 : 13.5}
+                        fontWeight={800}
+                        fill={ink}
+                      >
+                        {annotation.text}
+                      </text>
+                    )}
+                  </g>
+                );
+              })()}
 
               {/* Right / Wrong candidate move markers (shown at initial position) */}
               {!stoneColor && isRight && (
