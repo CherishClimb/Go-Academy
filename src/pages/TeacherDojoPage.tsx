@@ -1444,59 +1444,83 @@ export function TeacherDojoPage() {
                   </div>
 
                   {/* Winrate & Score Comparison for Current Key Moment (works even for older analyzed games!) */}
-                  {currentStudyMoment && (
-                    <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-xs">
-                      <p className="font-extrabold text-indigo-950">
-                        📊 #{currentStudyMoment.moveNumber} 胜率变化（
-                        {currentStudyMoment.puzzle.toPlay === 'B'
-                          ? '● 黑方视角'
-                          : '○ 白方视角'}
-                        ）
-                      </p>
-                      {(currentStudyMoment.puzzle.rightMoves ?? [])
-                        .slice(0, 3)
-                        .map((rm, idx) => (
-                          <div
-                            key={idx}
-                            className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-950"
-                          >
-                            <span>
-                              ✓ 最佳 {String.fromCharCode(65 + idx)}{' '}
-                              {rm.gtp ? `(${rm.gtp})` : ''}
-                            </span>
-                            <span className="font-mono">
-                              {rm.winrate !== undefined
-                                ? `${rm.winrate.toFixed(1)}%`
-                                : ''}
-                              {rm.scoreLead !== undefined
-                                ? ` · ${rm.scoreLead > 0 ? '+' : ''}${rm.scoreLead.toFixed(1)}目`
-                                : ''}
-                            </span>
-                          </div>
-                        ))}
-                      {(currentStudyMoment.puzzle.wrongMoves ?? [])
-                        .slice(0, 2)
-                        .map((wm, idx) => (
-                          <div
-                            key={idx}
-                            className="flex items-center justify-between gap-2 rounded-lg bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-900"
-                          >
-                            <span className="truncate">
-                              ✕ {wm.note || '错解'}{' '}
-                              {wm.gtp ? `(${wm.gtp})` : ''}
-                            </span>
-                            <span className="shrink-0 font-mono">
-                              {wm.winrate !== undefined
-                                ? `${wm.winrate.toFixed(1)}%`
-                                : ''}
-                              {wm.scoreDrop !== undefined && wm.scoreDrop > 0
-                                ? ` · -${wm.scoreDrop.toFixed(1)}目`
-                                : ''}
-                            </span>
-                          </div>
-                        ))}
-                    </div>
-                  )}
+                  {currentStudyMoment && (() => {
+                    const bestLead =
+                      currentStudyMoment.puzzle.rightMoves?.[0]?.scoreLead;
+                    return (
+                      <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-xs">
+                        <p className="font-extrabold text-indigo-950">
+                          📊 #{currentStudyMoment.moveNumber} 胜率与目数对比（
+                          {currentStudyMoment.puzzle.toPlay === 'B'
+                            ? '● 黑方视角'
+                            : '○ 白方视角'}
+                          ）
+                        </p>
+                        {(currentStudyMoment.puzzle.rightMoves ?? [])
+                          .slice(0, 3)
+                          .map((rm, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-950"
+                            >
+                              <span>
+                                ✓ 最佳 {String.fromCharCode(65 + idx)}{' '}
+                                {rm.gtp ? `(${rm.gtp})` : ''}
+                              </span>
+                              <span className="font-mono">
+                                {rm.winrate !== undefined
+                                  ? `${rm.winrate.toFixed(1)}%`
+                                  : ''}
+                                {rm.scoreLead !== undefined
+                                  ? ` · 局面 ${rm.scoreLead > 0 ? '+' : ''}${rm.scoreLead.toFixed(1)}目`
+                                  : ''}
+                              </span>
+                            </div>
+                          ))}
+                        {(currentStudyMoment.puzzle.wrongMoves ?? [])
+                          .slice(0, 2)
+                          .map((wm, idx) => {
+                            const absLead =
+                              wm.scoreLead !== undefined
+                                ? wm.scoreLead
+                                : bestLead !== undefined &&
+                                    wm.scoreDrop !== undefined
+                                  ? bestLead - wm.scoreDrop
+                                  : undefined;
+                            const lossPts =
+                              wm.scoreDrop !== undefined && wm.scoreDrop > 0
+                                ? wm.scoreDrop
+                                : bestLead !== undefined &&
+                                    absLead !== undefined &&
+                                    bestLead - absLead > 0.05
+                                  ? bestLead - absLead
+                                  : undefined;
+                            return (
+                              <div
+                                key={idx}
+                                className="flex items-center justify-between gap-2 rounded-lg bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-900"
+                              >
+                                <span className="truncate">
+                                  ✕ {wm.note || '错解'}{' '}
+                                  {wm.gtp ? `(${wm.gtp})` : ''}
+                                </span>
+                                <span className="shrink-0 font-mono">
+                                  {wm.winrate !== undefined
+                                    ? `${wm.winrate.toFixed(1)}%`
+                                    : ''}
+                                  {absLead !== undefined
+                                    ? ` · 局面 ${absLead > 0 ? '+' : ''}${absLead.toFixed(1)}目`
+                                    : ''}
+                                  {lossPts !== undefined
+                                    ? ` (亏${lossPts.toFixed(1)}目)`
+                                    : ''}
+                                </span>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    );
+                  })()}
 
                   {/* Finish Studying -> Enter Challenge Mode */}
                   <div className="mt-auto space-y-2 border-t border-stone-100 pt-3">
