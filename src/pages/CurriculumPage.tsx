@@ -7,7 +7,7 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AuthorGoBoard,
   computeCropBounds,
@@ -44,6 +44,12 @@ import {
   assignLectureToClass,
   subscribeToClassesForUser,
 } from '../services/classService';
+import {
+  DEFAULT_HOME_HUB_CONFIG,
+  saveHomeHubConfig,
+  subscribeToHomeHubConfig,
+  type HomeHubConfigDoc,
+} from '../services/homeHubService';
 import {
   addPuzzleToLecture,
   cloneLectureTemplate,
@@ -139,10 +145,17 @@ function isDefaultTopic(tag: string): tag is DefaultPuzzleTopic {
 export function CurriculumPage() {
   const { profile } = useAuth();
   const { t } = useI18n();
+  const [searchParams] = useSearchParams();
   const isStaff = profile?.role === 'teacher' || profile?.role === 'admin';
   const isAdmin = profile?.role === 'admin';
 
-  const [activeTab, setActiveTab] = useState<MainTab>('lectures');
+  const [activeTab, setActiveTab] = useState<MainTab>(() => {
+    const param = searchParams.get('tab');
+    if (param === 'pool' || param === 'studies' || param === 'matrix') {
+      return param;
+    }
+    return 'lectures';
+  });
   const [poolInitialLevel, setPoolInitialLevel] = useState<'all' | PuzzleLevel>('all');
 
   // Shared lectures & classes lists (loaded on demand — Spark free-tier safe)
@@ -2439,6 +2452,49 @@ function ProblemPoolView({
   const [previewPuzzle, setPreviewPuzzle] = useState<PoolPuzzleDoc | null>(null);
   const [previewPath, setPreviewPath] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
+  const [homeHubConfig, setHomeHubConfig] = useState<HomeHubConfigDoc>(
+    DEFAULT_HOME_HUB_CONFIG
+  );
+
+  useEffect(() => {
+    if (isStudy) return;
+    return subscribeToHomeHubConfig(setHomeHubConfig);
+  }, [isStudy]);
+
+  async function handleToggleDailyPuzzle(puzzle: PoolPuzzleDoc) {
+    if (!uid) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const exists = homeHubConfig.dailyPuzzleIds.includes(puzzle.id);
+      const nextIds = exists
+        ? homeHubConfig.dailyPuzzleIds.filter((id) => id !== puzzle.id)
+        : [puzzle.id, ...homeHubConfig.dailyPuzzleIds];
+      await saveHomeHubConfig(
+        {
+          dailyPuzzleIds: nextIds,
+          ...(exists && homeHubConfig.pinnedPuzzleId === puzzle.id
+            ? { pinnedPuzzleId: null }
+            : {}),
+        },
+        uid
+      );
+      setFeedback(
+        fmt(
+          exists
+            ? t.curriculum.pool.dailyRemovedMsg
+            : t.curriculum.pool.dailyAddedMsg,
+          { puzzle: puzzle.title }
+        )
+      );
+    } catch (err: unknown) {
+      setFeedback(
+        `Error: ${err instanceof Error ? err.message : 'Failed to update Daily Puzzle.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
 
   // Inline tag editor state for the currently opened previewPuzzle
   const [tagLevels, setTagLevels] = useState<PuzzleLevel[]>([]);
@@ -3321,6 +3377,25 @@ function ProblemPoolView({
                   >
                     {t.curriculum.pool.addToLectureBtn}
                   </button>
+                  {!isStudy && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleToggleDailyPuzzle(p)}
+                      title={
+                        homeHubConfig.dailyPuzzleIds.includes(p.id)
+                          ? t.curriculum.pool.dailyRemoveTitle
+                          : t.curriculum.pool.dailyAddTitle
+                      }
+                      className={`cursor-pointer rounded border px-1.5 py-1 text-[11px] font-semibold disabled:opacity-40 ${
+                        homeHubConfig.dailyPuzzleIds.includes(p.id)
+                          ? 'border-amber-400 bg-amber-400 text-white'
+                          : 'border-stone-200 bg-white text-stone-500 hover:bg-amber-50 hover:text-amber-700'
+                      }`}
+                    >
+                      🌟
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {

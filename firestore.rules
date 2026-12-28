@@ -507,6 +507,14 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
+    // academyConfig/{docId} (Teacher-configured Home Hub: Daily Puzzles, Mini-Game, Stories/Terms)
+    // ---------------------------------------------------------
+    match /academyConfig/{docId} {
+      allow read: if isActive();
+      allow create, update, delete: if isTeacherOrAdmin();
+    }
+
+    // ---------------------------------------------------------
     // problemPool/{puzzleId} (Spark-safe: teachers list/filter; students get lecture puzzles only)
     // ---------------------------------------------------------
     match /problemPool/{puzzleId} {
