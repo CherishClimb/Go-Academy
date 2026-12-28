@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { QuickPoolTagModal } from '../components/QuickPoolTagModal';
+import { SgfReplayEditorModal } from '../components/SgfReplayEditorModal';
+import { auth } from '../config/firebase';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { buildZipBlob, triggerBlobDownload } from '../lib/zipExport';
@@ -9,10 +12,12 @@ import {
   extractGameIdFromSourceName,
   formatStudentSgfExportName,
   getExportableGameSgf,
+  isCloudAutoAnalysisConfigured,
   listMergedGameAnalyses,
   listSavedStudentGames,
   mergeGameKeyMoments,
   parseKeyMomentsBundle,
+  requestCloudAutoAnalysis,
   saveGameAnalysis,
   type GameAnalysisDoc,
   type GameKeyMoment,
@@ -123,6 +128,11 @@ export function StudentSgfLibraryPage() {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const uploadSgfInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Standalone Replay Viewer/Editor & Quick Pool Tagging Modals
+  const [editingRow, setEditingRow] = useState<UnifiedGameRow | null>(null);
+  const [taggingRow, setTaggingRow] = useState<UnifiedGameRow | null>(null);
+  const [analyzingRowKey, setAnalyzingRowKey] = useState<string | null>(null);
 
   useEffect(() => {
     if (!profile) return;
@@ -619,6 +629,80 @@ export function StudentSgfLibraryPage() {
     }
   };
 
+  const getRowSgf = (row: UnifiedGameRow): string =>
+    row.gameDoc ? getExportableGameSgf(row.gameDoc) : row.origDoc?.sgf ?? '';
+
+  const getRowTitle = (row: UnifiedGameRow): string =>
+    `${row.blackName}${row.whiteName ? ` vs ${row.whiteName}` : ''}${
+      row.resultLabel && row.resultLabel !== '—' ? ` (${row.resultLabel})` : ''
+    }`;
+
+  const getRowSourceFileName = (row: UnifiedGameRow): string =>
+    row.gameDoc
+      ? formatStudentSgfExportName(row.gameDoc)
+      : row.origDoc?.fileName ?? row.blackName;
+
+  const handleOneClickAutoAnalyze = async (row: UnifiedGameRow) => {
+    if (!profile) return;
+    setError(null);
+    setNotice(null);
+
+    if (!isCloudAutoAnalysisConfigured()) {
+      setNotice(lib.autoAnalyzeSetupHint);
+      return;
+    }
+
+    setAnalyzingRowKey(row.rowKey);
+    try {
+      const idToken = await auth?.currentUser?.getIdToken();
+      if (!idToken) {
+        throw new Error('Please sign in again before running auto-analysis.');
+      }
+      const res = await requestCloudAutoAnalysis({
+        analysisId: row.analysisId,
+        classId: row.classId ?? '',
+        sgf: getRowSgf(row),
+        category: row.category,
+        maxMoments: 5,
+        idToken,
+      });
+      if (!res.ok) {
+        setNotice(lib.autoAnalyzeSetupHint);
+        return;
+      }
+      await reloadLibrary();
+      setNotice(
+        fmt(lib.autoAnalyzeDoneNotice, { count: res.momentsCount ?? 5 })
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAnalyzingRowKey(null);
+    }
+  };
+
+  const handleModalMomentsChanged = (
+    row: UnifiedGameRow,
+    nextMoments: GameKeyMoment[],
+    nextHidden?: number[]
+  ) => {
+    setAnalyses((prev) => {
+      const next = new Map(prev);
+      const prevDoc = prev.get(row.analysisId);
+      next.set(row.analysisId, {
+        gameId: row.analysisId,
+        classId: row.classId ?? prevDoc?.classId ?? '',
+        moments: nextMoments,
+        hiddenMoveNumbers: nextHidden ?? prevDoc?.hiddenMoveNumbers ?? [],
+        status: prevDoc?.status,
+        errorMessage: prevDoc?.errorMessage ?? null,
+        updatedBy: profile?.uid ?? '',
+        updatedAt: prevDoc?.updatedAt ?? null,
+      });
+      return next;
+    });
+  };
+
   if (!profile) return null;
 
   return (
@@ -974,7 +1058,11 @@ export function StudentSgfLibraryPage() {
             {filteredRows.map((row) => {
               const analysis = analyses.get(row.analysisId);
               const momentsCount = analysis?.moments.length ?? 0;
+              const hiddenCount = analysis?.hiddenMoveNumbers?.length ?? 0;
               const isSelected = selectedKeys.has(row.rowKey);
+              const isAnalyzing =
+                analyzingRowKey === row.rowKey ||
+                analysis?.status === 'running';
 
               return (
                 <div
@@ -1018,6 +1106,13 @@ export function StudentSgfLibraryPage() {
                             {lib.noMomentsBadge}
                           </span>
                         )}
+                        {hiddenCount > 0 && (
+                          <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                            {fmt(lib.editor.hiddenShortBadge, {
+                              count: hiddenCount,
+                            })}
+                          </span>
+                        )}
                       </div>
                       <p className="mt-0.5 text-[11px] text-stone-500">
                         {row.subtitle} · {row.dateLabel}
@@ -1051,21 +1146,35 @@ export function StudentSgfLibraryPage() {
                       </select>
                     )}
 
+                    {/* Standalone View / Edit Replay (no classroom required, delete key moves without touching Pool!) */}
                     <button
                       type="button"
-                      onClick={() => handleSingleDownloadRow(row)}
-                      className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                      onClick={() => setEditingRow(row)}
+                      className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-bold text-stone-800 hover:bg-stone-100"
                     >
-                      ⬇ SGF
+                      🔍 {momentsCount > 0 ? lib.viewEditReplayBtn : lib.viewBoardBtn}
                     </button>
 
-                    {row.gameDoc && (
-                      <Link
-                        to={`/academy/class/${row.gameDoc.classId}/game/${row.gameDoc.id}`}
-                        className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                    {/* 1-Click Auto-Analyze (for any unanalyzed game!) OR Quick Tag & Classify into Pool */}
+                    {momentsCount === 0 ? (
+                      <button
+                        type="button"
+                        disabled={busy || isAnalyzing}
+                        onClick={() => void handleOneClickAutoAnalyze(row)}
+                        className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
                       >
-                        {lib.openGameBtn}
-                      </Link>
+                        {isAnalyzing
+                          ? `⏳ ${lib.autoAnalyzingBtn}`
+                          : `⚡ ${lib.autoAnalyzeBtn}`}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setTaggingRow(row)}
+                        className="cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
+                      >
+                        🏷️ {lib.quickTagPoolBtn}
+                      </button>
                     )}
 
                     <button
@@ -1075,6 +1184,24 @@ export function StudentSgfLibraryPage() {
                     >
                       🎓 {lib.reviewInClassBtn}
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSingleDownloadRow(row)}
+                      title="Download SGF"
+                      className="cursor-pointer rounded-lg border border-stone-200 bg-white px-2 py-1.5 text-xs font-semibold text-stone-600 hover:bg-stone-50"
+                    >
+                      ⬇
+                    </button>
+
+                    {row.gameDoc && (
+                      <Link
+                        to={`/academy/class/${row.gameDoc.classId}/game/${row.gameDoc.id}`}
+                        className="rounded-lg border border-stone-200 bg-white px-2 py-1.5 text-xs font-semibold text-stone-600 hover:bg-stone-50"
+                      >
+                        {lib.openGameBtn}
+                      </Link>
+                    )}
 
                     {row.origDoc &&
                       (profile.role === 'admin' ||
@@ -1094,6 +1221,56 @@ export function StudentSgfLibraryPage() {
             })}
           </div>
         </div>
+      )}
+
+      {/* Standalone View & Edit Replay Modal (no classroom needed!) */}
+      {editingRow && (
+        <SgfReplayEditorModal
+          analysisId={editingRow.analysisId}
+          classId={editingRow.classId ?? ''}
+          title={getRowTitle(editingRow)}
+          sourceFileName={getRowSourceFileName(editingRow)}
+          sgf={getRowSgf(editingRow)}
+          initialMoments={analyses.get(editingRow.analysisId)?.moments ?? []}
+          initialHiddenMoves={
+            analyses.get(editingRow.analysisId)?.hiddenMoveNumbers ?? []
+          }
+          actorUid={profile.uid}
+          onChanged={(nextMoments, nextHidden) =>
+            handleModalMomentsChanged(editingRow, nextMoments, nextHidden)
+          }
+          onOpenQuickTag={() => {
+            const target = editingRow;
+            setEditingRow(null);
+            setTaggingRow(target);
+          }}
+          onOpenInLiveClass={() => {
+            const target = editingRow;
+            setEditingRow(null);
+            handleOpenLiveReplay(target);
+          }}
+          onClose={() => setEditingRow(null)}
+        />
+      )}
+
+      {/* Quick Pool Tagging & Classification Modal */}
+      {taggingRow && (
+        <QuickPoolTagModal
+          analysisId={taggingRow.analysisId}
+          classId={taggingRow.classId ?? ''}
+          title={getRowTitle(taggingRow)}
+          sourceFileName={getRowSourceFileName(taggingRow)}
+          category={taggingRow.category}
+          moments={analyses.get(taggingRow.analysisId)?.moments ?? []}
+          hiddenMoves={
+            analyses.get(taggingRow.analysisId)?.hiddenMoveNumbers ?? []
+          }
+          actorUid={profile.uid}
+          onSaved={(updatedMoments) =>
+            handleModalMomentsChanged(taggingRow, updatedMoments)
+          }
+          onClose={() => setTaggingRow(null)}
+        />
       )}
     </main>
   );

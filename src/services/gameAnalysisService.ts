@@ -36,10 +36,17 @@ export interface GameKeyMoment {
   savedPoolId?: string | null;
 }
 
+export type AnalysisJobStatus = 'idle' | 'running' | 'ready' | 'error';
+
 export interface GameAnalysisDoc {
   gameId: string;
   classId: string;
   moments: GameKeyMoment[];
+  /** Move numbers hidden by the teacher for this game's replay ONLY (never deletes or modifies problemPool). */
+  hiddenMoveNumbers?: number[];
+  /** Status of Cloud Run 1-click auto-analysis job (Phase 2). */
+  status?: AnalysisJobStatus;
+  errorMessage?: string | null;
   updatedBy: string;
   updatedAt: Timestamp | null;
 }
@@ -179,6 +186,22 @@ export function mergeGameKeyMoments(
   return Array.from(byMove.values()).sort((a, b) => a.moveNumber - b.moveNumber);
 }
 
+function parseHiddenMoves(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw.filter((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1)
+    )
+  ).sort((a, b) => a - b);
+}
+
+function parseStatus(raw: unknown): AnalysisJobStatus | undefined {
+  if (raw === 'idle' || raw === 'running' || raw === 'ready' || raw === 'error') {
+    return raw;
+  }
+  return undefined;
+}
+
 export async function getGameAnalysis(
   gameId: string
 ): Promise<GameAnalysisDoc | null> {
@@ -193,6 +216,9 @@ export async function getGameAnalysis(
     gameId: snap.id,
     classId: typeof data.classId === 'string' ? data.classId : '',
     moments,
+    hiddenMoveNumbers: parseHiddenMoves(data.hiddenMoveNumbers),
+    status: parseStatus(data.status),
+    errorMessage: typeof data.errorMessage === 'string' ? data.errorMessage : null,
     updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
     updatedAt: (data.updatedAt as Timestamp | null) ?? null,
   };
@@ -202,16 +228,116 @@ export async function saveGameAnalysis(input: {
   gameId: string;
   classId: string;
   moments: readonly GameKeyMoment[];
+  hiddenMoveNumbers?: readonly number[];
+  status?: AnalysisJobStatus;
+  errorMessage?: string | null;
   actorUid: string;
 }): Promise<void> {
   const sorted = [...input.moments].sort((a, b) => a.moveNumber - b.moveNumber);
-  await setDoc(doc(requireDb(), 'gameAnalyses', input.gameId), {
+  const payload: Record<string, unknown> = {
     gameId: input.gameId,
     classId: input.classId,
     moments: stripUndefined(sorted),
     updatedBy: input.actorUid,
     updatedAt: serverTimestamp(),
+  };
+  if (input.hiddenMoveNumbers !== undefined) {
+    payload.hiddenMoveNumbers = parseHiddenMoves(input.hiddenMoveNumbers);
+  }
+  if (input.status !== undefined) payload.status = input.status;
+  if (input.errorMessage !== undefined) payload.errorMessage = input.errorMessage;
+  await setDoc(doc(requireDb(), 'gameAnalyses', input.gameId), payload, {
+    merge: true,
   });
+}
+
+/**
+ * Hides a single move from this game's replay ONLY (never touches problemPool).
+ */
+export async function hideReplayKeyMoment(input: {
+  gameId: string;
+  classId: string;
+  moments: readonly GameKeyMoment[];
+  hiddenMoveNumbers?: readonly number[];
+  moveNumber: number;
+  actorUid: string;
+}): Promise<number[]> {
+  const nextHidden = parseHiddenMoves([
+    ...(input.hiddenMoveNumbers ?? []),
+    input.moveNumber,
+  ]);
+  await saveGameAnalysis({
+    gameId: input.gameId,
+    classId: input.classId,
+    moments: input.moments,
+    hiddenMoveNumbers: nextHidden,
+    actorUid: input.actorUid,
+  });
+  return nextHidden;
+}
+
+/**
+ * Restores all hidden moves for this game's replay.
+ */
+export async function restoreHiddenReplayMoments(input: {
+  gameId: string;
+  classId: string;
+  moments: readonly GameKeyMoment[];
+  actorUid: string;
+}): Promise<void> {
+  await saveGameAnalysis({
+    gameId: input.gameId,
+    classId: input.classId,
+    moments: input.moments,
+    hiddenMoveNumbers: [],
+    actorUid: input.actorUid,
+  });
+}
+
+export function isCloudAutoAnalysisConfigured(): boolean {
+  const url = import.meta.env.VITE_ANALYSIS_API_URL as string | undefined;
+  return Boolean(url && url.trim().startsWith('http'));
+}
+
+/**
+ * Phase-2 Cloud Run GPU 1-click auto-analysis hook (requires VITE_ANALYSIS_API_URL).
+ * Sends ONLY raw SGF moves (no student PII) + Firebase ID token for teacher/admin verification.
+ */
+export async function requestCloudAutoAnalysis(input: {
+  analysisId: string;
+  classId: string;
+  sgf: string;
+  category: 'student' | 'pro' | 'teacher';
+  maxMoments?: number;
+  idToken: string;
+}): Promise<{ ok: boolean; momentsCount?: number; message?: string }> {
+  const endpoint = (import.meta.env.VITE_ANALYSIS_API_URL as string | undefined)?.trim();
+  if (!endpoint) {
+    return {
+      ok: false,
+      message: 'CLOUD_NOT_CONFIGURED',
+    };
+  }
+  const res = await fetch(`${endpoint.replace(/\/+$/, '')}/analyze`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${input.idToken}`,
+    },
+    body: JSON.stringify({
+      analysisId: input.analysisId,
+      classId: input.classId,
+      sgf: input.sgf,
+      category: input.category,
+      maxMoments: input.maxMoments ?? 5,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(errText || `Analysis request failed (HTTP ${res.status})`);
+  }
+  const json = (await res.json()) as { momentsCount?: number };
+  return { ok: true, momentsCount: json.momentsCount };
 }
 
 export async function updateGameMomentMeta(input: {
@@ -249,6 +375,9 @@ export async function listAllGameAnalyses(): Promise<Map<string, GameAnalysisDoc
       gameId: d.id,
       classId: typeof data.classId === 'string' ? data.classId : '',
       moments,
+      hiddenMoveNumbers: parseHiddenMoves(data.hiddenMoveNumbers),
+      status: parseStatus(data.status),
+      errorMessage: typeof data.errorMessage === 'string' ? data.errorMessage : null,
       updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
       updatedAt: (data.updatedAt as Timestamp | null) ?? null,
     });
@@ -291,13 +420,32 @@ export function linkPoolPuzzlesToAnalyses(
     }
   }
 
+  // First, filter hiddenMoveNumbers out of existing baseAnalyses entries
+  for (const [id, docItem] of merged.entries()) {
+    const hiddenSet = new Set(docItem.hiddenMoveNumbers ?? []);
+    if (hiddenSet.size > 0) {
+      merged.set(id, {
+        ...docItem,
+        moments: docItem.moments.filter((m) => !hiddenSet.has(m.moveNumber)),
+      });
+    }
+  }
+
   for (const [analysisId, poolMoments] of byKey.entries()) {
     const existing = merged.get(analysisId);
-    const combined = mergeGameKeyMoments(existing?.moments ?? [], poolMoments);
+    const hidden = existing?.hiddenMoveNumbers ?? [];
+    const hiddenSet = new Set(hidden);
+    const combined = mergeGameKeyMoments(
+      existing?.moments ?? [],
+      poolMoments
+    ).filter((m) => !hiddenSet.has(m.moveNumber));
     merged.set(analysisId, {
       gameId: analysisId,
       classId: existing?.classId ?? '',
       moments: combined,
+      hiddenMoveNumbers: hidden,
+      status: existing?.status,
+      errorMessage: existing?.errorMessage ?? null,
       updatedBy: existing?.updatedBy ?? '',
       updatedAt: existing?.updatedAt ?? null,
     });
@@ -367,7 +515,10 @@ export async function getMergedGameAnalysis(
       }));
   }
 
-  return mergeGameKeyMoments(explicitDoc?.moments ?? [], poolMoments);
+  const hiddenSet = new Set(explicitDoc?.hiddenMoveNumbers ?? []);
+  return mergeGameKeyMoments(explicitDoc?.moments ?? [], poolMoments).filter(
+    (m) => !hiddenSet.has(m.moveNumber)
+  );
 }
 
 /**

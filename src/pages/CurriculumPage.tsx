@@ -287,6 +287,7 @@ export function CurriculumPage() {
           lectures={lectures}
           classes={classes}
           initialLevelFilter={poolInitialLevel}
+          initialSearch={searchParams.get('q') ?? ''}
           onRefreshLectures={() => void loadLecturesList()}
         />
       )}
@@ -2438,6 +2439,7 @@ function ProblemPoolView({
   lectures,
   classes,
   initialLevelFilter,
+  initialSearch,
   onRefreshLectures,
 }: {
   kind: PuzzleKind;
@@ -2445,6 +2447,7 @@ function ProblemPoolView({
   lectures: LectureDoc[];
   classes: ClassDoc[];
   initialLevelFilter: 'all' | PuzzleLevel;
+  initialSearch?: string;
   onRefreshLectures: () => void;
 }) {
   const { t } = useI18n();
@@ -2475,7 +2478,10 @@ function ProblemPoolView({
   const [highlightFilter, setHighlightFilter] = useState<'all' | AiHighlight>(
     'all'
   );
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch ?? '');
+  useEffect(() => {
+    if (initialSearch) setSearch(initialSearch);
+  }, [initialSearch]);
   const [selectedLectureByPuzzle, setSelectedLectureByPuzzle] = useState<
     Record<string, string>
   >({});
