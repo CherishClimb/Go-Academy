@@ -55,6 +55,7 @@ import {
   type HomeHubConfigDoc,
 } from '../services/homeHubService';
 import {
+  addPuzzlesBatchToLecture,
   addPuzzleToLecture,
   cloneLectureTemplate,
   createLecture,
@@ -2545,6 +2546,11 @@ function ProblemPoolView({
   const [selectedLectureByPuzzle, setSelectedLectureByPuzzle] = useState<
     Record<string, string>
   >({});
+  const [selectedPoolIds, setSelectedPoolIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [batchTargetLectureId, setBatchTargetLectureId] = useState('');
+  const [batchAdding, setBatchAdding] = useState(false);
   const [previewPuzzle, setPreviewPuzzle] = useState<PoolPuzzleDoc | null>(null);
   const [previewPath, setPreviewPath] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
@@ -3232,6 +3238,95 @@ function ProblemPoolView({
         </span>
       </div>
 
+      {/* Multi-Select Batch Add to Lecture Bar */}
+      {lectures.length > 0 && visiblePool.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold text-indigo-950">
+              {fmt(t.curriculum.pool.batchSelectedCount, {
+                count: selectedPoolIds.size,
+              })}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedPoolIds(new Set(visiblePool.map((p) => p.id)))
+              }
+              className="cursor-pointer rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100"
+            >
+              {t.sgfLibrary.selectAllBtn}
+            </button>
+            {selectedPoolIds.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedPoolIds(new Set())}
+                className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100"
+              >
+                {t.sgfLibrary.clearSelectionBtn}
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={batchTargetLectureId}
+              onChange={(e) => setBatchTargetLectureId(e.target.value)}
+              className="max-w-[260px] rounded-lg border border-indigo-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
+            >
+              <option value="">
+                {t.curriculum.pool.batchPickLecturePlaceholder}
+              </option>
+              {lectures.map((lec) => (
+                <option key={lec.id} value={lec.id}>
+                  📘 [{t.common.puzzleLevels[lec.level]}] {lec.title} (
+                  {lec.puzzleIds.length})
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={
+                batchAdding ||
+                selectedPoolIds.size === 0 ||
+                !batchTargetLectureId
+              }
+              onClick={async () => {
+                if (selectedPoolIds.size === 0 || !batchTargetLectureId) return;
+                setBatchAdding(true);
+                setFeedback(null);
+                try {
+                  const ids = Array.from(selectedPoolIds);
+                  await addPuzzlesBatchToLecture(batchTargetLectureId, ids);
+                  const targetLec = lectures.find(
+                    (l) => l.id === batchTargetLectureId
+                  );
+                  setSelectedPoolIds(new Set());
+                  onRefreshLectures();
+                  setFeedback(
+                    fmt(t.curriculum.pool.batchAddedToLectureNotice, {
+                      count: ids.length,
+                      lecture: targetLec?.title ?? '',
+                    })
+                  );
+                } catch (err: unknown) {
+                  setFeedback(
+                    `Error: ${err instanceof Error ? err.message : 'Failed to batch add puzzles.'}`
+                  );
+                } finally {
+                  setBatchAdding(false);
+                }
+              }}
+              className="cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              📖{' '}
+              {fmt(t.curriculum.pool.batchAddToLectureBtn, {
+                count: selectedPoolIds.size,
+              })}
+            </button>
+          </div>
+        </div>
+      )}
+
       {feedback && (
         <div
           className={`rounded-xl border px-4 py-2.5 text-xs ${
@@ -3290,13 +3385,31 @@ function ProblemPoolView({
               ? `${p.sourceGame}${p.moveNumber !== undefined ? ` · #${p.moveNumber}` : ''}`
               : p.title;
 
+            const isCardChecked = selectedPoolIds.has(p.id);
             return (
               <div
                 key={p.id}
-                className="flex flex-col justify-between rounded-xl border border-stone-200 bg-white p-2.5 shadow-xs transition hover:border-stone-300"
+                className={`flex flex-col justify-between rounded-xl border p-2.5 shadow-xs transition ${
+                  isCardChecked
+                    ? 'border-indigo-400 bg-indigo-50/30 ring-1 ring-indigo-300'
+                    : 'border-stone-200 bg-white hover:border-stone-300'
+                }`}
               >
-                {/* Tags row + side-to-play dot + clear Variation/Joseki pill */}
+                {/* Tags row + multi-select checkbox + side-to-play dot + clear Variation/Joseki pill */}
                 <div className="mb-1.5 flex flex-wrap items-center gap-1">
+                  <input
+                    type="checkbox"
+                    checked={isCardChecked}
+                    onChange={() =>
+                      setSelectedPoolIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(p.id)) next.delete(p.id);
+                        else next.add(p.id);
+                        return next;
+                      })
+                    }
+                    className="h-3.5 w-3.5 cursor-pointer accent-indigo-600"
+                  />
                   <span
                     title={
                       p.toPlay === 'B'

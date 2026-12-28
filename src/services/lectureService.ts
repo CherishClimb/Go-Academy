@@ -343,6 +343,24 @@ export async function addPuzzleToLecture(
   });
 }
 
+/**
+ * Adds multiple puzzle IDs to a Lecture in a single Firestore updateDoc write.
+ */
+export async function addPuzzlesBatchToLecture(
+  lectureId: string,
+  puzzleIds: readonly string[]
+): Promise<void> {
+  const clean = Array.from(
+    new Set(puzzleIds.map((id) => id.trim()).filter(Boolean))
+  );
+  if (clean.length === 0) return;
+  const firestore = requireDb();
+  await updateDoc(doc(firestore, 'lectures', lectureId), {
+    puzzleIds: arrayUnion(...clean),
+    updatedAt: serverTimestamp(),
+  });
+}
+
 export async function removePuzzleFromLecture(
   lectureId: string,
   puzzleId: string
@@ -377,6 +395,37 @@ export async function addFeaturedGameToLecture(
     ...lecture.featuredGames.filter((g) => g.gameKey !== clean.gameKey),
     clean,
   ];
+  await updateLecture(lecture.id, { featuredGames: next });
+  return next;
+}
+
+/**
+ * Attaches multiple Pro or Teacher SGF pointers to a Lecture in 1 single Firestore write.
+ * Strictly ignores any non-pro / non-teacher entries and deduplicates by gameKey.
+ */
+export async function addFeaturedGamesBatchToLecture(
+  lecture: Pick<LectureDoc, 'id' | 'featuredGames'>,
+  gameRefs: readonly LectureFeaturedGameRef[]
+): Promise<LectureFeaturedGameRef[]> {
+  const byKey = new Map<string, LectureFeaturedGameRef>();
+  for (const existing of lecture.featuredGames) {
+    byKey.set(existing.gameKey, existing);
+  }
+  for (const g of gameRefs) {
+    if (g.category !== 'pro' && g.category !== 'teacher') continue;
+    const key = g.gameKey.trim();
+    const title = g.title.trim();
+    if (!key || !title) continue;
+    byKey.set(key, {
+      gameKey: key,
+      category: g.category,
+      title,
+      ...(g.eventName?.trim() ? { eventName: g.eventName.trim() } : {}),
+      ...(g.result?.trim() ? { result: g.result.trim() } : {}),
+      ...(g.fileName?.trim() ? { fileName: g.fileName.trim() } : {}),
+    });
+  }
+  const next = Array.from(byKey.values());
   await updateLecture(lecture.id, { featuredGames: next });
   return next;
 }

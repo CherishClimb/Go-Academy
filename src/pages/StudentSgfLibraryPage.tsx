@@ -11,10 +11,12 @@ import {
   subscribeToClassesForUser,
 } from '../services/classService';
 import {
+  addFeaturedGamesBatchToLecture,
   addFeaturedGameToLecture,
   listLectures,
   removeFeaturedGameFromLecture,
   type LectureDoc,
+  type LectureFeaturedGameRef,
 } from '../services/lectureService';
 import {
   classifyMomentKind,
@@ -171,6 +173,7 @@ export function StudentSgfLibraryPage() {
     useState<UnifiedGameRow | null>(null);
   const [lectureAttachRow, setLectureAttachRow] =
     useState<UnifiedGameRow | null>(null);
+  const [batchLectureModalOpen, setBatchLectureModalOpen] = useState(false);
   const [analyzingRows, setAnalyzingRows] = useState<
     Record<string, { startedAtMs: number; title: string }>
   >({});
@@ -1079,6 +1082,53 @@ export function StudentSgfLibraryPage() {
     });
   }, [allRows, selectedKeys, analyses]);
 
+  const selectedAttachableLectureRows = useMemo(() => {
+    return allRows.filter(
+      (row) =>
+        selectedKeys.has(row.rowKey) &&
+        row.source === 'original_doc' &&
+        Boolean(row.origDoc) &&
+        (row.category === 'pro' || row.category === 'teacher')
+    );
+  }, [allRows, selectedKeys]);
+
+  const handleBatchAttachToLecture = async (lec: LectureDoc) => {
+    if (selectedAttachableLectureRows.length === 0) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const refs: LectureFeaturedGameRef[] = selectedAttachableLectureRows.map(
+        (row) => ({
+          gameKey: row.origDoc!.gameKey,
+          category: row.category as 'pro' | 'teacher',
+          title: `● ${row.blackName}${row.whiteName ? ` vs ○ ${row.whiteName}` : ''}`,
+          eventName: row.eventName ?? undefined,
+          result: row.resultLabel !== '—' ? row.resultLabel : undefined,
+          fileName: row.origDoc!.fileName,
+        })
+      );
+      const nextFeatured = await addFeaturedGamesBatchToLecture(lec, refs);
+      setLectures((prev) =>
+        prev.map((l) =>
+          l.id === lec.id ? { ...l, featuredGames: nextFeatured } : l
+        )
+      );
+      setBatchLectureModalOpen(false);
+      setSelectedKeys(new Set());
+      setNotice(
+        fmt(lib.batchAddedToLectureNotice, {
+          count: refs.length,
+          lecture: lec.title,
+        })
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleBatchAutoAnalyzeSelected = () => {
     if (!profile || selectedUnanalyzedRows.length === 0) return;
     setError(null);
@@ -1179,6 +1229,20 @@ export function StudentSgfLibraryPage() {
           >
             {lib.importJsonBtn}
           </button>
+
+          {selectedAttachableLectureRows.length > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setBatchLectureModalOpen(true)}
+              className="cursor-pointer rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-indigo-700 disabled:opacity-40"
+            >
+              📖{' '}
+              {fmt(lib.batchAddToLectureBtn, {
+                count: selectedAttachableLectureRows.length,
+              })}
+            </button>
+          )}
 
           {isCloudAutoAnalysisConfigured() && selectedUnanalyzedRows.length > 0 && (
             <button
@@ -2136,6 +2200,90 @@ export function StudentSgfLibraryPage() {
                   <span className="text-amber-700">🎓 →</span>
                 </button>
               ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Attach Multiple Selected Pro/Teacher Games to One Lecture Modal */}
+      {batchLectureModalOpen && selectedAttachableLectureRows.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/50 p-4"
+          onClick={() => setBatchLectureModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-stone-200 bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-stone-900">
+                  📖{' '}
+                  {fmt(lib.batchLectureModalTitle, {
+                    count: selectedAttachableLectureRows.length,
+                  })}
+                </h2>
+                <p className="mt-1 text-[11px] text-stone-500">
+                  {lib.attachLectureModalHint}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBatchLectureModalOpen(false)}
+                className="cursor-pointer rounded-lg px-2 py-1 text-xs font-bold text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
+              {lectures.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-stone-200 p-4 text-center text-xs text-stone-500">
+                  {lib.noLecturesYetHint}
+                </p>
+              ) : (
+                lectures.map((lec) => {
+                  const lockedTemplate =
+                    Boolean(lec.isTemplate) && profile.role !== 'admin';
+                  return (
+                    <div
+                      key={lec.id}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate font-bold text-stone-900">
+                          #{lec.order} · {lec.title}
+                        </p>
+                        <p className="text-[11px] text-stone-500">
+                          {t.common.puzzleLevels[lec.level]} · {lec.moduleName}{' '}
+                          · 🏆 {lec.featuredGames.length}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busy || lockedTemplate}
+                        onClick={() => void handleBatchAttachToLecture(lec)}
+                        className="shrink-0 cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        +{' '}
+                        {fmt(lib.batchAttachCountShort, {
+                          count: selectedAttachableLectureRows.length,
+                        })}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setBatchLectureModalOpen(false)}
+                className="cursor-pointer rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white hover:bg-stone-800"
+              >
+                {t.common.close}
+              </button>
             </div>
           </div>
         </div>
