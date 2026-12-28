@@ -1,0 +1,98 @@
+"""Unit tests for cloudrun-katago SGF core & Academy key-moment builder."""
+
+from pathlib import Path
+import sys
+import unittest
+
+CLOUDRUN_DIR = Path(__file__).resolve().parent.parent / "cloudrun-katago"
+sys.path.insert(0, str(CLOUDRUN_DIR))
+
+from analyzer import build_key_moment_from_deep, select_key_turns_from_pass1
+from sgf_core import build_board_snapshots, parse_sgf_mainline
+
+
+class CloudRunKataGoTests(unittest.TestCase):
+    def test_parse_sgf_and_capture_snapshots(self) -> None:
+        # 9x9 corner capture: Black surrounds White at (0,0) and captures on move 4
+        sgf = "(;FF[4]GM[1]SZ[9]KM[7.5]RU[Chinese];W[aa];B[ba];W[ee];B[ab])"
+        game = parse_sgf_mainline(sgf)
+        self.assertEqual(game["boardSize"], 9)
+        self.assertEqual(len(game["moves"]), 4)
+        snaps = build_board_snapshots(game)
+        self.assertEqual(len(snaps), 5)
+        # Before move 4 (index 3): W(0,0), B(1,0), W(4,4)
+        self.assertEqual(len(snaps[3]), 3)
+        # After move 4 (index 4): W(0,0) captured! Only B(1,0), B(0,1), W(4,4) remain
+        coords = {(s["x"], s["y"], s["color"]) for s in snaps[4]}
+        self.assertNotIn((0, 0, "W"), coords)
+        self.assertIn((1, 0, "B"), coords)
+        self.assertIn((0, 1, "B"), coords)
+        self.assertIn((4, 4, "W"), coords)
+
+    def test_select_key_turns_and_build_moment(self) -> None:
+        # Build a 16-move 19x19 game with a clear mistake at move 10 (turn index 9)
+        moves_sgf = "".join(
+            f";{'B' if i % 2 == 0 else 'W'}[{chr(97 + (i % 10))}{chr(97 + (i // 10) + 3)}]"
+            for i in range(16)
+        )
+        sgf = f"(;FF[4]GM[1]SZ[19]KM[7.5]{moves_sgf})"
+        game = parse_sgf_mainline(sgf)
+        snaps = build_board_snapshots(game)
+
+        # Fake Pass 1 where turn 9 (White move #10) drops White winrate by 22% & 8 pts
+        pass1 = {}
+        for t in range(len(game["moves"]) + 1):
+            if t <= 9:
+                pass1[t] = {"rootInfo": {"winrate": 0.50, "scoreLead": 0.0}, "moveInfos": []}
+            else:
+                pass1[t] = {"rootInfo": {"winrate": 0.72, "scoreLead": 8.0}, "moveInfos": []}
+
+        picked = select_key_turns_from_pass1(
+            game=game, pass1=pass1, category="student", max_moments=5
+        )
+        self.assertEqual(len(picked), 1)
+        turn_idx, kind, _ = picked[0]
+        self.assertEqual(turn_idx, 9)
+        self.assertEqual(kind, "mistake")
+
+        deep_before = {
+            "rootInfo": {"winrate": 0.50, "scoreLead": 0.0},
+            "moveInfos": [
+                {"move": "Q16", "winrate": 0.49, "scoreLead": -0.2, "pv": ["Q16", "D4", "Q4"]},
+                {"move": "R16", "winrate": 0.51, "scoreLead": 0.3, "pv": ["R16", "Q16", "P17"]},
+                {"move": "C3", "winrate": 0.65, "scoreLead": 5.5, "pv": ["C3", "Q16", "R14"]},
+            ],
+        }
+        deep_after = {
+            "rootInfo": {"winrate": 0.72, "scoreLead": 8.0},
+            "moveInfos": [
+                {"move": "Q16", "winrate": 0.72, "scoreLead": 8.0, "pv": ["Q16", "O17"]},
+            ],
+        }
+
+        moment = build_key_moment_from_deep(
+            analysis_id="game_123",
+            game=game,
+            stones_before=snaps[9],
+            turn_index=9,
+            kind="mistake",
+            deep_before=deep_before,
+            deep_after=deep_after,
+            category="student",
+        )
+        self.assertIsNotNone(moment)
+        assert moment is not None
+        self.assertEqual(moment["moveNumber"], 10)
+        self.assertEqual(moment["kind"], "mistake")
+        puzzle = moment["puzzle"]
+        self.assertEqual(puzzle["toPlay"], "W")
+        self.assertEqual(len(puzzle["rightMoves"]), 2)
+        self.assertGreaterEqual(len(puzzle["wrongMoves"]), 2)
+        # Variation tree has green right roots + red wrong roots
+        outcomes = [n["outcome"] for n in puzzle["moves"]]
+        self.assertIn("right", outcomes)
+        self.assertIn("wrong", outcomes)
+
+
+if __name__ == "__main__":
+    unittest.main()
