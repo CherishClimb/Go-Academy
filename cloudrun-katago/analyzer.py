@@ -369,7 +369,7 @@ def build_key_moment_from_deep(
                 "gtp": gtp,
                 "winrate": round(wr_m * 100.0, 1),
                 "scoreLead": round(sc_m, 1),
-                "pv": pv[:16],
+                "pv": pv[:20],
             }
         )
         tree = _pv_to_variation_tree(
@@ -377,7 +377,7 @@ def build_key_moment_from_deep(
             start_color=mover,
             board_size=board_size,
             outcome="right",
-            max_len=14,
+            max_len=20,
             black_winrate=b_wr,
             black_score_lead=b_sc,
         )
@@ -400,7 +400,7 @@ def build_key_moment_from_deep(
         )
         after_infos = (deep_after or {}).get("moveInfos") or []
         if after_infos:
-            ref_pv.extend(list(after_infos[0].get("pv") or [])[:10])
+            ref_pv.extend(list(after_infos[0].get("pv") or [])[:14])
         wr_after = _mover_winrate(b_wr_after, mover)
         sc_after = _mover_score_lead(b_sc_after, mover)
         wrong_moves.append(
@@ -411,7 +411,7 @@ def build_key_moment_from_deep(
                 "winrate": round(wr_after * 100.0, 1),
                 "scoreLead": round(sc_after, 1),
                 "scoreDrop": round(max(0.0, top1_sc - sc_after), 1),
-                "pv": ref_pv[:12],
+                "pv": ref_pv[:14],
                 "note": "实战问题手",
             }
         )
@@ -420,17 +420,17 @@ def build_key_moment_from_deep(
             start_color=mover,
             board_size=board_size,
             outcome="wrong",
-            max_len=10,
+            max_len=14,
             black_winrate=b_wr_after,
             black_score_lead=b_sc_after,
         )
         if tree:
             variation_roots.append(tree)
 
-    # 3) Up to 2 tempting alternative bad variations -> Red C, D
+    # 3) Up to 3 tempting alternative bad variations -> Red
     alt_wrong_added = 0
     for info in move_infos[1:]:
-        if alt_wrong_added >= 2:
+        if alt_wrong_added >= 3:
             break
         gtp = (info.get("move") or "").upper()
         xy = gtp_to_xy(gtp, board_size)
@@ -453,7 +453,7 @@ def build_key_moment_from_deep(
                 "winrate": round(wr_m * 100.0, 1),
                 "scoreLead": round(sc_m, 1),
                 "scoreDrop": round(max(0.0, top1_sc - sc_m), 1),
-                "pv": pv[:12],
+                "pv": pv[:14],
             }
         )
         tree = _pv_to_variation_tree(
@@ -461,7 +461,7 @@ def build_key_moment_from_deep(
             start_color=mover,
             board_size=board_size,
             outcome="wrong",
-            max_len=10,
+            max_len=14,
             black_winrate=b_wr,
             black_score_lead=b_sc,
         )
@@ -506,8 +506,8 @@ def analyze_sgf_game(
     sgf_text: str,
     category: str = "student",
     max_moments: int = 5,
-    fast_visits: int = 25,
-    deep_visits: int = 150,
+    fast_visits: int = 40,
+    deep_visits: int = 400,
 ) -> list[dict[str, Any]]:
     """Full 2-pass KataGo GPU analysis for a single SGF -> Academy GameKeyMoment[] list."""
     game = parse_sgf_mainline(sgf_text)

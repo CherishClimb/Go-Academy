@@ -124,8 +124,8 @@ def analyze_endpoint(
             sgf_text=payload.sgf,
             category=payload.category,
             max_moments=payload.maxMoments,
-            fast_visits=25,
-            deep_visits=150,
+            fast_visits=40,
+            deep_visits=400,
         )
         doc_ref.set(
             {
