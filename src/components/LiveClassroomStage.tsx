@@ -46,6 +46,7 @@ import {
   computeVisibleMoveNumbers,
   eraseClassroomStone,
   grantStudentTrial,
+  invertClassroomBoardColors,
   publishClassroomBoard,
   resetTrialMoves,
   revokeStudentTrial,
@@ -2914,12 +2915,16 @@ export function LiveClassroomStage({
                     </button>
                     <button
                       type="button"
-                      title="黑白互换 / Toggle Black ↔ White"
-                      onClick={() =>
-                        setTeacherStoneMode(
-                          effectiveTeacherPlayColor === 'B' ? 'W' : 'B'
-                        )
-                      }
+                      title="黑白互换：整盘黑白棋子与先手一键翻转 / Invert Black ↔ White"
+                      onClick={() => {
+                        void invertClassroomBoardColors(
+                          classDoc.id,
+                          profile.uid
+                        );
+                        setTeacherStoneMode((prev) =>
+                          prev === 'B' ? 'W' : prev === 'W' ? 'B' : prev
+                        );
+                      }}
                       className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 py-1.5 text-xs font-bold text-amber-950 transition hover:bg-amber-100"
                     >
                       ⇄

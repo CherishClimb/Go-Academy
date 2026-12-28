@@ -631,6 +631,32 @@ export async function eraseClassroomStone(
   });
 }
 
+export async function invertClassroomBoardColors(
+  classId: string,
+  actorUid: string
+): Promise<void> {
+  const ref = liveClassroomRef(classId);
+  await runTransaction(requireDb(), async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const current = mapClassroomDoc(snap.data() as Record<string, unknown>);
+    const flip = (c: StoneColor): StoneColor => (c === 'B' ? 'W' : 'B');
+    tx.update(ref, {
+      toPlay: flip(current.toPlay),
+      baseStones: current.baseStones.map((s) => ({
+        ...s,
+        color: flip(s.color),
+      })),
+      trialMoves: current.trialMoves.map((m) => ({
+        ...m,
+        color: flip(m.color),
+      })),
+      updatedBy: actorUid,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
 export async function announceClassroomStar(
   classId: string,
   actorUid: string,

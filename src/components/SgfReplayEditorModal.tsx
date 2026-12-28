@@ -342,6 +342,7 @@ export function SgfReplayEditorModal({
     useState<LivePositionCheckResult | null>(null);
   const [trialMoves, setTrialMoves] = useState<ClassroomTrialMove[]>([]);
   const [stoneMode, setStoneMode] = useState<'auto' | 'B' | 'W'>('auto');
+  const [colorsInverted, setColorsInverted] = useState(false);
   const [moveNumberMode, setMoveNumberMode] = useState<MoveNumberMode>('none');
   const isProOrTeacher = category === 'pro' || category === 'teacher';
 
@@ -758,12 +759,18 @@ export function SgfReplayEditorModal({
         return;
       }
       setLiveCheckResult(null);
+      const placedCanonicalColor: StoneColor =
+        colorsInverted && (stoneMode === 'B' || stoneMode === 'W')
+          ? effectivePlayColor === 'B'
+            ? 'W'
+            : 'B'
+          : effectivePlayColor;
       setTrialMoves((prev) => [
         ...prev,
         {
           x,
           y,
-          color: effectivePlayColor,
+          color: placedCanonicalColor,
           byUid: actorUid,
           byName: 'Teacher',
         },
@@ -780,6 +787,8 @@ export function SgfReplayEditorModal({
       nextMovePass1Pv,
       enterEditorPass1Branch,
       renderedBoard.stones,
+      colorsInverted,
+      stoneMode,
       effectivePlayColor,
       actorUid,
     ]
@@ -1593,12 +1602,23 @@ export function SgfReplayEditorModal({
               <div className="mx-auto w-full max-w-[min(100%,calc(96vh-195px))]">
                 <AuthorGoBoard
                   boardSize={baseBoard.boardSize}
-                  stones={renderedBoard.stones}
+                  stones={
+                    colorsInverted
+                      ? renderedBoard.stones.map((s) => ({
+                          ...s,
+                          color: s.color === 'B' ? 'W' : 'B',
+                        }))
+                      : renderedBoard.stones
+                  }
                   lastMove={renderedBoard.lastMove}
                   moveNumbers={studyBoardMoveNumbers}
                   cropBounds={activeCropBounds}
                   branchMarkers={customBranch ? [] : boardBranchMarkers}
-                  ownershipMap={editorOwnershipGrid}
+                  ownershipMap={
+                    colorsInverted && editorOwnershipGrid
+                      ? editorOwnershipGrid.map((row) => row.map((v) => -v))
+                      : editorOwnershipGrid
+                  }
                   bestHintPoint={
                     showMoveHint && !currentMoment
                       ? nextMovePass1Pv?.point ?? null
@@ -1606,7 +1626,13 @@ export function SgfReplayEditorModal({
                   }
                   interactive
                   activeTool="play"
-                  playColor={effectivePlayColor}
+                  playColor={
+                    colorsInverted && stoneMode === 'auto'
+                      ? effectivePlayColor === 'B'
+                        ? 'W'
+                        : 'B'
+                      : effectivePlayColor
+                  }
                   onPointAction={handlePointClick}
                   ariaLabel={title}
                 />
@@ -1623,9 +1649,8 @@ export function SgfReplayEditorModal({
                     setStoneMode(tool);
                   }
                 }}
-                onToggleBlackWhite={() =>
-                  setStoneMode(effectivePlayColor === 'B' ? 'W' : 'B')
-                }
+                blackWhiteInverted={colorsInverted}
+                onToggleBlackWhite={() => setColorsInverted((v) => !v)}
                 canUndo={trialMoves.length > 0}
                 onUndo={() => {
                   setTrialMoves((prev) => prev.slice(0, -1));
@@ -1771,7 +1796,14 @@ export function SgfReplayEditorModal({
                 <div className="mx-auto w-full max-w-[min(100%,calc(96vh-195px))]">
                   <AuthorGoBoard
                     boardSize={refBoard.boardSize}
-                    stones={refBoard.stones}
+                    stones={
+                      colorsInverted
+                        ? refBoard.stones.map((s) => ({
+                            ...s,
+                            color: s.color === 'B' ? 'W' : 'B',
+                          }))
+                        : refBoard.stones
+                    }
                     lastMove={refBoard.lastMove}
                     moveNumbers={refBoardMoveNumbers}
                     interactive={false}

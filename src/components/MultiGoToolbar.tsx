@@ -17,8 +17,9 @@ export type MultiGoToolId =
 export interface MultiGoToolbarProps {
   activeTool: MultiGoToolId;
   onSelectTool: (tool: MultiGoToolId) => void;
-  /** 1-click Black <-> White toggle (flips active placement color OR full puzzle B<->W in Author). */
+  /** 1-click Black <-> White toggle (inverts all board stones B<->W). */
   onToggleBlackWhite?: () => void;
+  blackWhiteInverted?: boolean;
   toggleBlackWhiteTitle?: string;
   /** Optional Erase stone tool visibility. */
   showErase?: boolean;
@@ -62,7 +63,8 @@ export function MultiGoToolbar({
   activeTool,
   onSelectTool,
   onToggleBlackWhite,
-  toggleBlackWhiteTitle = '黑白互换 / Toggle Black ↔ White',
+  blackWhiteInverted = false,
+  toggleBlackWhiteTitle = '黑白互换（整盘黑白子翻转） / Invert Black ↔ White',
   showErase = false,
   showAnswerTools = false,
   showMarkers = false,
@@ -124,7 +126,11 @@ export function MultiGoToolbar({
             type="button"
             title={toggleBlackWhiteTitle}
             onClick={onToggleBlackWhite}
-            className={`${btnBase} border border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100`}
+            className={`${btnBase} ${
+              blackWhiteInverted
+                ? 'bg-amber-600 text-white shadow-2xs'
+                : 'border border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100'
+            }`}
           >
             ⇄
           </button>

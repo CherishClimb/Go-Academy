@@ -367,6 +367,7 @@ export function TeacherDojoPage() {
     useState<LivePositionCheckResult | null>(null);
   const [trialMoves, setTrialMoves] = useState<ClassroomTrialMove[]>([]);
   const [stoneMode, setStoneMode] = useState<'auto' | 'B' | 'W'>('auto');
+  const [colorsInverted, setColorsInverted] = useState(false);
   const [moveNumberMode, setMoveNumberMode] = useState<MoveNumberMode>('none');
 
   // Challenge scope (Tab 2)
@@ -944,12 +945,18 @@ export function TeacherDojoPage() {
     }
     if (studyRenderedBoard.stones.some((s) => s.x === x && s.y === y)) return;
     setLiveCheckResult(null);
+    const placedCanonicalColor: StoneColor =
+      colorsInverted && (stoneMode === 'B' || stoneMode === 'W')
+        ? effectiveStudyColor === 'B'
+          ? 'W'
+          : 'B'
+        : effectiveStudyColor;
     setTrialMoves((prev) => [
       ...prev,
       {
         x,
         y,
-        color: effectiveStudyColor,
+        color: placedCanonicalColor,
         byUid: profile?.uid ?? '',
         byName: 'Self',
       },
@@ -1600,11 +1607,22 @@ export function TeacherDojoPage() {
                   <div className="mx-auto w-full max-w-[min(100%,calc(100vh-260px))]">
                     <AuthorGoBoard
                       boardSize={studyBaseBoard.boardSize}
-                      stones={studyRenderedBoard.stones}
+                      stones={
+                        colorsInverted
+                          ? studyRenderedBoard.stones.map((s) => ({
+                              ...s,
+                              color: s.color === 'B' ? 'W' : 'B',
+                            }))
+                          : studyRenderedBoard.stones
+                      }
                       lastMove={studyRenderedBoard.lastMove}
                       moveNumbers={studyBoardMoveNumbers}
                       branchMarkers={studyBranchMarkers}
-                      ownershipMap={studyOwnershipGrid}
+                      ownershipMap={
+                        colorsInverted && studyOwnershipGrid
+                          ? studyOwnershipGrid.map((row) => row.map((v) => -v))
+                          : studyOwnershipGrid
+                      }
                       bestHintPoint={
                         showMoveHint && !currentStudyMoment
                           ? nextMovePass1Pv?.point ?? null
@@ -1612,7 +1630,13 @@ export function TeacherDojoPage() {
                       }
                       interactive
                       activeTool="play"
-                      playColor={effectiveStudyColor}
+                      playColor={
+                        colorsInverted && stoneMode === 'auto'
+                          ? effectiveStudyColor === 'B'
+                            ? 'W'
+                            : 'B'
+                          : effectiveStudyColor
+                      }
                       onPointAction={handleStudyBoardAction}
                       ariaLabel={activeStudyGame.fileName}
                     />
@@ -1682,9 +1706,8 @@ export function TeacherDojoPage() {
                           setStoneMode(tool);
                         }
                       }}
-                      onToggleBlackWhite={() =>
-                        setStoneMode(effectiveStudyColor === 'B' ? 'W' : 'B')
-                      }
+                      blackWhiteInverted={colorsInverted}
+                      onToggleBlackWhite={() => setColorsInverted((v) => !v)}
                       canUndo={trialMoves.length > 0}
                       onUndo={() => {
                         setTrialMoves((prev) => prev.slice(0, -1));

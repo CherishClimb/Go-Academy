@@ -1072,13 +1072,35 @@ export function AuthorPage() {
       ...m,
       color: (m.color === 'B' ? 'W' : 'B') as StoneColor,
     }));
+    const flipAnswerMeta = (ans: PuzzleAnswer): PuzzleAnswer => ({
+      ...ans,
+      ...(ans.winrate !== undefined
+        ? {
+            winrate:
+              ans.winrate <= 1
+                ? Math.round((1 - ans.winrate) * 1000) / 1000
+                : Math.round((100 - ans.winrate) * 10) / 10,
+          }
+        : {}),
+      ...(ans.scoreLead !== undefined
+        ? { scoreLead: Math.round(-ans.scoreLead * 10) / 10 }
+        : {}),
+    });
+    const nextRight = rightMoves.map(flipAnswerMeta);
+    const nextWrong = wrongMoves.map(flipAnswerMeta);
+
     setToPlay(nextToPlay);
     setStones(nextStones);
     setVariationMoves(nextTree);
     setPlaySequence(nextPlaySeq);
+    setRightMoves(nextRight);
+    setWrongMoves(nextWrong);
+    setSetupTool((prev) => (prev === 'B' ? 'W' : prev === 'W' ? 'B' : prev));
     syncFieldsToActiveDraft({
       toPlay: nextToPlay,
       stones: nextStones,
+      ...(nextRight.length > 0 ? { rightMoves: nextRight } : {}),
+      ...(nextWrong.length > 0 ? { wrongMoves: nextWrong } : {}),
       ...(nextTree.length > 0 ? { moves: nextTree } : {}),
     });
     setStatusMessage('⇄ 已一键黑白互换（棋子、先手与变化树颜色已同步翻转）');
