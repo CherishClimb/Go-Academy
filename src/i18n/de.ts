@@ -53,6 +53,8 @@ export const de: TranslationDict = {
     signOut: 'Abmelden',
     academyLogin: 'Akademie-Login',
     languageLabel: 'Sprache wechseln',
+    soundOnTitle: 'Steinton: An (zum Stummschalten klicken)',
+    soundOffTitle: 'Steinton: Aus (zum Aktivieren klicken)',
     routeLoading: 'Seite wird geladen…',
   },
   setup: {

@@ -1,6 +1,12 @@
+import { useEffect, useState } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { SUPPORTED_LOCALES, useI18n } from '../context/LanguageContext';
+import {
+  isSoundEnabled,
+  subscribeSoundEnabled,
+  toggleSoundEnabled,
+} from '../lib/stoneSound';
 import { signOutUser } from '../services/authService';
 
 function navLinkClass({ isActive }: { isActive: boolean }) {
@@ -13,6 +19,9 @@ export function Navbar() {
   const { firebaseUser, profile } = useAuth();
   const { locale, setLocale, t, roleLabel, statusLabel } = useI18n();
   const navigate = useNavigate();
+  const [soundOn, setSoundOn] = useState<boolean>(() => isSoundEnabled());
+
+  useEffect(() => subscribeSoundEnabled(setSoundOn), []);
 
   const isActiveMember = profile?.status === 'active';
   const isStaff =
@@ -76,6 +85,22 @@ export function Navbar() {
         </div>
 
         <div className="flex items-center gap-2.5 sm:gap-3">
+          {/* Global Stone Sound Toggle (Students, Teachers & Admins can mute/unmute anytime!) */}
+          <button
+            type="button"
+            onClick={() => setSoundOn(toggleSoundEnabled())}
+            title={soundOn ? t.nav.soundOnTitle : t.nav.soundOffTitle}
+            aria-label={soundOn ? t.nav.soundOnTitle : t.nav.soundOffTitle}
+            aria-pressed={soundOn}
+            className={`cursor-pointer rounded-lg border px-2 py-1 text-xs font-semibold transition ${
+              soundOn
+                ? 'border-stone-200 bg-stone-100 text-stone-800 hover:bg-stone-200'
+                : 'border-stone-200 bg-white text-stone-400 hover:bg-stone-100 hover:text-stone-600'
+            }`}
+          >
+            {soundOn ? '🔊' : '🔇'}
+          </button>
+
           {/* Always-available EN / DE / 中文 language switcher */}
           <div
             role="group"

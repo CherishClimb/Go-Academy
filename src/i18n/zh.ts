@@ -53,6 +53,8 @@ export const zh: TranslationDict = {
     signOut: '退出登录',
     academyLogin: '学院登录',
     languageLabel: '切换语言',
+    soundOnTitle: '落子音效：已开启（点击静音）',
+    soundOffTitle: '落子音效：已静音（点击开启）',
     routeLoading: '页面加载中…',
   },
   setup: {

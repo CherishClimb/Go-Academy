@@ -51,6 +51,8 @@ export const en = {
     signOut: 'Sign out',
     academyLogin: 'Academy Login',
     languageLabel: 'Switch language',
+    soundOnTitle: 'Stone sound: On (click to mute)',
+    soundOffTitle: 'Stone sound: Muted (click to unmute)',
     routeLoading: 'Loading page…',
   },
   setup: {
