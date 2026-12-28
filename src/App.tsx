@@ -127,6 +127,11 @@ const StudentSgfLibraryPage = lazyWithRetry(() =>
 const AdminPage = lazyWithRetry(() =>
   import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }))
 );
+const TeacherDojoPage = lazyWithRetry(() =>
+  import('./pages/TeacherDojoPage').then((m) => ({
+    default: m.TeacherDojoPage,
+  }))
+);
 
 function RouteLoadingFallback() {
   const { t } = useI18n();
@@ -175,8 +180,9 @@ export function App() {
                     <Route path="/sgf-library" element={<StudentSgfLibraryPage />} />
                   </Route>
 
-                  {/* Gated routes: active admins only */}
+                  {/* Gated routes: active admins only (private Dojo prototype + Admin console) */}
                   <Route element={<ProtectedRoute allowedRoles={['admin']} />}>
+                    <Route path="/dojo" element={<TeacherDojoPage />} />
                     <Route path="/admin" element={<AdminPage />} />
                   </Route>
 

@@ -518,6 +518,48 @@ export async function recordWorkbookRushSession(params: {
 }
 
 /**
+ * Adds one or more puzzleIds directly into the user's personal Study Vault (for SRS re-drilling).
+ */
+export async function addPuzzlesToStudyVault(
+  uid: string,
+  puzzleIds: readonly string[]
+): Promise<number> {
+  if (puzzleIds.length === 0) return 0;
+  const prev = await getStudentProgress(uid);
+  const vaultSet = new Set(prev.vaultPuzzleIds);
+  const masteredSet = new Set(prev.masteredPuzzleIds);
+  const nextSchedule = { ...prev.reviewSchedule };
+  const nowMs = Date.now();
+  let added = 0;
+
+  for (const pid of puzzleIds) {
+    if (!pid) continue;
+    if (!vaultSet.has(pid)) added += 1;
+    vaultSet.add(pid);
+    masteredSet.delete(pid);
+    nextSchedule[pid] = {
+      intervalDays: 1,
+      nextDueMs: nowMs,
+    };
+  }
+
+  await setDoc(progressDocRef(uid), {
+    totalPoints: prev.totalPoints,
+    classroomStars: prev.classroomStars,
+    badgeCounts: prev.badgeCounts,
+    recentAwards: prev.recentAwards,
+    awardedSessionIds: prev.awardedSessionIds,
+    vaultPuzzleIds: Array.from(vaultSet),
+    masteredPuzzleIds: Array.from(masteredSet),
+    reviewSchedule: nextSchedule,
+    stats: prev.stats,
+    updatedAt: serverTimestamp(),
+  });
+
+  return added;
+}
+
+/**
  * Fetches Study Vault miss frequencies across all enrolled students in a class
  * (1 small read per student) so teachers can auto-build a Term Grand Challenge
  * prioritized by the class's historically most-missed problems.

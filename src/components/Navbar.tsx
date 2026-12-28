@@ -62,9 +62,14 @@ export function Navbar() {
                 </>
               )}
               {isAdmin && (
-                <NavLink to="/admin" className={navLinkClass}>
-                  {t.nav.admin}
-                </NavLink>
+                <>
+                  <NavLink to="/dojo" className={navLinkClass}>
+                    {t.dojo.navLabel}
+                  </NavLink>
+                  <NavLink to="/admin" className={navLinkClass}>
+                    {t.nav.admin}
+                  </NavLink>
+                </>
               )}
             </nav>
           )}
