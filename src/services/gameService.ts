@@ -21,6 +21,7 @@ import {
   replayPositionWithCaptures,
   scoreGoPosition,
   type GoRuleset,
+  type MonteCarloEstimate,
 } from '../lib/goScoring';
 import { exportGameToSgf } from '../lib/sgf';
 import type {
@@ -142,7 +143,9 @@ function computeScoringStateForGame(
   useEstimate: boolean,
   blackAgreed: boolean,
   whiteAgreed: boolean,
-  disputeRequested = false
+  disputeRequested = false,
+  precomputedEstimate?: MonteCarloEstimate,
+  precisionApplied = false
 ): GameScoringState {
   const replayed = replayPositionWithCaptures(
     game.boardSize,
@@ -158,12 +161,14 @@ function computeScoringStateForGame(
     capturedByBlack: replayed.blackCaptures,
     capturedByWhite: replayed.whiteCaptures,
     useEstimate,
+    precomputedEstimate,
   });
   return {
     deadStones: score.deadStones,
     blackAgreed,
     whiteAgreed,
     useEstimate,
+    precisionApplied,
     disputeRequested,
     blackTotal: score.blackTotal,
     whiteTotal: score.whiteTotal,
@@ -693,7 +698,44 @@ export function toggleScoringDeadGroup(
       game.scoring.useEstimate,
       false,
       false,
-      Boolean(game.scoring.disputeRequested)
+      Boolean(game.scoring.disputeRequested),
+      undefined,
+      true
+    );
+    return { scoring };
+  });
+}
+
+/**
+ * Applies high-precision CPU dead-stone detection results to an active scoring session.
+ * No-ops safely if a player already edited dead stones manually, agreed, or precision was already synced.
+ */
+export function applyScoringPrecisionEstimate(
+  gameId: string,
+  actorUid: string,
+  deadStones: readonly string[],
+  precomputedEstimate?: MonteCarloEstimate
+) {
+  return changeGame(gameId, actorUid, (game, access) => {
+    if (game.status !== 'scoring' || !game.scoring) return {};
+    if (!access.teacher) requireParticipant(game, actorUid);
+    if (
+      game.scoring.precisionApplied ||
+      game.scoring.blackAgreed ||
+      game.scoring.whiteAgreed
+    ) {
+      return {};
+    }
+
+    const scoring = computeScoringStateForGame(
+      game,
+      deadStones,
+      game.scoring.useEstimate,
+      false,
+      false,
+      Boolean(game.scoring.disputeRequested),
+      precomputedEstimate,
+      true
     );
     return { scoring };
   });
@@ -716,7 +758,9 @@ export function setScoringEstimateMode(
       useEstimate,
       false,
       false,
-      Boolean(game.scoring.disputeRequested)
+      Boolean(game.scoring.disputeRequested),
+      undefined,
+      Boolean(game.scoring.precisionApplied)
     );
     return { scoring };
   });

@@ -51,6 +51,8 @@ export interface GameScoringState {
   whiteAgreed: boolean;
   /** When true, Monte Carlo estimator scores unfinished open borders automatically. */
   useEstimate: boolean;
+  /** True once high-precision CPU dead-stone detection has synced for this scoring session. */
+  precisionApplied?: boolean;
   /** Set when a player flags a scoring dispute for the class teacher to adjudicate. */
   disputeRequested?: boolean;
   blackTotal: number;

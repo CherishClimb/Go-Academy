@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AuthorGoBoard,
@@ -12,6 +12,7 @@ import {
   getConnectedGroupKeys,
   replayPositionWithCaptures,
   scoreGoPosition,
+  type MonteCarloEstimate,
   type ScoreResult,
 } from '../lib/goScoring';
 import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
@@ -19,6 +20,7 @@ import { subscribeToClass } from '../services/classService';
 import {
   agreeMutualEndGame,
   agreeToScoring,
+  applyScoringPrecisionEstimate,
   cancelMutualEndGame,
   cancelOpenGame,
   claimTimeoutWin,
@@ -40,6 +42,10 @@ import {
   teacherManualVerdict,
   toggleScoringDeadGroup,
 } from '../services/gameService';
+import {
+  isCpuScoringConfigured,
+  requestCpuScore,
+} from '../services/scoreService';
 import type { ClassDoc } from '../types/models';
 import type { GameDoc } from '../types/phase3';
 
@@ -86,6 +92,12 @@ export function GameRoomPage() {
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [showLiveEstimate, setShowLiveEstimate] = useState(false);
+  const [cpuEstimate, setCpuEstimate] = useState<{
+    key: string;
+    estimate: MonteCarloEstimate;
+  } | null>(null);
+  const [scoringRefining, setScoringRefining] = useState(false);
+  const cpuRequestedKeyRef = useRef<string | null>(null);
   const [manualMargin, setManualMargin] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -162,6 +174,75 @@ export function GameRoomPage() {
     return last.type === 'play' ? { x: last.x, y: last.y } : null;
   }, [game]);
 
+  const scoringPosKey = game
+    ? `${game.id}:${game.status}:${game.moves.length}`
+    : null;
+  const matchedCpuEstimate =
+    cpuEstimate && cpuEstimate.key === scoringPosKey
+      ? cpuEstimate.estimate
+      : undefined;
+
+  // Automatically upgrade scoring/live estimate with lightweight CPU KataGo when configured;
+  // seamlessly falls back to local browser goScoring.ts whenever unconfigured or offline.
+  useEffect(() => {
+    if (!game || !replayed || !profile?.uid || !scoringPosKey) return;
+    if (!isCpuScoringConfigured()) return;
+
+    const isParticipantNow =
+      profile.uid === game.blackUid || profile.uid === game.whiteUid;
+    const canEditNow =
+      game.status === 'scoring' && (isParticipantNow || canManage);
+    const shouldFetchForScoring =
+      canEditNow && game.scoring && !game.scoring.precisionApplied;
+    const shouldFetchForLiveEst =
+      game.status === 'active' && showLiveEstimate;
+
+    if (!shouldFetchForScoring && !shouldFetchForLiveEst) return;
+    if (cpuRequestedKeyRef.current === scoringPosKey) return;
+    cpuRequestedKeyRef.current = scoringPosKey;
+
+    let cancelled = false;
+    setScoringRefining(true);
+
+    void requestCpuScore({
+      boardSize: game.boardSize,
+      board: replayed.board,
+      toPlay: replayed.toPlay,
+      ruleset: game.ruleset ?? 'chinese',
+      komi: game.komi,
+      handicap: game.handicap,
+      moves: game.moves,
+    })
+      .then(async (res) => {
+        if (cancelled || !res) return;
+        const estimate: MonteCarloEstimate = {
+          ownership: res.ownership,
+          suggestedDeadStones: res.deadStones,
+          iterations: res.visits,
+        };
+        setCpuEstimate({ key: scoringPosKey, estimate });
+        if (shouldFetchForScoring) {
+          try {
+            await applyScoringPrecisionEstimate(
+              game.id,
+              profile.uid,
+              res.deadStones,
+              estimate
+            );
+          } catch {
+            // Silent fallback: keep local scoring active if concurrent write occurred
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setScoringRefining(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [game, replayed, profile?.uid, canManage, showLiveEstimate, scoringPosKey]);
+
   // Compute live Scoring Phase OR optional mid-game Estimate overlay
   const activeScore = useMemo<ScoreResult | null>(() => {
     if (!game || !replayed || game.status === 'finished') return null;
@@ -175,10 +256,13 @@ export function GameRoomPage() {
         capturedByBlack: replayed.blackCaptures,
         capturedByWhite: replayed.whiteCaptures,
         useEstimate: game.scoring.useEstimate,
+        precomputedEstimate: matchedCpuEstimate,
       });
     }
     if (showLiveEstimate) {
-      const est = estimateUnfinishedBoard(replayed.board, replayed.toPlay);
+      const est =
+        matchedCpuEstimate ??
+        estimateUnfinishedBoard(replayed.board, replayed.toPlay);
       return scoreGoPosition({
         board: replayed.board,
         toPlay: replayed.toPlay,
@@ -192,7 +276,7 @@ export function GameRoomPage() {
       });
     }
     return null;
-  }, [game, replayed, showLiveEstimate]);
+  }, [game, replayed, showLiveEstimate, matchedCpuEstimate]);
 
   // Live clock display calculations (clock starts ticking after both players play move 1 & 2)
   const clockDisplay = useMemo(() => {
@@ -804,6 +888,12 @@ export function GameRoomPage() {
 
               {game.status === 'scoring' && (
                 <p className="text-xs text-stone-600">{t.games.scoringHint}</p>
+              )}
+
+              {scoringRefining && (
+                <p className="rounded-lg border border-indigo-200 bg-white/80 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-700">
+                  ⏳ {t.games.refiningScore}
+                </p>
               )}
 
               {/* Score Breakdown (Chinese Area OR Japanese/EGF Territory) */}

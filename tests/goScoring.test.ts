@@ -130,3 +130,34 @@ test('Monte Carlo estimator detects trapped dead stone and scores unfinished 9x9
   assert.ok(res.blackTerritory >= 25, `Expected large Black territory, got ${res.blackTerritory}`);
   assert.ok(res.whiteTerritory >= 20, `Expected clear White territory, got ${res.whiteTerritory}`);
 });
+
+test('Smart Estimate keeps 1-point dame strictly neutral (0 pts) on finished boards', () => {
+  // 9x9 finished split with 1-point dame at (4,4) touching both B and W
+  const board = boardFromStrings([
+    '...B.W...',
+    '...BBW...',
+    '...BWW...',
+    '...BBW...',
+    '...B.W...',
+    '...BBW...',
+    '...BWW...',
+    '...BBW...',
+    '...B.W...',
+  ]);
+  const res = scoreGoPosition({
+    board,
+    toPlay: 'B',
+    ruleset: 'chinese',
+    komi: 7.5,
+    deadStones: [],
+    capturedByBlack: 0,
+    capturedByWhite: 0,
+    useEstimate: true,
+  });
+  // Three isolated 1-point dame cells at (4,0), (4,4), (4,8) must remain strictly dame!
+  assert.equal(res.usedEstimate, false);
+  assert.equal(res.openBorderCount, 0);
+  assert.equal(res.dameCount, 3);
+  assert.equal(res.blackTerritory, 27);
+  assert.equal(res.whiteTerritory, 27);
+});

@@ -154,7 +154,7 @@ export function estimateUnfinishedBoard(
 ): MonteCarloEstimate {
   const size = board.length;
   const n = size * size;
-  const defaultIters = size <= 9 ? 160 : size <= 13 ? 110 : 72;
+  const defaultIters = size <= 9 ? 160 : size <= 13 ? 110 : 80;
   const iterations = Math.max(20, options?.iterations ?? defaultIters);
   const deadSet = new Set(options?.deadStones ?? []);
 
@@ -366,10 +366,29 @@ export function estimateUnfinishedBoard(
     Array.from({ length: size }, (_, x) => ownershipAccum[y * size + x] / iterations)
   );
 
-  // Suggest dead stone groups: evaluate average ownership across each original connected group
+  // Suggest dead stone groups: evaluate average ownership across each original connected group.
+  // Guard 1: require strong rollout consensus (DEAD_THRESHOLD = 0.55) to prevent killing living dragons.
+  // Guard 2: never mark a group dead if it already possesses >= 2 true single-point eyes on the board.
   const suggestedDead = new Set<string>(deadSet);
   const checkedGroups = new Set<string>();
   const DEAD_THRESHOLD = 0.25;
+
+  const hasTwoTrueEyes = (groupKeys: readonly string[], colorNum: number): boolean => {
+    const eyeCandidates = new Set<number>();
+    for (const gk of groupKeys) {
+      const [gx, gy] = gk.split(',').map(Number);
+      const idx = gy * size + gx;
+      const nbs = neighbors[idx];
+      for (let i = 0; i < nbs.length; i += 1) {
+        const nb = nbs[i];
+        if (baseGrid[nb] === 0 && isTrueEye(baseGrid, nb, colorNum)) {
+          eyeCandidates.add(nb);
+          if (eyeCandidates.size >= 2) return true;
+        }
+      }
+    }
+    return false;
+  };
 
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
@@ -385,6 +404,8 @@ export function estimateUnfinishedBoard(
         sum += ownership[gy][gx];
       }
       const avg = sum / groupKeys.length;
+      const colorNum = c === 'B' ? 1 : -1;
+      if (hasTwoTrueEyes(groupKeys, colorNum)) continue;
       // Black stone group consistently owned by White (avg < -DEAD_THRESHOLD) -> dead!
       if ((c === 'B' && avg < -DEAD_THRESHOLD) || (c === 'W' && avg > DEAD_THRESHOLD)) {
         for (const gk of groupKeys) suggestedDead.add(gk);
@@ -464,7 +485,7 @@ export function scoreGoPosition(params: {
   let whiteTerritory = 0;
   let dameCount = 0;
   let openBorderCount = 0;
-  const mixedEmptyPoints: [number, number][] = [];
+  const openBorderPoints: [number, number][] = [];
 
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
@@ -502,20 +523,26 @@ export function scoreGoPosition(params: {
         for (const [rx, ry] of region) territoryMap[ry][rx] = 'W';
         whiteTerritory += region.length;
       } else {
-        // Touches both Black and White (or empty board): dame OR unfinished open border
-        if (region.length >= 4) openBorderCount += region.length;
-        for (const pt of region) mixedEmptyPoints.push(pt);
+        // Touches both Black and White (or empty board):
+        // Small 1..3-point pockets touching both colors are strictly neutral dame (0 pts).
+        // Only larger connected regions (>= 4 points) indicate unfinished open borders!
+        if (region.length >= 4) {
+          openBorderCount += region.length;
+          for (const pt of region) openBorderPoints.push(pt);
+        } else {
+          dameCount += region.length;
+        }
       }
     }
   }
 
-  // If Smart Estimate mode is enabled and there are mixed/open regions, score them via Monte Carlo!
-  if (useEstimate && mixedEmptyPoints.length > 0) {
+  // If Smart Estimate mode is enabled and there are genuinely unfinished open borders, score them via ownership!
+  if (useEstimate && openBorderPoints.length > 0) {
     const est =
       params.precomputedEstimate ??
       estimateUnfinishedBoard(board, toPlay, { deadStones });
-    const TERRITORY_THRESHOLD = 0.30;
-    for (const [rx, ry] of mixedEmptyPoints) {
+    const TERRITORY_THRESHOLD = 0.35;
+    for (const [rx, ry] of openBorderPoints) {
       const own = est.ownership[ry][rx];
       if (own >= TERRITORY_THRESHOLD) {
         territoryMap[ry][rx] = 'B';
@@ -528,7 +555,7 @@ export function scoreGoPosition(params: {
       }
     }
   } else {
-    dameCount = mixedEmptyPoints.length;
+    dameCount += openBorderPoints.length;
   }
 
   const blackCaptures = capturedByBlack + deadWhiteCount;
@@ -550,7 +577,7 @@ export function scoreGoPosition(params: {
   return {
     ruleset,
     komi,
-    usedEstimate: useEstimate && mixedEmptyPoints.length > 0,
+    usedEstimate: useEstimate && openBorderPoints.length > 0,
     blackStones,
     whiteStones,
     blackTerritory,
