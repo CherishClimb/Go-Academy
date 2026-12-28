@@ -38,6 +38,12 @@ export interface BoardAnnotation {
   text?: string;
 }
 
+export interface BoardMoveNumber {
+  x: number;
+  y: number;
+  num: number;
+}
+
 export interface BoardStudentPick {
   x: number;
   y: number;
@@ -146,6 +152,8 @@ interface AuthorGoBoardProps {
   branchMarkers?: readonly BoardBranchMarker[];
   /** Synced teacher demonstration markers (△, □, ○, ✕, A/B/C, 1/2/3) rendered on stones or empty points. */
   annotations?: readonly BoardAnnotation[];
+  /** Optional move numbers rendered centered on stones (e.g. 1, 2, 3... or SGF move #). */
+  moveNumbers?: readonly BoardMoveNumber[];
   /** Classic single last-move indicator (hollow circle on the latest stone played). */
   lastMove?: BoardPoint | null;
   cropBounds?: ViewportBounds | null;
@@ -176,6 +184,7 @@ export function AuthorGoBoard({
   wrongMoves = [],
   branchMarkers = [],
   annotations = [],
+  moveNumbers = [],
   lastMove = null,
   cropBounds = null,
   focusBox = null,
@@ -236,6 +245,12 @@ export function AuthorGoBoard({
     for (const a of annotations) map.set(`${a.x},${a.y}`, a);
     return map;
   }, [annotations]);
+
+  const moveNumberMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const m of moveNumbers) map.set(`${m.x},${m.y}`, m.num);
+    return map;
+  }, [moveNumbers]);
 
   const deadSet = useMemo(() => new Set(deadStones), [deadStones]);
 
@@ -414,6 +429,7 @@ export function AuthorGoBoard({
           const isWrong = wrongSet.has(key);
           const branchMarker = branchMarkerMap.get(key);
           const annotation = annotationMap.get(key);
+          const moveNumber = moveNumberMap.get(key);
           const studentPick = studentPickMap.get(key);
           const isLastMove =
             lastMove !== null && lastMove.x === x && lastMove.y === y;
@@ -515,8 +531,8 @@ export function AuthorGoBoard({
                 />
               )}
 
-              {/* Classic single last-move indicator (clean hollow circle, suppressed if a branch letter or teacher marker sits on this stone) */}
-              {isLastMove && stoneColor && !branchMarker && !annotation && (
+              {/* Classic single last-move indicator (clean hollow circle, suppressed if a branch letter, teacher marker, or move number sits on this stone) */}
+              {isLastMove && stoneColor && !branchMarker && !annotation && moveNumber === undefined && (
                 <circle
                   cx={cx}
                   cy={cy}
@@ -526,6 +542,44 @@ export function AuthorGoBoard({
                   strokeWidth={2}
                 />
               )}
+
+              {/* Move numbers on stones (suppressed if an explicit teacher annotation or branch marker sits on this stone) */}
+              {stoneColor && moveNumber !== undefined && !annotation && !branchMarker && (() => {
+                const text = String(moveNumber);
+                const fontSize = text.length >= 3 ? 9.5 : text.length === 2 ? 11 : 12.5;
+                const yOffset = text.length >= 3 ? 3.2 : 4;
+                const fill = isLastMove
+                  ? stoneColor === 'B'
+                    ? '#fde047'
+                    : '#dc2626'
+                  : stoneColor === 'B'
+                    ? '#ffffff'
+                    : '#1c1917';
+                return (
+                  <g pointerEvents="none">
+                    {isLastMove && (
+                      <circle
+                        cx={cx}
+                        cy={cy}
+                        r={cell * 0.44}
+                        fill="none"
+                        stroke={stoneColor === 'B' ? '#fde047' : '#dc2626'}
+                        strokeWidth={1.6}
+                      />
+                    )}
+                    <text
+                      x={cx}
+                      y={cy + yOffset}
+                      textAnchor="middle"
+                      fontSize={fontSize}
+                      fontWeight={800}
+                      fill={fill}
+                    >
+                      {text}
+                    </text>
+                  </g>
+                );
+              })()}
 
               {/* Synced teacher demonstration annotations (△, □, ○, ✕, A/B/C, 1/2/3) */}
               {annotation && (() => {

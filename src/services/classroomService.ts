@@ -10,6 +10,7 @@ import {
 } from 'firebase/firestore';
 import type {
   BoardAnnotation,
+  BoardMoveNumber,
   BoardPoint,
   BoardStone,
   ViewportBounds,
@@ -19,6 +20,7 @@ import type { StoneColor } from '../types/curriculum';
 import type { PuzzleSourceCategory } from '../types/puzzle';
 
 export type ClassroomMode = 'lecture' | 'poll' | 'trial' | 'recap' | 'play';
+export type MoveNumberMode = 'none' | 'last10' | 'all';
 
 export interface ClassroomTrialMove {
   x: number;
@@ -53,11 +55,14 @@ export interface LiveClassroomDoc {
   boardSize: number;
   toPlay: StoneColor;
   baseStones: BoardStone[];
+  baseMoveNumbers: BoardMoveNumber[];
   baseLastMove: BoardPoint | null;
   cropBounds: ViewportBounds | null;
   trialMoves: ClassroomTrialMove[];
   /** Synced teacher demonstration markers (△, □, ○, ✕, A/B/C, 1/2/3). */
   markers: BoardAnnotation[];
+  /** Synced move-number display mode on stones ('none' | 'last10' | 'all'). */
+  moveNumberMode: MoveNumberMode;
   trialAllowedUid: string | null;
   trialAllowedName: string | null;
   handRaises: ClassroomHandRaise[];
@@ -114,6 +119,16 @@ function mapClassroomDoc(data: Record<string, unknown>): LiveClassroomDoc {
     baseStones: Array.isArray(data.baseStones)
       ? (data.baseStones as BoardStone[])
       : [],
+    baseMoveNumbers: Array.isArray(data.baseMoveNumbers)
+      ? (data.baseMoveNumbers as BoardMoveNumber[]).filter(
+          (m) =>
+            m &&
+            typeof m === 'object' &&
+            typeof m.x === 'number' &&
+            typeof m.y === 'number' &&
+            typeof m.num === 'number'
+        )
+      : [],
     baseLastMove:
       data.baseLastMove && typeof data.baseLastMove === 'object'
         ? (data.baseLastMove as BoardPoint)
@@ -135,6 +150,10 @@ function mapClassroomDoc(data: Record<string, unknown>): LiveClassroomDoc {
             typeof m.kind === 'string'
         )
       : [],
+    moveNumberMode:
+      data.moveNumberMode === 'all' || data.moveNumberMode === 'last10'
+        ? data.moveNumberMode
+        : 'none',
     trialAllowedUid:
       typeof data.trialAllowedUid === 'string' ? data.trialAllowedUid : null,
     trialAllowedName:
@@ -276,8 +295,10 @@ export async function publishClassroomBoard(params: {
   boardSize: number;
   toPlay: StoneColor;
   baseStones: readonly BoardStone[];
+  baseMoveNumbers?: readonly BoardMoveNumber[];
   baseLastMove?: BoardPoint | null;
   cropBounds?: ViewportBounds | null;
+  preserveMoveNumberMode?: MoveNumberMode;
   preserveHandRaises?: readonly ClassroomHandRaise[];
   preserveLastStar?: ClassroomStarAnnouncement | null;
 }): Promise<void> {
@@ -296,10 +317,14 @@ export async function publishClassroomBoard(params: {
       y: s.y,
       color: s.color,
     })),
+    baseMoveNumbers: params.baseMoveNumbers
+      ? params.baseMoveNumbers.map((m) => ({ x: m.x, y: m.y, num: m.num }))
+      : [],
     baseLastMove: params.baseLastMove ?? null,
     cropBounds: params.cropBounds ?? null,
     trialMoves: [],
     markers: [],
+    moveNumberMode: params.preserveMoveNumberMode ?? 'none',
     trialAllowedUid: null,
     trialAllowedName: null,
     handRaises: params.preserveHandRaises
@@ -321,6 +346,57 @@ export async function setClassroomMode(
     updatedBy: actorUid,
     updatedAt: serverTimestamp(),
   });
+}
+
+export async function setClassroomMoveNumberMode(
+  classId: string,
+  actorUid: string,
+  moveNumberMode: MoveNumberMode
+): Promise<void> {
+  await updateDoc(liveClassroomRef(classId), {
+    moveNumberMode,
+    updatedBy: actorUid,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+/**
+ * Computes visible move numbers for currently surviving stones on the board.
+ * Combines baseMoveNumbers (from SGF/variation) with sequential trialMoves.
+ */
+export function computeVisibleMoveNumbers(
+  stones: readonly BoardStone[],
+  baseMoveNumbers: readonly BoardMoveNumber[],
+  trialMoves: readonly ClassroomTrialMove[],
+  mode: MoveNumberMode
+): BoardMoveNumber[] {
+  if (mode === 'none') return [];
+  const alive = new Set(stones.map((s) => `${s.x},${s.y}`));
+  const byKey = new Map<string, BoardMoveNumber>();
+  let maxNum = 0;
+
+  for (const m of baseMoveNumbers) {
+    if (m.num > maxNum) maxNum = m.num;
+    const key = `${m.x},${m.y}`;
+    if (alive.has(key)) {
+      byKey.set(key, { x: m.x, y: m.y, num: m.num });
+    }
+  }
+
+  for (const tm of trialMoves) {
+    maxNum += 1;
+    const key = `${tm.x},${tm.y}`;
+    if (alive.has(key)) {
+      byKey.set(key, { x: tm.x, y: tm.y, num: maxNum });
+    }
+  }
+
+  const all = Array.from(byKey.values());
+  if (mode === 'last10') {
+    const cutoff = Math.max(0, maxNum - 10);
+    return all.filter((m) => m.num > cutoff);
+  }
+  return all;
 }
 
 export async function toggleHandRaise(

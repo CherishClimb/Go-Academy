@@ -6,6 +6,7 @@ import {
   computeCropBounds,
   toGtpCoord,
   type BoardBranchMarker,
+  type BoardMoveNumber,
   type BoardPoint,
   type BoardStone,
 } from './AuthorGoBoard';
@@ -42,17 +43,20 @@ import {
   appendTrialMove,
   clearClassroomMarkers,
   computeBoardWithTrialMoves,
+  computeVisibleMoveNumbers,
   eraseClassroomStone,
   grantStudentTrial,
   publishClassroomBoard,
   resetTrialMoves,
   revokeStudentTrial,
   setClassroomMode,
+  setClassroomMoveNumberMode,
   subscribeToLiveClassroom,
   toggleClassroomMarker,
   toggleHandRaise,
   undoTrialMove,
   type LiveClassroomDoc,
+  type MoveNumberMode,
 } from '../services/classroomService';
 import {
   assignLectureToClass,
@@ -298,7 +302,12 @@ function extractMainLineMoves(sgfText: string): {
 function sgfBoardAtMove(
   sgf: LoadedSgfState,
   index: number
-): { stones: BoardStone[]; toPlay: StoneColor; lastMove: BoardPoint | null } {
+): {
+  stones: BoardStone[];
+  moveNumbers: BoardMoveNumber[];
+  toPlay: StoneColor;
+  lastMove: BoardPoint | null;
+} {
   const clamped = Math.max(0, Math.min(index, sgf.moves.length));
   const slice = sgf.moves.slice(0, clamped);
   const replayed = replayPositionWithCaptures(
@@ -306,19 +315,30 @@ function sgfBoardAtMove(
     slice,
     sgf.handicap
   );
+  const latestNumByCoord = new Map<string, number>();
+  slice.forEach((mv, idx) => {
+    if (mv.type === 'play') {
+      latestNumByCoord.set(`${mv.x},${mv.y}`, idx + 1);
+    }
+  });
   const stones: BoardStone[] = [];
+  const moveNumbers: BoardMoveNumber[] = [];
   for (let y = 0; y < sgf.boardSize; y += 1) {
     for (let x = 0; x < sgf.boardSize; x += 1) {
       const c = replayed.board[y]?.[x];
       if (c === 'B' || c === 'W') {
         stones.push({ x, y, color: c });
+        const num = latestNumByCoord.get(`${x},${y}`);
+        if (num !== undefined) {
+          moveNumbers.push({ x, y, num });
+        }
       }
     }
   }
   const latest = slice[slice.length - 1];
   const lastMove =
     latest && latest.type === 'play' ? { x: latest.x, y: latest.y } : null;
-  return { stones, toPlay: replayed.toPlay, lastMove };
+  return { stones, moveNumbers, toPlay: replayed.toPlay, lastMove };
 }
 
 export function LiveClassroomStage({
@@ -703,8 +723,10 @@ export function LiveClassroomStage({
           boardSize: sgfState.boardSize,
           toPlay: snap.toPlay,
           baseStones: snap.stones,
+          baseMoveNumbers: snap.moveNumbers,
           baseLastMove: snap.lastMove,
           cropBounds: null,
+          preserveMoveNumberMode: classroom?.moveNumberMode ?? 'none',
           preserveHandRaises: classroom?.handRaises ?? [],
           preserveLastStar: classroom?.lastStarAward ?? null,
         });
@@ -712,7 +734,13 @@ export function LiveClassroomStage({
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [classDoc.id, profile.uid, classroom?.handRaises, classroom?.lastStarAward]
+    [
+      classDoc.id,
+      profile.uid,
+      classroom?.moveNumberMode,
+      classroom?.handRaises,
+      classroom?.lastStarAward,
+    ]
   );
 
   // Load saved key moments (explicit gameAnalyses + auto-linked Author Problem Pool puzzles!)
@@ -1020,6 +1048,19 @@ export function LiveClassroomStage({
         branch.moves,
         clamped
       );
+      const branchNumByCoord = new Map<string, number>();
+      branch.moves.slice(0, clamped).forEach((mv, idx) => {
+        if (mv.type === 'play') {
+          branchNumByCoord.set(`${mv.x},${mv.y}`, idx + 1);
+        }
+      });
+      const baseMoveNumbers: BoardMoveNumber[] = [];
+      for (const st of snap.stones) {
+        const num = branchNumByCoord.get(`${st.x},${st.y}`);
+        if (num !== undefined) {
+          baseMoveNumbers.push({ x: st.x, y: st.y, num });
+        }
+      }
       setError(null);
       try {
         await publishClassroomBoard({
@@ -1039,8 +1080,10 @@ export function LiveClassroomStage({
           boardSize: branch.moment.puzzle.boardSize,
           toPlay: snap.toPlay,
           baseStones: snap.stones,
+          baseMoveNumbers,
           baseLastMove: snap.lastMove,
           cropBounds: null,
+          preserveMoveNumberMode: classroom?.moveNumberMode ?? 'none',
           preserveHandRaises: classroom?.handRaises ?? [],
           preserveLastStar: classroom?.lastStarAward ?? null,
         });
@@ -1053,6 +1096,7 @@ export function LiveClassroomStage({
       classDoc.id,
       profile.uid,
       ls.replay.variationTitleBadge,
+      classroom?.moveNumberMode,
       classroom?.handRaises,
       classroom?.lastStarAward,
     ]
@@ -1334,6 +1378,16 @@ export function LiveClassroomStage({
     };
   }, [classroom]);
 
+  const visibleMoveNumbers = useMemo<BoardMoveNumber[]>(() => {
+    if (!classroom) return [];
+    return computeVisibleMoveNumbers(
+      computedLiveBoard.stones,
+      classroom.baseMoveNumbers,
+      classroom.trialMoves,
+      classroom.moveNumberMode
+    );
+  }, [classroom, computedLiveBoard.stones]);
+
   // Next auto-alternating color for teacher trial moves
   const nextAutoColor: StoneColor = useMemo(() => {
     if (!classroom) return 'B';
@@ -1380,8 +1434,10 @@ export function LiveClassroomStage({
         boardSize,
         toPlay: 'B',
         baseStones: [],
+        baseMoveNumbers: [],
         baseLastMove: null,
         cropBounds: null,
+        preserveMoveNumberMode: classroom?.moveNumberMode ?? 'none',
         preserveHandRaises: classroom?.handRaises,
         preserveLastStar: classroom?.lastStarAward,
       });
@@ -2365,7 +2421,7 @@ export function LiveClassroomStage({
             )}
 
             {/* Clean Large Board */}
-            <div className="mx-auto max-w-[600px]">
+            <div className="mx-auto w-full max-w-[min(100%,calc(100vh-220px))]">
               <AuthorGoBoard
                 boardSize={classroom.boardSize}
                 stones={computedLiveBoard.stones}
@@ -2378,6 +2434,7 @@ export function LiveClassroomStage({
                 }
                 studentPicks={visibleBoardPicks}
                 annotations={classroom.markers}
+                moveNumbers={visibleMoveNumbers}
                 showPickNames={Boolean(
                   classroom.mode === 'poll' && livePoll?.revealToStudents
                 )}
@@ -2699,17 +2756,19 @@ export function LiveClassroomStage({
         ) : (
         <div
           ref={boardSectionRef}
-          className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs"
+          className="space-y-2.5 rounded-2xl border border-stone-200 bg-white p-3 shadow-xs"
         >
-          {/* Board Header */}
+          {/* Compact Single-Line Board Header */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0">
-              <h2 className="truncate text-base font-bold text-stone-900">
+            <div className="flex min-w-0 items-baseline gap-2">
+              <h2 className="truncate text-sm font-bold text-stone-900 sm:text-base">
                 {classroom?.title ||
                   (loadingLecture ? t.common.loading : ls.noBoardLoadedTitle)}
               </h2>
               {classroom?.objective && (
-                <p className="text-xs text-stone-500">{classroom.objective}</p>
+                <p className="hidden truncate text-xs text-stone-500 xl:block">
+                  · {classroom.objective}
+                </p>
               )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -2733,13 +2792,241 @@ export function LiveClassroomStage({
             </div>
           </div>
 
-          {/* SGF Stepper Bar — seamlessly switches between Main Game & Clicked Variation (A/B/C), no bulky tree! */}
+          {/* Main Stage Row: Viewport-Fitted Board (Left) + Teacher Stone/Marker/Move-Number Rail (Right) */}
+          {!classroom ? (
+            <div className="rounded-xl border border-dashed border-stone-300 bg-stone-50 px-6 py-16 text-center">
+              <p className="text-sm font-semibold text-stone-700">
+                {ls.teacherEmptyHint}
+              </p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {([19, 13, 9] as const).map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => void handleOpenBlankBoard(sz)}
+                    className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-950 hover:bg-amber-100"
+                  >
+                    ⬜ {fmt(ls.openBlankBoardBtn, { size: sz })}
+                  </button>
+                ))}
+                {orderedLectures.all[0] && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSelectLecture(orderedLectures.all[0].id)}
+                    className="cursor-pointer rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800"
+                  >
+                    {ls.openFirstLectureBtn}: {orderedLectures.all[0].title}
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3 md:flex-row md:items-start">
+              {/* Board Container — sized by viewport height so full 19x19 + bottom slider + key moments always fit in 1 screen! */}
+              <div className="min-w-0 flex-1">
+                <div
+                  className={`mx-auto w-full ${
+                    loadedSgf
+                      ? 'max-w-[min(100%,calc(100vh-265px))]'
+                      : 'max-w-[min(100%,calc(100vh-190px))]'
+                  }`}
+                >
+                  <AuthorGoBoard
+                    boardSize={classroom.boardSize}
+                    stones={computedLiveBoard.stones}
+                    lastMove={computedLiveBoard.lastMove}
+                    cropBounds={classroom.cropBounds}
+                    rightMoves={
+                      classroom.mode === 'poll' && livePoll?.revealToStudents
+                        ? livePoll.rightPoints
+                        : []
+                    }
+                    branchMarkers={teacherBoardBranchMarkers}
+                    annotations={classroom.markers}
+                    moveNumbers={visibleMoveNumbers}
+                    studentPicks={visibleBoardPicks}
+                    showPickNames={showPickNames}
+                    interactive={!isPollActive}
+                    activeTool={
+                      teacherStoneMode === 'erase'
+                        ? 'erase'
+                        : isTeacherMarkerTool
+                          ? 'box'
+                          : 'play'
+                    }
+                    playColor={effectiveTeacherPlayColor}
+                    onPointAction={(x, y, btn) =>
+                      void handleBoardPointAction(x, y, btn)
+                    }
+                    ariaLabel={classroom.title || 'Teaching Board'}
+                  />
+                </div>
+              </div>
+
+              {/* Right-Side Compact Teacher Tools Rail (Stones, Markers, Move Numbers) */}
+              <div className="w-full shrink-0 space-y-2.5 rounded-xl border border-stone-200 bg-stone-50/80 p-2.5 md:w-[186px]">
+                {/* Section 1: Stone Placement */}
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-bold text-stone-500">
+                    {ls.teacherStoneToolLabel}
+                  </p>
+                  <div className="grid grid-cols-4 gap-1 md:grid-cols-2">
+                    {(['auto', 'B', 'W', 'erase'] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setTeacherStoneMode(mode)}
+                        className={`cursor-pointer rounded-md px-2 py-1.5 text-xs font-semibold transition ${
+                          teacherStoneMode === mode
+                            ? 'bg-stone-900 text-white shadow-2xs'
+                            : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                        }`}
+                      >
+                        {mode === 'auto'
+                          ? ls.stoneModeAuto
+                          : mode === 'B'
+                            ? `● ${ls.playBlack}`
+                            : mode === 'W'
+                              ? `○ ${ls.playWhite}`
+                              : `🧽 ${ls.eraseStoneBtn}`}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      disabled={classroom.trialMoves.length === 0}
+                      onClick={() => void handleUndoTrialMove()}
+                      className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                    >
+                      ↩ {ls.undoMove}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        classroom.trialMoves.length === 0 &&
+                        classroom.markers.length === 0 &&
+                        !classroom.trialAllowedUid
+                      }
+                      onClick={() =>
+                        void (classroom.trialAllowedUid
+                          ? handleRevokeStudentTrial(true)
+                          : handleResetTrialMoves())
+                      }
+                      className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
+                    >
+                      ↺ {ls.resetBoardBtn}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Section 2: Synced Teaching Markers */}
+                <div className="space-y-1.5 border-t border-stone-200 pt-2">
+                  <p className="text-[11px] font-bold text-stone-500">
+                    {ls.markerToolsLabel}
+                  </p>
+                  <div className="grid grid-cols-3 gap-1 md:grid-cols-2">
+                    {(
+                      [
+                        { id: 'triangle' as const, label: `△ ${ls.markerTriangle}` },
+                        { id: 'square' as const, label: `□ ${ls.markerSquare}` },
+                        { id: 'circle' as const, label: `○ ${ls.markerCircle}` },
+                        { id: 'cross' as const, label: `✕ ${ls.markerCross}` },
+                        { id: 'letter' as const, label: `A ${ls.markerLetter}` },
+                        { id: 'number' as const, label: `1 ${ls.markerNumber}` },
+                      ] as const
+                    ).map((tool) => (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        onClick={() =>
+                          setTeacherStoneMode((prev) =>
+                            prev === tool.id ? 'auto' : tool.id
+                          )
+                        }
+                        className={`cursor-pointer rounded-md px-1.5 py-1 text-[11px] font-bold transition ${
+                          teacherStoneMode === tool.id
+                            ? 'bg-indigo-600 text-white shadow-2xs'
+                            : 'border border-indigo-200 bg-white text-indigo-950 hover:bg-indigo-50'
+                        }`}
+                      >
+                        {tool.label}
+                      </button>
+                    ))}
+                  </div>
+                  {classroom.markers.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void clearClassroomMarkers(classDoc.id, profile.uid)
+                      }
+                      className="w-full cursor-pointer rounded-md border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-bold text-rose-800 hover:bg-rose-100"
+                    >
+                      🧹 {ls.clearMarkersBtn} ({classroom.markers.length})
+                    </button>
+                  )}
+                </div>
+
+                {/* Section 3: Live Synced Move Numbers (#) */}
+                <div className="space-y-1.5 border-t border-stone-200 pt-2">
+                  <p className="text-[11px] font-bold text-stone-500">
+                    # {ls.moveNumbersLabel}
+                  </p>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'none' as MoveNumberMode, label: ls.moveNumbersOff },
+                        { id: 'last10' as MoveNumberMode, label: ls.moveNumbersLast10 },
+                        { id: 'all' as MoveNumberMode, label: ls.moveNumbersAll },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          void setClassroomMoveNumberMode(
+                            classDoc.id,
+                            profile.uid,
+                            opt.id
+                          )
+                        }
+                        className={`cursor-pointer rounded-md px-1 py-1 text-[11px] font-bold transition ${
+                          classroom.moveNumberMode === opt.id
+                            ? 'bg-emerald-600 text-white shadow-2xs'
+                            : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Teacher-only toggle for compact variation tree below board (hidden during SGF replay!) */}
+                {!loadedSgf && currentPuzzle && currentVariationRoots.length > 0 && (
+                  <div className="border-t border-stone-200 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowVariationTree((v) => !v)}
+                      className="w-full cursor-pointer rounded-md border border-stone-300 bg-white px-2 py-1.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                    >
+                      {showVariationTree
+                        ? `🙈 ${ls.hideVariationsBtn}`
+                        : `👁️ ${ls.showVariationsBtn}`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Unified SGF Progress Slider + Key Moments Strip — ALWAYS DIRECTLY BELOW THE BOARD on the same screen! */}
           {loadedSgf && (
-            <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50 p-3">
+            <div className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2">
               {activeReplayBranch ? (
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   {/* Unified Progress Bar for Active Variation A/B/C + Compact Return Button */}
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span
                       className={`rounded-full px-2.5 py-0.5 text-xs font-extrabold text-white ${
                         activeReplayBranch.outcome === 'right'
@@ -2817,32 +3104,32 @@ export function LiveClassroomStage({
                       {currentMomentBranches
                         .filter((b) => Boolean(b.label))
                         .map((b) => (
-                        <button
-                          key={b.label}
-                          type="button"
-                          onClick={() =>
-                            void handleEnterReplayBranch(
-                              activeReplayBranch.moment,
-                              b
-                            )
-                          }
-                          className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
-                            activeReplayBranch.label === b.label
-                              ? b.outcome === 'right'
-                                ? 'bg-emerald-600 text-white shadow-xs'
-                                : b.outcome === 'wrong'
-                                  ? 'bg-rose-600 text-white shadow-xs'
-                                  : 'bg-stone-800 text-white'
-                              : b.outcome === 'right'
-                                ? 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                                : b.outcome === 'wrong'
-                                  ? 'border border-rose-300 bg-rose-50 text-rose-900 hover:bg-rose-100'
-                                  : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
-                          }`}
-                        >
-                          {b.label}
-                        </button>
-                      ))}
+                          <button
+                            key={b.label}
+                            type="button"
+                            onClick={() =>
+                              void handleEnterReplayBranch(
+                                activeReplayBranch.moment,
+                                b
+                              )
+                            }
+                            className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                              activeReplayBranch.label === b.label
+                                ? b.outcome === 'right'
+                                  ? 'bg-emerald-600 text-white shadow-xs'
+                                  : b.outcome === 'wrong'
+                                    ? 'bg-rose-600 text-white shadow-xs'
+                                    : 'bg-stone-800 text-white'
+                                : b.outcome === 'right'
+                                  ? 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                                  : b.outcome === 'wrong'
+                                    ? 'border border-rose-300 bg-rose-50 text-rose-900 hover:bg-rose-100'
+                                    : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                            }`}
+                          >
+                            {b.label}
+                          </button>
+                        ))}
                       <span className="text-[11px] text-stone-500">
                         {ls.replay.freeContinueHint}
                       </span>
@@ -2867,7 +3154,7 @@ export function LiveClassroomStage({
               ) : (
                 <>
                   {/* Main Game Stepper Bar */}
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => void handleSgfStep(0)}
@@ -2943,7 +3230,7 @@ export function LiveClassroomStage({
 
                   {/* Key Moments Chips Strip */}
                   {sgfKeyMoments.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/80 pt-2">
+                    <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/80 pt-1.5">
                       <span className="text-[11px] font-bold text-stone-500">
                         {fmt(ls.replay.keyMomentsCount, {
                           count: sgfKeyMoments.length,
@@ -2993,189 +3280,12 @@ export function LiveClassroomStage({
                       </button>
                     </div>
                   ) : (
-                    <p className="border-t border-stone-200/70 pt-1.5 text-[11px] text-stone-500">
+                    <p className="border-t border-stone-200/70 pt-1 text-[11px] text-stone-500">
                       {ls.replay.noMomentsHint}
                     </p>
                   )}
                 </>
               )}
-            </div>
-          )}
-
-          {/* Large Main Teaching Board */}
-          {!classroom ? (
-            <div className="rounded-xl border border-dashed border-stone-300 bg-stone-50 px-6 py-16 text-center">
-              <p className="text-sm font-semibold text-stone-700">
-                {ls.teacherEmptyHint}
-              </p>
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                {([19, 13, 9] as const).map((sz) => (
-                  <button
-                    key={sz}
-                    type="button"
-                    onClick={() => void handleOpenBlankBoard(sz)}
-                    className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-950 hover:bg-amber-100"
-                  >
-                    ⬜ {fmt(ls.openBlankBoardBtn, { size: sz })}
-                  </button>
-                ))}
-                {orderedLectures.all[0] && (
-                  <button
-                    type="button"
-                    onClick={() => void handleSelectLecture(orderedLectures.all[0].id)}
-                    className="cursor-pointer rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800"
-                  >
-                    {ls.openFirstLectureBtn}: {orderedLectures.all[0].title}
-                  </button>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="mx-auto max-w-[620px]">
-              <AuthorGoBoard
-                boardSize={classroom.boardSize}
-                stones={computedLiveBoard.stones}
-                lastMove={computedLiveBoard.lastMove}
-                cropBounds={classroom.cropBounds}
-                rightMoves={
-                  classroom.mode === 'poll' && livePoll?.revealToStudents
-                    ? livePoll.rightPoints
-                    : []
-                }
-                branchMarkers={teacherBoardBranchMarkers}
-                annotations={classroom.markers}
-                studentPicks={visibleBoardPicks}
-                showPickNames={showPickNames}
-                interactive={!isPollActive}
-                activeTool={
-                  teacherStoneMode === 'erase'
-                    ? 'erase'
-                    : isTeacherMarkerTool
-                      ? 'box'
-                      : 'play'
-                }
-                playColor={effectiveTeacherPlayColor}
-                onPointAction={(x, y, btn) =>
-                  void handleBoardPointAction(x, y, btn)
-                }
-                ariaLabel={classroom.title || 'Teaching Board'}
-              />
-            </div>
-          )}
-
-          {/* Teacher Stone & Synced Marker Toolbar + 1-Click Reset */}
-          {classroom && (
-            <div className="space-y-2 border-t border-stone-100 pt-2.5">
-              {/* Row 1: Stone Placement & Undo/Reset */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] font-semibold text-stone-500">
-                    {ls.teacherStoneToolLabel}:
-                  </span>
-                  {(['auto', 'B', 'W', 'erase'] as const).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => setTeacherStoneMode(mode)}
-                      className={`cursor-pointer rounded-md px-2 py-1 text-xs font-semibold ${
-                        teacherStoneMode === mode
-                          ? 'bg-stone-900 text-white'
-                          : 'border border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
-                      }`}
-                    >
-                      {mode === 'auto'
-                        ? ls.stoneModeAuto
-                        : mode === 'B'
-                          ? `● ${ls.playBlack}`
-                          : mode === 'W'
-                            ? `○ ${ls.playWhite}`
-                            : `🧽 ${ls.eraseStoneBtn}`}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    disabled={classroom.trialMoves.length === 0}
-                    onClick={() => void handleUndoTrialMove()}
-                    className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-                  >
-                    ↩ {ls.undoMove}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={
-                      classroom.trialMoves.length === 0 &&
-                      classroom.markers.length === 0 &&
-                      !classroom.trialAllowedUid
-                    }
-                    onClick={() =>
-                      void (classroom.trialAllowedUid
-                        ? handleRevokeStudentTrial(true)
-                        : handleResetTrialMoves())
-                    }
-                    className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
-                  >
-                    ↺ {ls.resetBoardBtn}
-                  </button>
-                </div>
-
-                {/* Teacher-only toggle for compact variation tree below board (hidden during SGF replay!) */}
-                {!loadedSgf && currentPuzzle && currentVariationRoots.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowVariationTree((v) => !v)}
-                    className="cursor-pointer rounded-md border border-stone-300 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-50"
-                  >
-                    {showVariationTree
-                      ? `🙈 ${ls.hideVariationsBtn}`
-                      : `👁️ ${ls.showVariationsBtn}`}
-                  </button>
-                )}
-              </div>
-
-              {/* Row 2: Live Synced Teaching Markers (△ □ ○ ✕ A/B/C 1/2/3 — Students see instantly!) */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] font-semibold text-stone-500">
-                  {ls.markerToolsLabel}:
-                </span>
-                {(
-                  [
-                    { id: 'triangle' as const, label: `△ ${ls.markerTriangle}` },
-                    { id: 'square' as const, label: `□ ${ls.markerSquare}` },
-                    { id: 'circle' as const, label: `○ ${ls.markerCircle}` },
-                    { id: 'cross' as const, label: `✕ ${ls.markerCross}` },
-                    { id: 'letter' as const, label: `A ${ls.markerLetter}` },
-                    { id: 'number' as const, label: `1 ${ls.markerNumber}` },
-                  ] as const
-                ).map((tool) => (
-                  <button
-                    key={tool.id}
-                    type="button"
-                    onClick={() =>
-                      setTeacherStoneMode((prev) =>
-                        prev === tool.id ? 'auto' : tool.id
-                      )
-                    }
-                    className={`cursor-pointer rounded-md px-2 py-1 text-xs font-bold transition ${
-                      teacherStoneMode === tool.id
-                        ? 'bg-indigo-600 text-white shadow-2xs'
-                        : 'border border-indigo-200 bg-indigo-50/50 text-indigo-950 hover:bg-indigo-100'
-                    }`}
-                  >
-                    {tool.label}
-                  </button>
-                ))}
-                {classroom.markers.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void clearClassroomMarkers(classDoc.id, profile.uid)
-                    }
-                    className="ml-auto cursor-pointer rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-bold text-rose-800 hover:bg-rose-100"
-                  >
-                    🧹 {ls.clearMarkersBtn} ({classroom.markers.length})
-                  </button>
-                )}
-              </div>
             </div>
           )}
 
