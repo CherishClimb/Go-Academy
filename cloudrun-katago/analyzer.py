@@ -346,9 +346,9 @@ def build_key_moment_from_deep(
     variation_roots: list[dict[str, Any]] = []
     seen_coords: set[tuple[int, int]] = set()
 
-    # 1) Best move(s) -> Green A, B (up to 2 within 3% winrate & 1.5 pts of top1)
+    # 1) Best move(s) -> Green A..E (up to 5 within 3% winrate & 1.5 pts of top1)
     for info in move_infos:
-        if len(right_moves) >= 2:
+        if len(right_moves) >= 5:
             break
         gtp = (info.get("move") or "").upper()
         xy = gtp_to_xy(gtp, board_size)
