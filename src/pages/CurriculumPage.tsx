@@ -56,6 +56,7 @@ import {
   createLecture,
   deleteLecture,
   listLectures,
+  removeFeaturedGameFromLecture,
   removePuzzleFromLecture,
   reorderLectures,
   updateLecture,
@@ -1873,6 +1874,61 @@ function LecturePlayer({
                 <p className="mt-1 text-stone-700">{lecture.igsHomeworkNote}</p>
               </div>
             )}
+          </div>
+        )}
+
+        {/* Featured Pro/Teacher Games attached to this Lecture (lightweight pointers only — 0 SGF bytes here!) */}
+        {lecture.featuredGames.length > 0 && (
+          <div className="mt-4 border-t border-stone-100 pt-3">
+            <p className="text-xs font-bold text-indigo-900">
+              🏆{' '}
+              {fmt(t.sgfLibrary.featuredGamesHeading, {
+                count: lecture.featuredGames.length,
+              })}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {lecture.featuredGames.map((fg) => (
+                <div
+                  key={fg.gameKey}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1 text-xs font-semibold text-indigo-950"
+                >
+                  <span>{fg.category === 'pro' ? '🏆' : '👨‍🏫'}</span>
+                  <span>{fg.title}</span>
+                  {fg.eventName && (
+                    <span className="text-[11px] font-normal text-indigo-700">
+                      · {fg.eventName}
+                    </span>
+                  )}
+                  {fg.result && (
+                    <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                      {fg.result}
+                    </span>
+                  )}
+                  {canEditThisLecture && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await removeFeaturedGameFromLecture(
+                            lecture,
+                            fg.gameKey
+                          );
+                          onLectureChanged();
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      title={t.common.close}
+                      className="ml-0.5 cursor-pointer text-[11px] text-indigo-400 hover:text-rose-600"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { doc, getDoc } from 'firebase/firestore';
+import { db } from '../config/firebase';
 import {
   AuthorGoBoard,
   computeCropBounds,
@@ -49,7 +51,10 @@ import {
   undoTrialMove,
   type LiveClassroomDoc,
 } from '../services/classroomService';
-import { assignLectureToClass } from '../services/classService';
+import {
+  assignLectureToClass,
+  removePreparedGameFromClass,
+} from '../services/classService';
 import {
   cancelOpenGame,
   createInClassGame,
@@ -69,6 +74,7 @@ import {
   type GameKeyMoment,
 } from '../services/gameAnalysisService';
 import {
+  fetchOriginalGameByKey,
   listOriginalGames,
   toOriginalAnalysisId,
   type OriginalGameCategory,
@@ -112,7 +118,11 @@ import {
   type WarmupResultDoc,
 } from '../services/warmupService';
 import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum';
-import type { ClassDoc, UserProfile } from '../types/models';
+import type {
+  ClassDoc,
+  ClassPreparedGameRef,
+  UserProfile,
+} from '../types/models';
 import type { GameDoc, TimeControlConfig } from '../types/phase3';
 import type { BoardSize, GameMove } from '../lib/goEngine';
 
@@ -825,6 +835,88 @@ export function LiveClassroomStage({
       setActiveTreePath([]);
       setShowLibraryPicker(false);
       await broadcastSgfState(nextSgf, 0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Lazy on-demand loader for a single Lecture Featured Game or Class Prep Game
+  // (1 single getDoc + 1 getMergedGameAnalysis ONLY when teacher clicks it during live class!)
+  const handleLoadQuickGameRef = async (item: {
+    refId: string;
+    source: 'original_doc' | 'class_game';
+    category: OriginalGameCategory;
+    title: string;
+    fileName?: string;
+  }) => {
+    setBusy(true);
+    setError(null);
+    try {
+      let sgf = '';
+      let analysisId = '';
+      let sourceFileName: string | null = item.fileName ?? null;
+      let resolvedTitle = item.title;
+
+      if (item.source === 'original_doc') {
+        const orig = await fetchOriginalGameByKey(item.refId);
+        if (!orig) {
+          setError('Original SGF not found in library.');
+          return;
+        }
+        sgf = orig.sgf;
+        analysisId = toOriginalAnalysisId(orig.gameKey);
+        sourceFileName = orig.fileName;
+      } else {
+        if (!db) return;
+        const snap = await getDoc(doc(db, 'games', item.refId));
+        if (!snap.exists()) {
+          setError('Student game record not found.');
+          return;
+        }
+        const g = { ...snap.data(), id: snap.id } as GameDoc;
+        sgf = getExportableGameSgf(g);
+        analysisId = g.id;
+        resolvedTitle = `${g.blackName} vs ${g.whiteName ?? 'White'}${
+          g.result && g.result !== 'Pending' ? ` (${g.result})` : ''
+        }`;
+      }
+
+      const extracted = extractMainLineMoves(sgf);
+      const nextSgf: LoadedSgfState = {
+        gameId: analysisId,
+        sourceCategory: item.category,
+        sourceFileName,
+        title: resolvedTitle,
+        boardSize: extracted.boardSize,
+        handicap: extracted.handicap,
+        moves: extracted.moves,
+        moveIndex: 0,
+      };
+      const existingMoments = await getMergedGameAnalysis(
+        analysisId,
+        sourceFileName
+      );
+      setLoadedSgf(nextSgf);
+      setSgfKeyMoments(existingMoments);
+      setActiveReplayBranch(null);
+      setPushedPuzzle(null);
+      setActiveTreePath([]);
+      await broadcastSgfState(nextSgf, 0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveClassPrepItem = async (pg: ClassPreparedGameRef) => {
+    try {
+      await removePreparedGameFromClass(
+        classDoc.id,
+        classDoc.preparedGames,
+        pg.refId,
+        pg.source
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -2315,6 +2407,100 @@ export function LiveClassroomStage({
           )}
         </div>
       </div>
+
+      {/* Compact Prepared Class Games & Lecture Featured Games Strip (0 SGF reads until clicked!) */}
+      {((selectedLecture?.featuredGames.length ?? 0) > 0 ||
+        classDoc.preparedGames.length > 0) && (
+        <div className="space-y-2 rounded-2xl border border-stone-200 bg-stone-50/80 px-4 py-2.5 text-xs">
+          {selectedLecture && selectedLecture.featuredGames.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-bold text-indigo-900">
+                🏆 {t.sgfLibrary.lectureFeaturedStripLabel}
+              </span>
+              {selectedLecture.featuredGames.map((fg) => {
+                const active =
+                  loadedSgf?.gameId === toOriginalAnalysisId(fg.gameKey);
+                return (
+                  <button
+                    key={fg.gameKey}
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void handleLoadQuickGameRef({
+                        refId: fg.gameKey,
+                        source: 'original_doc',
+                        category: fg.category,
+                        title: fg.title,
+                        fileName: fg.fileName,
+                      })
+                    }
+                    className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                      active
+                        ? 'bg-indigo-600 text-white shadow-2xs'
+                        : 'border border-indigo-200 bg-white text-indigo-950 hover:bg-indigo-50'
+                    }`}
+                  >
+                    {fg.category === 'pro' ? '🏆' : '👨‍🏫'} {fg.title}
+                    {fg.eventName ? ` · ${fg.eventName}` : ''}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {classDoc.preparedGames.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-bold text-teal-900">
+                📋 {t.sgfLibrary.classPrepStripLabel}
+              </span>
+              {classDoc.preparedGames.map((pg) => {
+                const expectedAnalysisId =
+                  pg.source === 'original_doc'
+                    ? toOriginalAnalysisId(pg.refId)
+                    : pg.refId;
+                const active = loadedSgf?.gameId === expectedAnalysisId;
+                return (
+                  <span
+                    key={`${pg.source}:${pg.refId}`}
+                    className={`inline-flex items-center overflow-hidden rounded-lg border text-xs font-semibold ${
+                      active
+                        ? 'border-teal-600 bg-teal-600 text-white shadow-2xs'
+                        : 'border-teal-200 bg-white text-stone-800'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleLoadQuickGameRef(pg)}
+                      className="cursor-pointer px-2.5 py-1 hover:opacity-85"
+                    >
+                      {pg.category === 'pro'
+                        ? '🏆'
+                        : pg.category === 'teacher'
+                          ? '👨‍🏫'
+                          : '👦'}{' '}
+                      {pg.title}
+                      {pg.eventName ? ` · ${pg.eventName}` : ''}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveClassPrepItem(pg)}
+                      title={t.common.close}
+                      className={`cursor-pointer border-l px-1.5 py-1 text-[10px] ${
+                        active
+                          ? 'border-teal-500 text-teal-100 hover:bg-teal-700'
+                          : 'border-teal-100 text-stone-400 hover:bg-rose-50 hover:text-rose-600'
+                      }`}
+                    >
+                      ✕
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">

@@ -20,6 +20,17 @@ import {
 } from '../lib/puzzleTags';
 import type { PuzzleStage, TaughtLevel } from '../types/puzzle';
 
+export interface LectureFeaturedGameRef {
+  /** Firestore doc ID in originalGames/{gameKey} */
+  gameKey: string;
+  /** Strictly 'pro' or 'teacher' — student games belong in class prep, NEVER reusable lectures. */
+  category: 'pro' | 'teacher';
+  title: string;
+  eventName?: string;
+  result?: string;
+  fileName?: string;
+}
+
 export interface LectureDoc {
   id: string;
   title: string;
@@ -31,6 +42,8 @@ export interface LectureDoc {
   unitId?: string | null;
   /** Ordered puzzle IDs referencing problemPool/{puzzleId}. */
   puzzleIds: string[];
+  /** Lightweight pointers to Pro/Teacher SGFs for in-lecture game appreciation (0 SGF bytes stored). */
+  featuredGames: LectureFeaturedGameRef[];
   teacherNotes: string;
   igsHomeworkUrl: string;
   igsHomeworkNote: string;
@@ -54,6 +67,7 @@ export interface CreateLectureInput {
   moduleName: string;
   unitId?: string | null;
   puzzleIds?: string[];
+  featuredGames?: LectureFeaturedGameRef[];
   teacherNotes?: string;
   igsHomeworkUrl?: string;
   igsHomeworkNote?: string;
@@ -71,6 +85,7 @@ export interface UpdateLectureInput {
   moduleName?: string;
   unitId?: string | null;
   puzzleIds?: string[];
+  featuredGames?: LectureFeaturedGameRef[];
   teacherNotes?: string;
   igsHomeworkUrl?: string;
   igsHomeworkNote?: string;
@@ -86,6 +101,36 @@ function requireDb() {
     );
   }
   return db;
+}
+
+function parseFeaturedGames(raw: unknown): LectureFeaturedGameRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LectureFeaturedGameRef[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const gameKey = typeof obj.gameKey === 'string' ? obj.gameKey.trim() : '';
+    const category = obj.category === 'teacher' ? 'teacher' : obj.category === 'pro' ? 'pro' : null;
+    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+    if (!gameKey || !category || !title || seen.has(gameKey)) continue;
+    seen.add(gameKey);
+    out.push({
+      gameKey,
+      category,
+      title,
+      ...(typeof obj.eventName === 'string' && obj.eventName.trim()
+        ? { eventName: obj.eventName.trim() }
+        : {}),
+      ...(typeof obj.result === 'string' && obj.result.trim()
+        ? { result: obj.result.trim() }
+        : {}),
+      ...(typeof obj.fileName === 'string' && obj.fileName.trim()
+        ? { fileName: obj.fileName.trim() }
+        : {}),
+    });
+  }
+  return out;
 }
 
 function mapLectureDoc(id: string, data: Record<string, unknown>): LectureDoc {
@@ -113,6 +158,7 @@ function mapLectureDoc(id: string, data: Record<string, unknown>): LectureDoc {
     puzzleIds: Array.isArray(data.puzzleIds)
       ? data.puzzleIds.filter((v): v is string => typeof v === 'string')
       : [],
+    featuredGames: parseFeaturedGames(data.featuredGames),
     teacherNotes:
       typeof data.teacherNotes === 'string' ? data.teacherNotes : '',
     igsHomeworkUrl:
@@ -190,6 +236,9 @@ export async function createLecture(
     moduleName: input.moduleName.trim() || 'General',
     unitId: input.unitId?.trim() || null,
     puzzleIds: Array.isArray(input.puzzleIds) ? [...input.puzzleIds] : [],
+    featuredGames: Array.isArray(input.featuredGames)
+      ? parseFeaturedGames(input.featuredGames)
+      : [],
     teacherNotes: input.teacherNotes?.trim() ?? '',
     igsHomeworkUrl: input.igsHomeworkUrl?.trim() ?? '',
     igsHomeworkNote: input.igsHomeworkNote?.trim() ?? '',
@@ -230,6 +279,7 @@ export async function cloneLectureTemplate(input: {
       moduleName: input.template.moduleName,
       unitId: input.template.unitId ?? null,
       puzzleIds: [...input.template.puzzleIds],
+      featuredGames: [...input.template.featuredGames],
       teacherNotes: input.template.teacherNotes,
       igsHomeworkUrl: input.template.igsHomeworkUrl,
       igsHomeworkNote: input.template.igsHomeworkNote,
@@ -263,6 +313,9 @@ export async function updateLecture(
     payload.unitId = updates.unitId ? updates.unitId.trim() : null;
   }
   if (updates.puzzleIds !== undefined) payload.puzzleIds = updates.puzzleIds;
+  if (updates.featuredGames !== undefined) {
+    payload.featuredGames = parseFeaturedGames(updates.featuredGames);
+  }
   if (updates.teacherNotes !== undefined) {
     payload.teacherNotes = updates.teacherNotes.trim();
   }
@@ -299,6 +352,45 @@ export async function removePuzzleFromLecture(
     puzzleIds: arrayRemove(puzzleId),
     updatedAt: serverTimestamp(),
   });
+}
+
+/**
+ * Attaches a Pro or Teacher SGF pointer to a Lecture for in-class game appreciation.
+ * Enforces that student games are NEVER attached to reusable Lectures.
+ */
+export async function addFeaturedGameToLecture(
+  lecture: Pick<LectureDoc, 'id' | 'featuredGames'>,
+  gameRef: LectureFeaturedGameRef
+): Promise<LectureFeaturedGameRef[]> {
+  if (gameRef.category !== 'pro' && gameRef.category !== 'teacher') {
+    throw new Error('Only pro or teacher games can be added to a lecture.');
+  }
+  const clean: LectureFeaturedGameRef = {
+    gameKey: gameRef.gameKey.trim(),
+    category: gameRef.category,
+    title: gameRef.title.trim(),
+    ...(gameRef.eventName?.trim() ? { eventName: gameRef.eventName.trim() } : {}),
+    ...(gameRef.result?.trim() ? { result: gameRef.result.trim() } : {}),
+    ...(gameRef.fileName?.trim() ? { fileName: gameRef.fileName.trim() } : {}),
+  };
+  const next = [
+    ...lecture.featuredGames.filter((g) => g.gameKey !== clean.gameKey),
+    clean,
+  ];
+  await updateLecture(lecture.id, { featuredGames: next });
+  return next;
+}
+
+/**
+ * Removes a Pro or Teacher SGF pointer from a Lecture.
+ */
+export async function removeFeaturedGameFromLecture(
+  lecture: Pick<LectureDoc, 'id' | 'featuredGames'>,
+  gameKey: string
+): Promise<LectureFeaturedGameRef[]> {
+  const next = lecture.featuredGames.filter((g) => g.gameKey !== gameKey);
+  await updateLecture(lecture.id, { featuredGames: next });
+  return next;
 }
 
 export async function deleteLecture(lectureId: string): Promise<void> {

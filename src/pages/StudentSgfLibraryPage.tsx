@@ -6,7 +6,17 @@ import { auth } from '../config/firebase';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { buildZipBlob, triggerBlobDownload } from '../lib/zipExport';
-import { subscribeToClassesForUser } from '../services/classService';
+import {
+  addPreparedGameToClass,
+  removePreparedGameFromClass,
+  subscribeToClassesForUser,
+} from '../services/classService';
+import {
+  addFeaturedGameToLecture,
+  listLectures,
+  removeFeaturedGameFromLecture,
+  type LectureDoc,
+} from '../services/lectureService';
 import {
   classifyMomentKind,
   extractGameIdFromSourceName,
@@ -153,9 +163,12 @@ export function StudentSgfLibraryPage() {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const uploadSgfInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Standalone Replay Viewer/Editor & Quick Pool Tagging Modals
+  // Standalone Replay Viewer/Editor, Quick Pool Tagging & Lecture Attach Modals
+  const [lectures, setLectures] = useState<LectureDoc[]>([]);
   const [editingRow, setEditingRow] = useState<UnifiedGameRow | null>(null);
   const [taggingRow, setTaggingRow] = useState<UnifiedGameRow | null>(null);
+  const [lectureAttachRow, setLectureAttachRow] =
+    useState<UnifiedGameRow | null>(null);
   const [analyzingRows, setAnalyzingRows] = useState<
     Record<string, { startedAtMs: number; title: string }>
   >({});
@@ -178,10 +191,38 @@ export function StudentSgfLibraryPage() {
   }, [profile]);
 
   useEffect(() => {
+    if (!profile) return;
+    let cancelled = false;
+    listLectures()
+      .then((list) => {
+        if (!cancelled) setLectures(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [profile]);
+
+  useEffect(() => {
     if (!targetReplayClassId && classes.length > 0) {
       setTargetReplayClassId(classes[0].id);
     }
   }, [classes, targetReplayClassId]);
+
+  const targetClass = useMemo(
+    () => classes.find((c) => c.id === targetReplayClassId) ?? classes[0] ?? null,
+    [classes, targetReplayClassId]
+  );
+
+  const lectureCountByGameKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const lec of lectures) {
+      for (const fg of lec.featuredGames) {
+        map.set(fg.gameKey, (map.get(fg.gameKey) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [lectures]);
 
   const classKey = useMemo(
     () =>
@@ -819,6 +860,109 @@ export function StudentSgfLibraryPage() {
     row.gameDoc
       ? formatStudentSgfExportName(row.gameDoc)
       : row.origDoc?.fileName ?? row.blackName;
+
+  const getRowPrepRefId = (row: UnifiedGameRow): string =>
+    row.source === 'class_game' ? row.gameDoc?.id ?? '' : row.origDoc?.gameKey ?? '';
+
+  const isRowInTargetClassPrep = (row: UnifiedGameRow): boolean => {
+    if (!targetClass) return false;
+    const refId = getRowPrepRefId(row);
+    return targetClass.preparedGames.some(
+      (g) => g.refId === refId && g.source === row.source
+    );
+  };
+
+  const handleToggleClassPrep = async (row: UnifiedGameRow) => {
+    if (!targetClass) {
+      setError(lib.noClassForReplayError);
+      return;
+    }
+    const refId = getRowPrepRefId(row);
+    if (!refId) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const already = isRowInTargetClassPrep(row);
+      if (already) {
+        await removePreparedGameFromClass(
+          targetClass.id,
+          targetClass.preparedGames,
+          refId,
+          row.source
+        );
+        setNotice(
+          fmt(lib.removedFromClassPrepNotice, { className: targetClass.name })
+        );
+      } else {
+        const displayTitle = `● ${row.blackName}${row.whiteName ? ` vs ○ ${row.whiteName}` : ''}`;
+        await addPreparedGameToClass(targetClass.id, targetClass.preparedGames, {
+          refId,
+          source: row.source,
+          category: row.category,
+          title: displayTitle,
+          eventName: row.eventName ?? undefined,
+          result: row.resultLabel !== '—' ? row.resultLabel : undefined,
+          fileName: getRowSourceFileName(row),
+        });
+        setNotice(
+          fmt(lib.addedToClassPrepNotice, {
+            title: displayTitle,
+            className: targetClass.name,
+          })
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleFeaturedInLecture = async (
+    lec: LectureDoc,
+    row: UnifiedGameRow
+  ) => {
+    if (
+      row.source !== 'original_doc' ||
+      !row.origDoc ||
+      (row.category !== 'pro' && row.category !== 'teacher')
+    ) {
+      return;
+    }
+    const gameKey = row.origDoc.gameKey;
+    const exists = lec.featuredGames.some((fg) => fg.gameKey === gameKey);
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      let nextFeatured;
+      if (exists) {
+        nextFeatured = await removeFeaturedGameFromLecture(lec, gameKey);
+        setNotice(fmt(lib.removedFromLectureNotice, { lecture: lec.title }));
+      } else {
+        const displayTitle = `● ${row.blackName}${row.whiteName ? ` vs ○ ${row.whiteName}` : ''}`;
+        nextFeatured = await addFeaturedGameToLecture(lec, {
+          gameKey,
+          category: row.category,
+          title: displayTitle,
+          eventName: row.eventName ?? undefined,
+          result: row.resultLabel !== '—' ? row.resultLabel : undefined,
+          fileName: row.origDoc.fileName,
+        });
+        setNotice(fmt(lib.addedToLectureNotice, { lecture: lec.title }));
+      }
+      setLectures((prev) =>
+        prev.map((l) =>
+          l.id === lec.id ? { ...l, featuredGames: nextFeatured } : l
+        )
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleOneClickAutoAnalyze = async (row: UnifiedGameRow) => {
     if (!profile) return;
@@ -1591,6 +1735,48 @@ export function StudentSgfLibraryPage() {
                       </button>
                     )}
 
+                    {/* Add/Remove to Class Prep Tray (ALL categories: student, pro, teacher; 0 SGF reads when class closed) */}
+                    {classes.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleToggleClassPrep(row)}
+                        className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-bold transition ${
+                          isRowInTargetClassPrep(row)
+                            ? 'border border-teal-300 bg-teal-50 text-teal-900 hover:bg-teal-100'
+                            : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
+                        }`}
+                      >
+                        {isRowInTargetClassPrep(row)
+                          ? `✓ ${lib.inClassPrepBadge}`
+                          : `📋 ${lib.addToClassPrepBtn}`}
+                      </button>
+                    )}
+
+                    {/* Attach to Lecture as Featured Game Study (STRICTLY Pro & Teacher games only — NEVER student games!) */}
+                    {row.source === 'original_doc' &&
+                      row.origDoc &&
+                      (row.category === 'pro' || row.category === 'teacher') && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setLectureAttachRow(row)}
+                          className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-xs font-bold transition ${
+                            (lectureCountByGameKey.get(row.origDoc.gameKey) ?? 0) > 0
+                              ? 'border border-indigo-300 bg-indigo-50 text-indigo-900 hover:bg-indigo-100'
+                              : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
+                          }`}
+                        >
+                          {(lectureCountByGameKey.get(row.origDoc.gameKey) ?? 0) > 0
+                            ? `📖 ${fmt(lib.inLecturesBadge, {
+                                count:
+                                  lectureCountByGameKey.get(row.origDoc.gameKey) ??
+                                  0,
+                              })}`
+                            : `📖 ${lib.addToLectureBtn}`}
+                        </button>
+                      )}
+
                     <button
                       type="button"
                       onClick={() => handleOpenLiveReplay(row)}
@@ -1665,6 +1851,105 @@ export function StudentSgfLibraryPage() {
           }}
           onClose={() => setEditingRow(null)}
         />
+      )}
+
+      {/* Attach Pro/Teacher Game to Lecture (Featured Game Study) Modal */}
+      {lectureAttachRow && lectureAttachRow.origDoc && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/50 p-4"
+          onClick={() => setLectureAttachRow(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-stone-200 bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-stone-900">
+                  📖 {lib.attachLectureModalTitle}
+                </h2>
+                <p className="mt-1 text-xs font-bold text-indigo-900">
+                  ● {lectureAttachRow.blackName}
+                  {lectureAttachRow.whiteName
+                    ? ` vs ○ ${lectureAttachRow.whiteName}`
+                    : ''}
+                  {lectureAttachRow.eventName
+                    ? ` · 🏆 ${lectureAttachRow.eventName}`
+                    : ''}
+                </p>
+                <p className="mt-1 text-[11px] text-stone-500">
+                  {lib.attachLectureModalHint}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLectureAttachRow(null)}
+                className="cursor-pointer rounded-lg px-2 py-1 text-xs font-bold text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="mt-4 max-h-72 space-y-1.5 overflow-y-auto pr-1">
+              {lectures.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-stone-200 p-4 text-center text-xs text-stone-500">
+                  {lib.noLecturesYetHint}
+                </p>
+              ) : (
+                lectures.map((lec) => {
+                  const lockedTemplate =
+                    Boolean(lec.isTemplate) && profile.role !== 'admin';
+                  const attached = lec.featuredGames.some(
+                    (fg) => fg.gameKey === lectureAttachRow.origDoc!.gameKey
+                  );
+                  return (
+                    <div
+                      key={lec.id}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate font-bold text-stone-900">
+                          #{lec.order} · {lec.title}
+                        </p>
+                        <p className="text-[11px] text-stone-500">
+                          {lec.level} · {lec.moduleName} · 🏆{' '}
+                          {lec.featuredGames.length}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busy || lockedTemplate}
+                        onClick={() =>
+                          void handleToggleFeaturedInLecture(
+                            lec,
+                            lectureAttachRow
+                          )
+                        }
+                        className={`shrink-0 cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-40 ${
+                          attached
+                            ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                            : 'border border-stone-300 bg-white text-stone-800 hover:bg-stone-50'
+                        }`}
+                      >
+                        {attached ? '✓ 已加入' : '+ 加入'}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setLectureAttachRow(null)}
+                className="cursor-pointer rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white hover:bg-stone-800"
+              >
+                {t.common.close}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Quick Pool Tagging & Classification Modal */}

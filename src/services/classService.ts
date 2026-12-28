@@ -17,6 +17,7 @@ import { db } from '../config/firebase';
 import { normalizeTaughtLevel } from '../lib/puzzleTags';
 import type {
   ClassDoc,
+  ClassPreparedGameRef,
   CreateClassInput,
   CurriculumTier,
   UpdateClassInput,
@@ -30,6 +31,44 @@ function requireDb() {
     );
   }
   return db;
+}
+
+function parsePreparedGames(raw: unknown): ClassPreparedGameRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ClassPreparedGameRef[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const refId = typeof obj.refId === 'string' ? obj.refId.trim() : '';
+    const source =
+      obj.source === 'class_game' ? 'class_game' : 'original_doc';
+    const category =
+      obj.category === 'student' ||
+      obj.category === 'pro' ||
+      obj.category === 'teacher'
+        ? obj.category
+        : 'student';
+    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+    if (!refId || !title || seen.has(`${source}:${refId}`)) continue;
+    seen.add(`${source}:${refId}`);
+    out.push({
+      refId,
+      source,
+      category,
+      title,
+      ...(typeof obj.eventName === 'string' && obj.eventName.trim()
+        ? { eventName: obj.eventName.trim() }
+        : {}),
+      ...(typeof obj.result === 'string' && obj.result.trim()
+        ? { result: obj.result.trim() }
+        : {}),
+      ...(typeof obj.fileName === 'string' && obj.fileName.trim()
+        ? { fileName: obj.fileName.trim() }
+        : {}),
+    });
+  }
+  return out;
 }
 
 function mapClassDoc(id: string, data: Record<string, unknown>): ClassDoc {
@@ -46,6 +85,7 @@ function mapClassDoc(id: string, data: Record<string, unknown>): ClassDoc {
     assignedLectureIds: Array.isArray(data.assignedLectureIds)
       ? data.assignedLectureIds.filter((v): v is string => typeof v === 'string')
       : [],
+    preparedGames: parsePreparedGames(data.preparedGames),
     zoomLink: typeof data.zoomLink === 'string' ? data.zoomLink : '',
     igsHomeworkNote:
       typeof data.igsHomeworkNote === 'string' ? data.igsHomeworkNote : '',
@@ -125,6 +165,7 @@ export async function createClass(input: CreateClassInput): Promise<string> {
     tier: input.tier,
     studentIds: [],
     assignedLectureIds: [],
+    preparedGames: [],
     zoomLink: input.zoomLink?.trim() ?? '',
     igsHomeworkNote: input.igsHomeworkNote?.trim() ?? '',
     isLive: false,
@@ -163,6 +204,9 @@ export async function updateClass(
   }
   if (input.assignedLectureIds !== undefined) {
     payload.assignedLectureIds = input.assignedLectureIds;
+  }
+  if (input.preparedGames !== undefined) {
+    payload.preparedGames = input.preparedGames;
   }
   if (input.isLive !== undefined) payload.isLive = input.isLive;
   if (input.archived !== undefined) payload.archived = input.archived;
@@ -212,6 +256,62 @@ export async function unassignLectureFromClass(
     assignedLectureIds: arrayRemove(lectureId),
     updatedAt: serverTimestamp(),
   });
+}
+
+function sanitizePreparedGameRef(
+  item: ClassPreparedGameRef
+): ClassPreparedGameRef {
+  return {
+    refId: item.refId.trim(),
+    source: item.source,
+    category: item.category,
+    title: item.title.trim(),
+    ...(item.eventName?.trim() ? { eventName: item.eventName.trim() } : {}),
+    ...(item.result?.trim() ? { result: item.result.trim() } : {}),
+    ...(item.fileName?.trim() ? { fileName: item.fileName.trim() } : {}),
+  };
+}
+
+/**
+ * Adds a lightweight SGF pointer to a class's live-lesson prep tray (stores 0 SGF bytes).
+ */
+export async function addPreparedGameToClass(
+  classId: string,
+  existing: readonly ClassPreparedGameRef[],
+  gameRef: ClassPreparedGameRef
+): Promise<ClassPreparedGameRef[]> {
+  const clean = sanitizePreparedGameRef(gameRef);
+  const filtered = existing.filter(
+    (g) => !(g.refId === clean.refId && g.source === clean.source)
+  );
+  const next = [...filtered, clean];
+  await updateClass(classId, { preparedGames: next });
+  return next;
+}
+
+/**
+ * Removes a single SGF pointer from a class's live-lesson prep tray.
+ */
+export async function removePreparedGameFromClass(
+  classId: string,
+  existing: readonly ClassPreparedGameRef[],
+  refId: string,
+  source: 'original_doc' | 'class_game'
+): Promise<ClassPreparedGameRef[]> {
+  const next = existing.filter(
+    (g) => !(g.refId === refId && g.source === source)
+  );
+  await updateClass(classId, { preparedGames: next });
+  return next;
+}
+
+/**
+ * Clears all prepped SGF pointers from a class's prep tray.
+ */
+export async function clearPreparedGamesFromClass(
+  classId: string
+): Promise<void> {
+  await updateClass(classId, { preparedGames: [] });
 }
 
 /**

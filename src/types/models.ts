@@ -31,6 +31,17 @@ export interface UserProfile {
   updatedAt: Timestamp | null;
 }
 
+export interface ClassPreparedGameRef {
+  /** For 'original_doc': originalGames/{gameKey}; for 'class_game': games/{gameId} */
+  refId: string;
+  source: 'original_doc' | 'class_game';
+  category: 'student' | 'pro' | 'teacher';
+  title: string;
+  eventName?: string;
+  result?: string;
+  fileName?: string;
+}
+
 /**
  * Firestore document: classes/{classId}
  */
@@ -42,6 +53,8 @@ export interface ClassDoc {
   studentIds: string[];
   /** Lectures taught in this class; automatically populate enrolled students' Practice Workbook. */
   assignedLectureIds: string[];
+  /** Lightweight SGF pointers prepped for live class review (0 SGF bytes stored; never read while class is closed). */
+  preparedGames: ClassPreparedGameRef[];
   zoomLink: string;
   igsHomeworkNote: string;
   joinCode?: string;
@@ -69,6 +82,7 @@ export interface UpdateClassInput {
   igsHomeworkNote?: string;
   joinCode?: string;
   assignedLectureIds?: string[];
+  preparedGames?: ClassPreparedGameRef[];
   isLive?: boolean;
   archived?: boolean;
 }
