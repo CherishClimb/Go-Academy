@@ -7,6 +7,7 @@ import {
   type BoardPoint,
   type BoardStone,
 } from './AuthorGoBoard';
+import { WinrateChart } from './WinrateChart';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
 import {
@@ -219,6 +220,8 @@ export interface SgfReplayEditorModalProps {
   sgf: string;
   initialMoments: readonly GameKeyMoment[];
   initialHiddenMoves: readonly number[];
+  blackWinrates?: readonly number[];
+  blackScoreLeads?: readonly number[];
   actorUid: string;
   /** Optional: focus right away on the first unsaved moment (when opened via "Tag to Pool"). */
   initialFocusTagging?: boolean;
@@ -236,6 +239,8 @@ export function SgfReplayEditorModal({
   sgf,
   initialMoments,
   initialHiddenMoves,
+  blackWinrates,
+  blackScoreLeads,
   actorUid,
   initialFocusTagging = false,
   onChanged,
@@ -1570,6 +1575,18 @@ export function SgfReplayEditorModal({
                       <span>{ed.includeThisInPoolLabel}</span>
                     </label>
                   </div>
+
+                  {/* 0. Compact Winrate Chart & Current Moment Winrate Delta (Teacher Only!) */}
+                  {blackWinrates && blackWinrates.length >= 2 && (
+                    <WinrateChart
+                      blackWinrates={blackWinrates}
+                      blackScoreLeads={blackScoreLeads}
+                      currentMove={moveIndex}
+                      moments={moments}
+                      onSelectMove={(n) => stepMainLine(n, true)}
+                      compact
+                    />
+                  )}
 
                   {/* 1. Per-Question Difficulty / Levels (Multi-Select) */}
                   <div className="space-y-1.5 rounded-xl border border-stone-200 bg-white p-2.5">

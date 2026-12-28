@@ -42,6 +42,10 @@ export interface GameAnalysisDoc {
   gameId: string;
   classId: string;
   moments: GameKeyMoment[];
+  /** Per-move Black winrate (0..100) from Pass 1 scan (index = move number 0..N). Teacher/Dojo only! */
+  blackWinrates?: number[];
+  /** Per-move Black score lead from Pass 1 scan (index = move number 0..N). Teacher/Dojo only! */
+  blackScoreLeads?: number[];
   /** Move numbers hidden by the teacher for this game's replay ONLY (never deletes or modifies problemPool). */
   hiddenMoveNumbers?: number[];
   /** Status of Cloud Run 1-click auto-analysis job (Phase 2). */
@@ -202,6 +206,14 @@ function parseStatus(raw: unknown): AnalysisJobStatus | undefined {
   return undefined;
 }
 
+function parseNumericArray(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out = raw.filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v)
+  );
+  return out.length > 0 ? out : undefined;
+}
+
 export async function getGameAnalysis(
   gameId: string
 ): Promise<GameAnalysisDoc | null> {
@@ -216,6 +228,8 @@ export async function getGameAnalysis(
     gameId: snap.id,
     classId: typeof data.classId === 'string' ? data.classId : '',
     moments,
+    blackWinrates: parseNumericArray(data.blackWinrates),
+    blackScoreLeads: parseNumericArray(data.blackScoreLeads),
     hiddenMoveNumbers: parseHiddenMoves(data.hiddenMoveNumbers),
     status: parseStatus(data.status),
     errorMessage: typeof data.errorMessage === 'string' ? data.errorMessage : null,
@@ -436,6 +450,8 @@ export async function listAllGameAnalyses(): Promise<Map<string, GameAnalysisDoc
       gameId: d.id,
       classId: typeof data.classId === 'string' ? data.classId : '',
       moments,
+      blackWinrates: parseNumericArray(data.blackWinrates),
+      blackScoreLeads: parseNumericArray(data.blackScoreLeads),
       hiddenMoveNumbers: parseHiddenMoves(data.hiddenMoveNumbers),
       status: parseStatus(data.status),
       errorMessage: typeof data.errorMessage === 'string' ? data.errorMessage : null,
@@ -504,6 +520,8 @@ export function linkPoolPuzzlesToAnalyses(
       gameId: analysisId,
       classId: existing?.classId ?? '',
       moments: combined,
+      blackWinrates: existing?.blackWinrates,
+      blackScoreLeads: existing?.blackScoreLeads,
       hiddenMoveNumbers: hidden,
       status: existing?.status,
       errorMessage: existing?.errorMessage ?? null,

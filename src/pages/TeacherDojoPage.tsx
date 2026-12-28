@@ -10,6 +10,7 @@ import {
   DojoPuzzleChallenger,
   type DojoChallengeItem,
 } from '../components/DojoPuzzleChallenger';
+import { WinrateChart } from '../components/WinrateChart';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { getTodayDateKey } from '../data/dailyGoContent';
@@ -566,12 +567,15 @@ export function TeacherDojoPage() {
     }
   }, [activeStudyGame]);
 
-  const activeStudyMoments = useMemo<GameKeyMoment[]>(() => {
-    if (!activeStudyGame) return [];
-    return (
-      analyses.get(toOriginalAnalysisId(activeStudyGame.gameKey))?.moments ?? []
-    );
+  const activeStudyAnalysis = useMemo<GameAnalysisDoc | null>(() => {
+    if (!activeStudyGame) return null;
+    return analyses.get(toOriginalAnalysisId(activeStudyGame.gameKey)) ?? null;
   }, [activeStudyGame, analyses]);
+
+  const activeStudyMoments = useMemo<GameKeyMoment[]>(
+    () => activeStudyAnalysis?.moments ?? [],
+    [activeStudyAnalysis]
+  );
 
   // Reset board cursor when switching today's study game
   useEffect(() => {
@@ -1363,6 +1367,18 @@ export function TeacherDojoPage() {
                       ↺ {ls.resetBoardBtn}
                     </button>
                   </div>
+
+                  {/* Interactive Full-Game Winrate & Score Curve (Click any move to jump!) */}
+                  {activeStudyAnalysis?.blackWinrates &&
+                    activeStudyAnalysis.blackWinrates.length >= 2 && (
+                      <WinrateChart
+                        blackWinrates={activeStudyAnalysis.blackWinrates}
+                        blackScoreLeads={activeStudyAnalysis.blackScoreLeads}
+                        currentMove={studyMoveIdx}
+                        moments={activeStudyMoments}
+                        onSelectMove={stepStudyMain}
+                      />
+                    )}
                 </div>
 
                 {/* RIGHT: Key Moments List + Mark Studied -> Launch Challenge! */}
@@ -1426,6 +1442,61 @@ export function TeacherDojoPage() {
                       </div>
                     )}
                   </div>
+
+                  {/* Winrate & Score Comparison for Current Key Moment (works even for older analyzed games!) */}
+                  {currentStudyMoment && (
+                    <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-xs">
+                      <p className="font-extrabold text-indigo-950">
+                        📊 #{currentStudyMoment.moveNumber} 胜率变化（
+                        {currentStudyMoment.puzzle.toPlay === 'B'
+                          ? '● 黑方视角'
+                          : '○ 白方视角'}
+                        ）
+                      </p>
+                      {(currentStudyMoment.puzzle.rightMoves ?? [])
+                        .slice(0, 3)
+                        .map((rm, idx) => (
+                          <div
+                            key={idx}
+                            className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-950"
+                          >
+                            <span>
+                              ✓ 最佳 {String.fromCharCode(65 + idx)}{' '}
+                              {rm.gtp ? `(${rm.gtp})` : ''}
+                            </span>
+                            <span className="font-mono">
+                              {rm.winrate !== undefined
+                                ? `${rm.winrate.toFixed(1)}%`
+                                : ''}
+                              {rm.scoreLead !== undefined
+                                ? ` · ${rm.scoreLead > 0 ? '+' : ''}${rm.scoreLead.toFixed(1)}目`
+                                : ''}
+                            </span>
+                          </div>
+                        ))}
+                      {(currentStudyMoment.puzzle.wrongMoves ?? [])
+                        .slice(0, 2)
+                        .map((wm, idx) => (
+                          <div
+                            key={idx}
+                            className="flex items-center justify-between gap-2 rounded-lg bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-900"
+                          >
+                            <span className="truncate">
+                              ✕ {wm.note || '错解'}{' '}
+                              {wm.gtp ? `(${wm.gtp})` : ''}
+                            </span>
+                            <span className="shrink-0 font-mono">
+                              {wm.winrate !== undefined
+                                ? `${wm.winrate.toFixed(1)}%`
+                                : ''}
+                              {wm.scoreDrop !== undefined && wm.scoreDrop > 0
+                                ? ` · -${wm.scoreDrop.toFixed(1)}目`
+                                : ''}
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+                  )}
 
                   {/* Finish Studying -> Enter Challenge Mode */}
                   <div className="mt-auto space-y-2 border-t border-stone-100 pt-3">

@@ -7,11 +7,49 @@ import unittest
 CLOUDRUN_DIR = Path(__file__).resolve().parent.parent / "cloudrun-katago"
 sys.path.insert(0, str(CLOUDRUN_DIR))
 
-from analyzer import build_key_moment_from_deep, select_key_turns_from_pass1
+from analyzer import (
+    build_key_moment_from_deep,
+    extract_winrate_curves,
+    select_key_turns_from_pass1,
+)
 from sgf_core import build_board_snapshots, normalize_komi, parse_sgf_mainline
 
 
 class CloudRunKataGoTests(unittest.TestCase):
+    def test_teacher_high_dan_threshold_and_topup_to_5(self) -> None:
+        # 50-move game where 1 move drops 12% and 4 other moves drop 3-6% (typical 5D game!)
+        moves_sgf = "".join(
+            f";{'B' if i % 2 == 0 else 'W'}[{chr(97 + (i % 15))}{chr(97 + (i // 15) + 2)}]"
+            for i in range(50)
+        )
+        sgf = f"(;FF[4]GM[1]SZ[19]KM[7.5]{moves_sgf})"
+        game = parse_sgf_mainline(sgf)
+
+        # Create 5 spaced swings at turns 10 (12%), 18 (6%), 26 (5.5%), 34 (4%), 42 (3%)
+        wr = 0.50
+        sc = 0.0
+        pass1 = {}
+        swing_map = {10: (0.12, 3.5), 18: (0.06, 2.0), 26: (0.055, 1.8), 34: (0.04, 1.4), 42: (0.03, 1.2)}
+        for t in range(51):
+            pass1[t] = {"rootInfo": {"winrate": wr, "scoreLead": sc}, "moveInfos": []}
+            if t in swing_map:
+                dwr, dsc = swing_map[t]
+                # Even turns are Black moves -> drop Black wr/sc
+                wr = max(0.05, wr - dwr)
+                sc -= dsc
+
+        picked = select_key_turns_from_pass1(
+            game=game, pass1=pass1, category="teacher", max_moments=5
+        )
+        self.assertEqual(len(picked), 5)
+        self.assertEqual([t for t, _, _ in picked], [10, 18, 26, 34, 42])
+
+        bwr, bsc = extract_winrate_curves(pass1, 50)
+        self.assertEqual(len(bwr), 51)
+        self.assertEqual(len(bsc), 51)
+        self.assertAlmostEqual(bwr[0], 50.0)
+        self.assertLess(bwr[11], bwr[10])
+
     def test_fox_weiqi_komi_and_tt_pass(self) -> None:
         self.assertEqual(normalize_komi(375, "chinese", 0), 7.5)
         self.assertEqual(normalize_komi(650, "japanese", 0), 6.5)

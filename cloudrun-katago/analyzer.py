@@ -254,12 +254,13 @@ def select_key_turns_from_pass1(
     """
     moves = game["moves"]
     total = len(moves)
-    is_pro = category == "pro"
-    wr_drop_min = 0.06 if is_pro else 0.10
-    score_drop_min = 1.5 if is_pro else 3.0
+    is_high_dan = category in ("pro", "teacher")
+    wr_drop_min = 0.05 if is_high_dan else 0.10
+    score_drop_min = 1.5 if is_high_dan else 3.0
+    solo_score_min = 2.5 if is_high_dan else 4.0
     start_turn = 4 if int(game["boardSize"]) == 9 else 8
 
-    # Detect garbage time after move 100 (10 consecutive turns >= 95% decisive)
+    # Detect garbage time after move 100 (10 consecutive turns >= 96% decisive)
     garbage_cutoff = total
     if int(game["boardSize"]) == 19 and total > 115:
         streak = 0
@@ -268,7 +269,7 @@ def select_key_turns_from_pass1(
             if not r:
                 continue
             bwr = float(r.get("rootInfo", {}).get("winrate", 0.5))
-            if bwr >= 0.95 or bwr <= 0.05:
+            if bwr >= 0.96 or bwr <= 0.04:
                 streak += 1
                 if streak >= 10:
                     garbage_cutoff = t - 9
@@ -277,6 +278,7 @@ def select_key_turns_from_pass1(
                 streak = 0
 
     candidates: list[tuple[int, str, float]] = []
+    fallback_candidates: list[tuple[int, str, float]] = []
     for t in range(start_turn, min(total, garbage_cutoff)):
         mv = moves[t]
         if mv["pass"]:
@@ -297,14 +299,15 @@ def select_key_turns_from_pass1(
         wr_drop = max(0.0, wr_before - wr_after)
         sc_drop = max(0.0, sc_before - sc_after)
 
-        # Check mistake (问题手)
-        if wr_drop >= wr_drop_min and sc_drop >= score_drop_min:
-            impact = wr_drop * 100.0 + sc_drop * 1.5
+        # Check mistake (问题手): either combined winrate+score drop OR clear score loss even when winrate is saturated
+        if (wr_drop >= wr_drop_min and sc_drop >= score_drop_min) or sc_drop >= solo_score_min:
+            impact = wr_drop * 100.0 + sc_drop * 1.8
             candidates.append((t, "mistake", impact))
             continue
 
         # Check brilliant move (妙手): played top-1 move, clearly better than 2nd best
         move_infos = before.get("moveInfos") or []
+        brilliant_hit = False
         if len(move_infos) >= 2:
             top1 = move_infos[0]
             top2 = move_infos[1]
@@ -315,33 +318,14 @@ def select_key_turns_from_pass1(
                 sc2 = _mover_score_lead(float(top2.get("scoreLead", 0.0)), mover)
                 gap_wr = wr1 - wr2
                 gap_sc = sc1 - sc2
-                if gap_wr >= wr_drop_min and gap_sc >= score_drop_min:
-                    impact = gap_wr * 95.0 + gap_sc * 1.2
+                if (gap_wr >= wr_drop_min and gap_sc >= score_drop_min) or gap_sc >= solo_score_min:
+                    impact = gap_wr * 95.0 + gap_sc * 1.5
                     candidates.append((t, "brilliant", impact))
+                    brilliant_hit = True
 
-    # Fallback: if a very short or super-tight game didn't hit thresholds, pick top swings
-    if not candidates and total > start_turn + 2:
-        for t in range(start_turn, min(total, garbage_cutoff)):
-            mv = moves[t]
-            if mv["pass"]:
-                continue
-            before = pass1.get(t)
-            after = pass1.get(t + 1)
-            if not before or not after:
-                continue
-            mover = mv["color"]
-            wr_drop = max(
-                0.0,
-                _mover_winrate(float(before.get("rootInfo", {}).get("winrate", 0.5)), mover)
-                - _mover_winrate(float(after.get("rootInfo", {}).get("winrate", 0.5)), mover),
-            )
-            sc_drop = max(
-                0.0,
-                _mover_score_lead(float(before.get("rootInfo", {}).get("scoreLead", 0.0)), mover)
-                - _mover_score_lead(float(after.get("rootInfo", {}).get("scoreLead", 0.0)), mover),
-            )
-            if wr_drop >= 0.03 or sc_drop >= 1.5:
-                candidates.append((t, "mistake", wr_drop * 100.0 + sc_drop))
+        # Keep meaningful secondary swings so we always top up to `max_moments` (e.g. 5) in tight high-dan games
+        if not brilliant_hit and (wr_drop >= 0.02 or sc_drop >= 1.0):
+            fallback_candidates.append((t, "mistake", wr_drop * 100.0 + sc_drop * 1.8))
 
     # Greedy selection by impact with minimum spacing
     candidates.sort(key=lambda item: item[2], reverse=True)
@@ -352,6 +336,16 @@ def select_key_turns_from_pass1(
         picked.append(item)
         if len(picked) >= max_moments:
             break
+
+    # Top up to `max_moments` if primary threshold yielded fewer than requested
+    if len(picked) < max_moments and fallback_candidates:
+        fallback_candidates.sort(key=lambda item: item[2], reverse=True)
+        for item in fallback_candidates:
+            if any(abs(item[0] - prev[0]) < min_move_gap for prev in picked):
+                continue
+            picked.append(item)
+            if len(picked) >= max_moments:
+                break
 
     picked.sort(key=lambda item: item[0])
     return picked
@@ -478,6 +472,17 @@ def build_key_moment_from_deep(
     stage = _stage_for_move(move_number, len(game["moves"]), board_size)
     slug = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in analysis_id)[:24]
 
+    b_wr_after_root = float(
+        (deep_after or deep_before).get("rootInfo", {}).get("winrate", 0.5)
+    )
+    b_sc_after_root = float(
+        (deep_after or deep_before).get("rootInfo", {}).get("scoreLead", 0.0)
+    )
+    mover_wr_after = _mover_winrate(b_wr_after_root, mover)
+    mover_sc_after = _mover_score_lead(b_sc_after_root, mover)
+    wr_drop_pct = round(max(0.0, (top1_wr - mover_wr_after) * 100.0), 1)
+    sc_loss_pts = round(max(0.0, top1_sc - mover_sc_after), 1)
+
     puzzle: dict[str, Any] = {
         "id": f"auto_{slug}_m{move_number}",
         "kind": "puzzle",
@@ -489,6 +494,9 @@ def build_key_moment_from_deep(
         "rightMoves": right_moves,
         "wrongMoves": wrong_moves,
         "moveNumber": move_number,
+        "winrateDrop": wr_drop_pct,
+        "scoreLoss": sc_loss_pts,
+        "scoreLead": round(top1_sc, 1),
         "sourceCategory": category,
         "stage": stage,
         "topic": [],
@@ -504,6 +512,25 @@ def build_key_moment_from_deep(
     }
 
 
+def extract_winrate_curves(
+    pass1: dict[int, dict[str, Any]], total_moves: int
+) -> tuple[list[float], list[float]]:
+    """Extracts flat per-move Black winrate (0..100) and Black score lead arrays from Pass 1."""
+    black_winrates: list[float] = []
+    black_score_leads: list[float] = []
+    last_wr = 50.0
+    last_sc = 0.0
+    for t in range(0, total_moves + 1):
+        r = pass1.get(t)
+        if r and isinstance(r.get("rootInfo"), dict):
+            root = r["rootInfo"]
+            last_wr = round(float(root.get("winrate", 0.5)) * 100.0, 1)
+            last_sc = round(float(root.get("scoreLead", 0.0)), 1)
+        black_winrates.append(last_wr)
+        black_score_leads.append(last_sc)
+    return black_winrates, black_score_leads
+
+
 def analyze_sgf_game(
     engine: KataGoGpuEngine,
     *,
@@ -513,8 +540,8 @@ def analyze_sgf_game(
     max_moments: int = 5,
     fast_visits: int = 40,
     deep_visits: int = 400,
-) -> list[dict[str, Any]]:
-    """Full 2-pass KataGo GPU analysis for a single SGF -> Academy GameKeyMoment[] list."""
+) -> dict[str, Any]:
+    """Full 2-pass KataGo GPU analysis -> moments + full-game Black winrate & score curves."""
     game = parse_sgf_mainline(sgf_text)
     snapshots = build_board_snapshots(game)
     total_moves = len(game["moves"])
@@ -530,6 +557,8 @@ def analyze_sgf_game(
     )
     t1 = time.monotonic()
 
+    black_winrates, black_score_leads = extract_winrate_curves(pass1, total_moves)
+
     picked = select_key_turns_from_pass1(
         game=game,
         pass1=pass1,
@@ -542,7 +571,11 @@ def analyze_sgf_game(
             file=sys.stderr,
             flush=True,
         )
-        return []
+        return {
+            "moments": [],
+            "blackWinrates": black_winrates,
+            "blackScoreLeads": black_score_leads,
+        }
 
     # Pass 2: deep analysis on selected key turns (+ turn+1 for played-move refutation PV)
     deep_turns_set: set[int] = set()
@@ -583,4 +616,8 @@ def analyze_sgf_game(
         if item:
             moments.append(item)
 
-    return moments
+    return {
+        "moments": moments,
+        "blackWinrates": black_winrates,
+        "blackScoreLeads": black_score_leads,
+    }

@@ -1915,15 +1915,28 @@ export function StudentSgfLibraryPage() {
                         </button>
                       )
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setWorkbenchTarget({ row, focusTagging: true })
-                        }
-                        className="cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
-                      >
-                        🏷️ {lib.quickTagPoolBtn}
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setWorkbenchTarget({ row, focusTagging: true })
+                          }
+                          className="cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
+                        >
+                          🏷️ {lib.quickTagPoolBtn}
+                        </button>
+                        {isCloudAutoAnalysisConfigured() && (
+                          <button
+                            type="button"
+                            disabled={busy || isAnalyzing || isQueued}
+                            title={lib.autoAnalyzeRetryBtn}
+                            onClick={() => handleOneClickAutoAnalyze(row)}
+                            className="cursor-pointer rounded-lg border border-stone-200 bg-white px-2 py-1.5 text-xs font-bold text-stone-600 hover:bg-stone-100 disabled:opacity-40"
+                          >
+                            {isAnalyzing ? '⏳' : '↻'}
+                          </button>
+                        )}
+                      </div>
                     )}
 
                     {/* Add/Remove to Class Prep Tray (teacher picks target class in modal; 0 SGF reads when class closed) */}
@@ -2031,6 +2044,12 @@ export function StudentSgfLibraryPage() {
           initialHiddenMoves={
             analyses.get(workbenchTarget.row.analysisId)?.hiddenMoveNumbers ??
             []
+          }
+          blackWinrates={
+            analyses.get(workbenchTarget.row.analysisId)?.blackWinrates
+          }
+          blackScoreLeads={
+            analyses.get(workbenchTarget.row.analysisId)?.blackScoreLeads
           }
           actorUid={profile.uid}
           initialFocusTagging={workbenchTarget.focusTagging}

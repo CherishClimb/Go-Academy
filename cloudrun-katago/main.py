@@ -146,7 +146,7 @@ def analyze_endpoint(
     )
 
     try:
-        moments = analyze_sgf_game(
+        analysis_out = analyze_sgf_game(
             engine,
             analysis_id=payload.analysisId,
             sgf_text=payload.sgf,
@@ -155,11 +155,14 @@ def analyze_endpoint(
             fast_visits=40,
             deep_visits=400,
         )
+        moments = analysis_out["moments"]
         doc_ref.set(
             {
                 "gameId": payload.analysisId,
                 "classId": payload.classId,
                 "moments": moments,
+                "blackWinrates": analysis_out["blackWinrates"],
+                "blackScoreLeads": analysis_out["blackScoreLeads"],
                 "hiddenMoveNumbers": existing_hidden,
                 "status": "ready",
                 "errorMessage": None,
