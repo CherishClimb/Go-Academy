@@ -10,6 +10,8 @@ import {
   DojoPuzzleChallenger,
   type DojoChallengeItem,
 } from '../components/DojoPuzzleChallenger';
+import { LivePositionCheckBar } from '../components/LivePositionCheckBar';
+import { ProgressionStatsCard } from '../components/ProgressionStatsCard';
 import { WinrateChart } from '../components/WinrateChart';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
@@ -25,10 +27,14 @@ import {
   type ClassroomTrialMove,
 } from '../services/classroomService';
 import {
+  decodeOwnershipMap,
   listMergedGameAnalyses,
+  parseGtpPoint,
+  parsePvToGameMoves,
   type GameAnalysisDoc,
   type GameKeyMoment,
 } from '../services/gameAnalysisService';
+import type { LivePositionCheckResult } from '../services/positionCheckService';
 import { listLectures, type LectureDoc } from '../services/lectureService';
 import {
   listOriginalGames,
@@ -47,7 +53,14 @@ import {
   subscribeToStudentProgress,
   type AcademyProgressDoc,
 } from '../services/progressService';
-import type { StoneColor } from '../types/curriculum';
+import type { MistakeCategory, StoneColor } from '../types/curriculum';
+
+const MISTAKE_TYPE_BADGE: Record<MistakeCategory, string> = {
+  local_fight: '⚔️局部',
+  direction: '🧭方向',
+  life_death: '💀死活',
+  endgame: '🧮官子',
+};
 
 type DojoTab = 'study' | 'challenge' | 'vault';
 
@@ -188,6 +201,8 @@ function pickRandomDistinct<T>(items: readonly T[], count: number): T[] {
 function extractMainLineMoves(sgfText: string): {
   boardSize: number;
   handicap: number;
+  komi: number;
+  ruleset: 'chinese' | 'japanese';
   moves: GameMove[];
 } {
   const parsed = parseSgf(sgfText);
@@ -203,9 +218,32 @@ function extractMainLineMoves(sgfText: string): {
     if (nextNode.move) moves.push(nextNode.move);
     cursor = nextNode;
   }
+  const ruMatch = sgfText.match(/RU\[([^\]]+)\]/i);
+  const ruRaw = (ruMatch?.[1] ?? '').toLowerCase();
+  const ruleset: 'chinese' | 'japanese' =
+    ruRaw.includes('jap') || ruRaw.includes('kor')
+      ? 'japanese'
+      : ruRaw.includes('chin')
+        ? 'chinese'
+        : metadata.komi === 6.5
+          ? 'japanese'
+          : 'chinese';
+  let komi = Number.isFinite(metadata.komi)
+    ? metadata.komi
+    : metadata.handicap >= 2
+      ? 0.5
+      : ruleset === 'japanese'
+        ? 6.5
+        : 7.5;
+  // Normalize Fox Weiqi KM[375] / KM[650] / KM[750]
+  if (Math.abs(komi) > 50) {
+    komi = Math.abs(komi - 375) < 1 ? 7.5 : komi / 100;
+  }
   return {
     boardSize: metadata.boardSize,
     handicap: metadata.handicap,
+    komi,
+    ruleset,
     moves,
   };
 }
@@ -312,6 +350,18 @@ export function TeacherDojoPage() {
   const [activeBranch, setActiveBranch] = useState<ActiveStudyBranch | null>(
     null
   );
+  const [customBranch, setCustomBranch] = useState<{
+    label: string;
+    boardSize: number;
+    baseStones: BoardStone[];
+    baseToPlay: StoneColor;
+    moves: GameMove[];
+    step: number;
+  } | null>(null);
+  const [showHeatmap, setShowHeatmap] = useState(false);
+  const [showMoveHint, setShowMoveHint] = useState(true);
+  const [liveCheckResult, setLiveCheckResult] =
+    useState<LivePositionCheckResult | null>(null);
   const [trialMoves, setTrialMoves] = useState<ClassroomTrialMove[]>([]);
   const [stoneMode, setStoneMode] = useState<'auto' | 'B' | 'W'>('auto');
 
@@ -558,14 +608,34 @@ export function TeacherDojoPage() {
 
   const activeStudyParsed = useMemo(() => {
     if (!activeStudyGame?.sgf) {
-      return { boardSize: 19, handicap: 0, moves: [] as GameMove[] };
+      return {
+        boardSize: 19,
+        handicap: 0,
+        komi: 7.5,
+        ruleset: 'chinese' as const,
+        moves: [] as GameMove[],
+      };
     }
     try {
       return extractMainLineMoves(activeStudyGame.sgf);
     } catch {
-      return { boardSize: 19, handicap: 0, moves: [] as GameMove[] };
+      return {
+        boardSize: 19,
+        handicap: 0,
+        komi: 7.5,
+        ruleset: 'chinese' as const,
+        moves: [] as GameMove[],
+      };
     }
   }, [activeStudyGame]);
+
+  const allLibraryTeacherGames = useMemo(
+    () =>
+      Array.from(origGamesByKey.values()).filter(
+        (g) => g.category === 'teacher'
+      ),
+    [origGamesByKey]
+  );
 
   const activeStudyAnalysis = useMemo<GameAnalysisDoc | null>(() => {
     if (!activeStudyGame) return null;
@@ -580,6 +650,8 @@ export function TeacherDojoPage() {
   // Reset board cursor when switching today's study game
   useEffect(() => {
     setActiveBranch(null);
+    setCustomBranch(null);
+    setLiveCheckResult(null);
     setTrialMoves([]);
     setStudyMoveIdx(0);
   }, [activeStudyGame?.gameKey]);
@@ -612,6 +684,21 @@ export function TeacherDojoPage() {
   ]);
 
   const studyBaseBoard = useMemo(() => {
+    if (customBranch) {
+      const snap = replayVariationToStep(
+        customBranch.boardSize,
+        customBranch.baseStones,
+        customBranch.baseToPlay,
+        customBranch.moves,
+        customBranch.step
+      );
+      return {
+        boardSize: customBranch.boardSize,
+        stones: snap.stones,
+        lastMove: snap.lastMove,
+        toPlay: snap.toPlay,
+      };
+    }
     if (activeBranch) {
       const m = activeBranch.moment;
       const snap = replayVariationToStep(
@@ -658,7 +745,7 @@ export function TeacherDojoPage() {
       lastMove,
       toPlay,
     };
-  }, [activeBranch, activeStudyParsed, studyMoveIdx]);
+  }, [customBranch, activeBranch, activeStudyParsed, studyMoveIdx]);
 
   const studyRenderedBoard = useMemo(() => {
     if (trialMoves.length === 0) {
@@ -682,15 +769,84 @@ export function TeacherDojoPage() {
     return studyBaseBoard.toPlay;
   }, [stoneMode, trialMoves, studyBaseBoard.toPlay]);
 
+  // Pass-1 next-move Top-1 hint + 8-move PV for ANY move on pro/teacher games (0 extra GPU compute!)
+  const nextMovePass1Pv = useMemo(() => {
+    if (activeBranch || customBranch || trialMoves.length > 0) return null;
+    const pvStr = activeStudyAnalysis?.moveBestPvs?.[studyMoveIdx];
+    if (!pvStr) return null;
+    const moves = parsePvToGameMoves(
+      pvStr,
+      studyBaseBoard.toPlay,
+      studyBaseBoard.boardSize
+    );
+    if (moves.length === 0) return null;
+    const firstGtp = pvStr.split(',')[0]?.trim() || '';
+    const pt = parseGtpPoint(firstGtp, studyBaseBoard.boardSize);
+    return { gtp: firstGtp, point: pt, moves };
+  }, [
+    activeBranch,
+    customBranch,
+    trialMoves.length,
+    activeStudyAnalysis?.moveBestPvs,
+    studyMoveIdx,
+    studyBaseBoard.toPlay,
+    studyBaseBoard.boardSize,
+  ]);
+
+  // Score loss of the move just played (#studyMoveIdx) from Pass-1 blackScoreLeads
+  const lastMoveScoreLoss = useMemo<number | null>(() => {
+    if (studyMoveIdx < 1 || !activeStudyAnalysis?.blackScoreLeads) return null;
+    const leads = activeStudyAnalysis.blackScoreLeads;
+    if (studyMoveIdx >= leads.length) return null;
+    const mv = activeStudyParsed.moves[studyMoveIdx - 1];
+    if (!mv || mv.type === 'pass') return null;
+    const prev = leads[studyMoveIdx - 1];
+    const curr = leads[studyMoveIdx];
+    const loss = mv.color === 'B' ? prev - curr : curr - prev;
+    return loss > 0.05 ? Math.round(loss * 10) / 10 : 0;
+  }, [studyMoveIdx, activeStudyAnalysis?.blackScoreLeads, activeStudyParsed.moves]);
+
+  // Ownership heatmap: live What-If result takes priority, else current key moment's Pass-2 heatmap
+  const studyOwnershipGrid = useMemo(() => {
+    if (!showHeatmap) return null;
+    const encoded =
+      liveCheckResult?.ownershipMap ??
+      currentStudyMoment?.puzzle.ownershipMap ??
+      null;
+    return decodeOwnershipMap(encoded, studyBaseBoard.boardSize);
+  }, [
+    showHeatmap,
+    liveCheckResult?.ownershipMap,
+    currentStudyMoment?.puzzle.ownershipMap,
+    studyBaseBoard.boardSize,
+  ]);
+
+  const hasHeatmapData = Boolean(
+    liveCheckResult?.ownershipMap || currentStudyMoment?.puzzle.ownershipMap
+  );
+
+  // Full move history up to current board (mainline + free-play trial moves) for Live What-If Check
+  const studyCheckHistoryMoves = useMemo<GameMove[] | undefined>(() => {
+    if (activeBranch || customBranch) return undefined;
+    const base = activeStudyParsed.moves.slice(0, studyMoveIdx);
+    const extra: GameMove[] = trialMoves.map((tm) => ({
+      type: 'play',
+      color: tm.color,
+      x: tm.x,
+      y: tm.y,
+    }));
+    return [...base, ...extra];
+  }, [activeBranch, customBranch, activeStudyParsed.moves, studyMoveIdx, trialMoves]);
+
   const studyBranchMarkers = useMemo<BoardBranchMarker[]>(() => {
-    if (activeBranch || !currentStudyMoment) return [];
+    if (activeBranch || customBranch || !currentStudyMoment) return [];
     return studyBranches.map((b) => ({
       x: b.x,
       y: b.y,
       label: b.isPlayedMove ? '' : b.label,
       outcome: b.outcome,
     }));
-  }, [activeBranch, currentStudyMoment, studyBranches]);
+  }, [activeBranch, customBranch, currentStudyMoment, studyBranches]);
 
   const stepStudyMain = (nextIdx: number) => {
     const clamped = Math.max(
@@ -698,8 +854,25 @@ export function TeacherDojoPage() {
       Math.min(activeStudyParsed.moves.length, nextIdx)
     );
     setActiveBranch(null);
+    setCustomBranch(null);
+    setLiveCheckResult(null);
     setTrialMoves([]);
     setStudyMoveIdx(clamped);
+  };
+
+  const enterPass1HintBranch = () => {
+    if (!nextMovePass1Pv) return;
+    setActiveBranch(null);
+    setTrialMoves([]);
+    setCustomBranch({
+      label: `一选 ${nextMovePass1Pv.gtp}`,
+      boardSize: studyBaseBoard.boardSize,
+      baseStones: studyBaseBoard.stones,
+      baseToPlay: studyBaseBoard.toPlay,
+      moves: nextMovePass1Pv.moves,
+      step: Math.min(1, nextMovePass1Pv.moves.length),
+    });
+    playStoneClick();
   };
 
   const handleStudyBoardAction = (
@@ -709,14 +882,16 @@ export function TeacherDojoPage() {
   ) => {
     if (button === 'right') {
       setTrialMoves((prev) => prev.slice(0, -1));
+      setLiveCheckResult(null);
       return;
     }
-    if (!activeBranch && currentStudyMoment) {
+    if (!activeBranch && !customBranch && currentStudyMoment) {
       const hit = studyBranches.find(
         (b) => b.x === x && b.y === y && Boolean(b.label)
       );
       if (hit) {
         setTrialMoves([]);
+        setLiveCheckResult(null);
         setActiveBranch({
           moment: currentStudyMoment,
           label: hit.label,
@@ -728,7 +903,18 @@ export function TeacherDojoPage() {
         return;
       }
     }
+    if (
+      showMoveHint &&
+      !currentStudyMoment &&
+      nextMovePass1Pv?.point &&
+      nextMovePass1Pv.point.x === x &&
+      nextMovePass1Pv.point.y === y
+    ) {
+      enterPass1HintBranch();
+      return;
+    }
     if (studyRenderedBoard.stones.some((s) => s.x === x && s.y === y)) return;
+    setLiveCheckResult(null);
     setTrialMoves((prev) => [
       ...prev,
       {
@@ -1050,6 +1236,14 @@ export function TeacherDojoPage() {
         </div>
       )}
 
+      {/* 5D -> 6D Opponent-Aware Progression & Stage Accuracy Card (ALL Teacher Games across library!) */}
+      {!loading && (
+        <ProgressionStatsCard
+          teacherGames={allLibraryTeacherGames}
+          analyses={analyses}
+        />
+      )}
+
       {/* 3-Stage Navigation Tabs */}
       <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-stone-200 bg-white p-2 shadow-xs">
         <button
@@ -1185,7 +1379,65 @@ export function TeacherDojoPage() {
                 <div className="flex flex-col gap-2 rounded-2xl border border-stone-200 bg-white p-3 shadow-xs">
                   {/* Stepper / Variation Bar */}
                   <div className="rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
-                    {activeBranch ? (
+                    {customBranch ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded-full bg-sky-600 px-2 py-0.5 text-[11px] font-extrabold text-white">
+                          ★ {customBranch.label}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCustomBranch((b) =>
+                              b ? { ...b, step: Math.max(0, b.step - 1) } : null
+                            )
+                          }
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-bold"
+                        >
+                          ◀
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={customBranch.moves.length}
+                          value={customBranch.step}
+                          onChange={(e) =>
+                            setCustomBranch((b) =>
+                              b ? { ...b, step: Number(e.target.value) } : null
+                            )
+                          }
+                          className="min-w-[80px] flex-1 accent-sky-600"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCustomBranch((b) =>
+                              b
+                                ? {
+                                    ...b,
+                                    step: Math.min(b.moves.length, b.step + 1),
+                                  }
+                                : null
+                            )
+                          }
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-bold"
+                        >
+                          ▶
+                        </button>
+                        <span className="font-mono text-xs font-semibold text-stone-600">
+                          {customBranch.step}/{customBranch.moves.length}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCustomBranch(null);
+                            setTrialMoves([]);
+                          }}
+                          className="ml-auto cursor-pointer rounded-md bg-stone-900 px-2.5 py-0.5 text-xs font-bold text-white"
+                        >
+                          ↩ {ls.replay.returnToMainShort}
+                        </button>
+                      </div>
+                    ) : activeBranch ? (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
                           className={`rounded-full px-2 py-0.5 text-[11px] font-extrabold text-white ${
@@ -1322,6 +1574,12 @@ export function TeacherDojoPage() {
                       stones={studyRenderedBoard.stones}
                       lastMove={studyRenderedBoard.lastMove}
                       branchMarkers={studyBranchMarkers}
+                      ownershipMap={studyOwnershipGrid}
+                      bestHintPoint={
+                        showMoveHint && !currentStudyMoment
+                          ? nextMovePass1Pv?.point ?? null
+                          : null
+                      }
                       interactive
                       activeTool="play"
                       playColor={effectiveStudyColor}
@@ -1330,7 +1588,61 @@ export function TeacherDojoPage() {
                     />
                   </div>
 
-                  {/* Free-play Stone Controls */}
+                  {/* Per-Move Pass-1 Best Move + 8-Move Branch Strip (any move on pro/teacher games!) */}
+                  {!activeBranch && !customBranch && (nextMovePass1Pv || lastMoveScoreLoss !== null) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200/80 bg-sky-50/40 px-2.5 py-1.5 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {lastMoveScoreLoss !== null && studyMoveIdx > 0 && (
+                          <span
+                            className={`font-bold ${
+                              lastMoveScoreLoss >= 2.0
+                                ? 'text-rose-700'
+                                : 'text-stone-700'
+                            }`}
+                          >
+                            刚落 #{studyMoveIdx}：
+                            {lastMoveScoreLoss > 0
+                              ? `亏 ${lastMoveScoreLoss.toFixed(1)}目`
+                              : '无亏目 ✓'}
+                          </span>
+                        )}
+                        {nextMovePass1Pv && (
+                          <span className="font-semibold text-sky-900">
+                            ★ #{studyMoveIdx + 1} 一选 (40v)：
+                            <strong className="font-mono">
+                              {nextMovePass1Pv.gtp}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {nextMovePass1Pv && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setShowMoveHint((v) => !v)}
+                              className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                showMoveHint
+                                  ? 'bg-sky-600 text-white'
+                                  : 'border border-sky-300 bg-white text-sky-800'
+                              }`}
+                            >
+                              {showMoveHint ? '★ 盘面提示开' : '★ 盘面提示关'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={enterPass1HintBranch}
+                              className="cursor-pointer rounded-md bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white hover:bg-emerald-700"
+                            >
+                              ▶ 摆此手推荐分支 ({nextMovePass1Pv.moves.length}步)
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Free-play Stone Controls + Ownership Heatmap Toggle */}
                   <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-100 pt-1.5">
                     {(['auto', 'B', 'W'] as const).map((m) => (
                       <button
@@ -1353,7 +1665,10 @@ export function TeacherDojoPage() {
                     <button
                       type="button"
                       disabled={trialMoves.length === 0}
-                      onClick={() => setTrialMoves((prev) => prev.slice(0, -1))}
+                      onClick={() => {
+                        setTrialMoves((prev) => prev.slice(0, -1));
+                        setLiveCheckResult(null);
+                      }}
                       className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-0.5 text-xs font-semibold disabled:opacity-40"
                     >
                       ↩ {ls.undoMove}
@@ -1361,12 +1676,63 @@ export function TeacherDojoPage() {
                     <button
                       type="button"
                       disabled={trialMoves.length === 0}
-                      onClick={() => setTrialMoves([])}
+                      onClick={() => {
+                        setTrialMoves([]);
+                        setLiveCheckResult(null);
+                      }}
                       className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-bold text-amber-900 disabled:opacity-40"
                     >
                       ↺ {ls.resetBoardBtn}
                     </button>
+                    {hasHeatmapData && (
+                      <button
+                        type="button"
+                        onClick={() => setShowHeatmap((v) => !v)}
+                        className={`ml-auto cursor-pointer rounded-md px-2.5 py-0.5 text-xs font-bold transition ${
+                          showHeatmap
+                            ? 'bg-indigo-600 text-white shadow-2xs'
+                            : 'border border-indigo-200 bg-indigo-50 text-indigo-900 hover:bg-indigo-100'
+                        }`}
+                      >
+                        🗺️ {showHeatmap ? '关闭厚薄归属图' : '厚薄归属图'}
+                      </button>
+                    )}
                   </div>
+
+                  {/* Interactive Live What-If Position Check (0 Firestore writes!) */}
+                  <LivePositionCheckBar
+                    boardSize={studyBaseBoard.boardSize as BoardSize}
+                    stones={studyRenderedBoard.stones}
+                    toPlay={effectiveStudyColor}
+                    ruleset={activeStudyParsed.ruleset}
+                    komi={activeStudyParsed.komi}
+                    handicap={activeStudyParsed.handicap}
+                    moves={studyCheckHistoryMoves}
+                    result={liveCheckResult}
+                    onResult={(res) => {
+                      setLiveCheckResult(res);
+                      if (res?.ownershipMap) setShowHeatmap(true);
+                    }}
+                    onPlayBranch={(mv) => {
+                      const pvMoves = parsePvToGameMoves(
+                        mv.pv,
+                        effectiveStudyColor,
+                        studyBaseBoard.boardSize
+                      );
+                      if (pvMoves.length === 0) return;
+                      setActiveBranch(null);
+                      setCustomBranch({
+                        label: `即时验证 ${mv.gtp}`,
+                        boardSize: studyBaseBoard.boardSize,
+                        baseStones: studyRenderedBoard.stones,
+                        baseToPlay: effectiveStudyColor,
+                        moves: pvMoves,
+                        step: Math.min(1, pvMoves.length),
+                      });
+                      setTrialMoves([]);
+                      playStoneClick();
+                    }}
+                  />
 
                   {/* Interactive Full-Game Winrate & Score Curve (Click any move to jump!) */}
                   {activeStudyAnalysis?.blackWinrates &&
@@ -1379,6 +1745,28 @@ export function TeacherDojoPage() {
                         onSelectMove={stepStudyMain}
                       />
                     )}
+
+                  {/* Single-Game Black vs White Capped Accuracy Summary */}
+                  {activeStudyAnalysis?.gameStats && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-stone-200 bg-stone-50 px-3 py-1.5 text-[11px] text-stone-700">
+                      <span>
+                        ● 黑方均损{' '}
+                        <strong className="font-mono text-stone-900">
+                          {activeStudyAnalysis.gameStats.black.avgCappedLoss.toFixed(2)}
+                        </strong>
+                        目/手 · 一选 {activeStudyAnalysis.gameStats.black.top1Pct}% · 大勺{' '}
+                        {activeStudyAnalysis.gameStats.black.blunders}
+                      </span>
+                      <span>
+                        ○ 白方均损{' '}
+                        <strong className="font-mono text-stone-900">
+                          {activeStudyAnalysis.gameStats.white.avgCappedLoss.toFixed(2)}
+                        </strong>
+                        目/手 · 一选 {activeStudyAnalysis.gameStats.white.top1Pct}% · 大勺{' '}
+                        {activeStudyAnalysis.gameStats.white.blunders}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {/* RIGHT: Key Moments List + Mark Studied -> Launch Challenge! */}
@@ -1437,6 +1825,9 @@ export function TeacherDojoPage() {
                             {m.kind === 'brilliant'
                               ? ls.replay.brilliantLabel
                               : ls.replay.mistakeLabel}
+                            {m.kind === 'mistake' && m.puzzle.mistakeType
+                              ? ` ${MISTAKE_TYPE_BADGE[m.puzzle.mistakeType]}`
+                              : ''}
                           </button>
                         ))}
                       </div>

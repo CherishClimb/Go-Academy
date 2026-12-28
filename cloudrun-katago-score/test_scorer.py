@@ -1,6 +1,8 @@
 import unittest
 
 from scorer import (
+    can_replay_clean_moves,
+    deduplicate_initial_stones,
     extract_dead_stones_from_ownership,
     get_handicap_stones,
     reshape_ownership,
@@ -47,6 +49,32 @@ class ScorerHelpersTest(unittest.TestCase):
         self.assertEqual(grid, [[0.1, -0.2], [0.3, -0.4]])
         with self.assertRaises(ValueError):
             reshape_ownership([0.1, 0.2], 2)
+
+    def test_can_replay_clean_moves_and_deduplicate_stones(self):
+        # Clean alternating B -> W -> next B
+        clean = [
+            {"color": "B", "x": 3, "y": 3, "isPass": False},
+            {"color": "W", "x": 15, "y": 15, "isPass": False},
+        ]
+        self.assertTrue(can_replay_clean_moves(clean, "B", 19, handicap=0))
+        # Wrong to_play (teacher manually switched stoneMode to W) -> must return False so stones fallback is used!
+        self.assertFalse(can_replay_clean_moves(clean, "W", 19, handicap=0))
+        # Consecutive same-color stones -> False
+        same_color = [
+            {"color": "B", "x": 3, "y": 3, "isPass": False},
+            {"color": "B", "x": 4, "y": 4, "isPass": False},
+        ]
+        self.assertFalse(can_replay_clean_moves(same_color, "W", 19, handicap=0))
+        # Deduplication & bounds
+        dedup = deduplicate_initial_stones(
+            [
+                {"x": 3, "y": 3, "color": "B"},
+                {"x": 3, "y": 3, "color": "W"},
+                {"x": 9, "y": 9, "color": "B"},
+            ],
+            board_size=9,
+        )
+        self.assertEqual(dedup, [["B", "D6"]])
 
 
 if __name__ == "__main__":

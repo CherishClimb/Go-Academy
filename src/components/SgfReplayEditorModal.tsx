@@ -7,6 +7,7 @@ import {
   type BoardPoint,
   type BoardStone,
 } from './AuthorGoBoard';
+import { LivePositionCheckBar } from './LivePositionCheckBar';
 import { WinrateChart } from './WinrateChart';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
@@ -32,14 +33,19 @@ import {
   type ClassroomTrialMove,
 } from '../services/classroomService';
 import {
+  decodeOwnershipMap,
   getMergedGameAnalysis,
   hideReplayKeyMoment,
+  parseGtpPoint,
+  parsePvToGameMoves,
   restoreHiddenReplayMoments,
   saveGameAnalysis,
   updateGameMomentMeta,
+  type GameAccuracyStats,
   type GameKeyMoment,
   type KeyMomentKind,
 } from '../services/gameAnalysisService';
+import type { LivePositionCheckResult } from '../services/positionCheckService';
 import { savePuzzleToPool } from '../services/poolService';
 import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum';
 import type {
@@ -80,6 +86,8 @@ interface MomentTagDraft {
 function extractMainLineMoves(sgfText: string): {
   boardSize: number;
   handicap: number;
+  komi: number;
+  ruleset: 'chinese' | 'japanese';
   moves: GameMove[];
 } {
   const parsed = parseSgf(sgfText);
@@ -95,9 +103,31 @@ function extractMainLineMoves(sgfText: string): {
     if (nextNode.move) moves.push(nextNode.move);
     cursor = nextNode;
   }
+  const ruMatch = sgfText.match(/RU\[([^\]]+)\]/i);
+  const ruRaw = (ruMatch?.[1] ?? '').toLowerCase();
+  const ruleset: 'chinese' | 'japanese' =
+    ruRaw.includes('jap') || ruRaw.includes('kor')
+      ? 'japanese'
+      : ruRaw.includes('chin')
+        ? 'chinese'
+        : metadata.komi === 6.5
+          ? 'japanese'
+          : 'chinese';
+  let komi = Number.isFinite(metadata.komi)
+    ? metadata.komi
+    : metadata.handicap >= 2
+      ? 0.5
+      : ruleset === 'japanese'
+        ? 6.5
+        : 7.5;
+  if (Math.abs(komi) > 50) {
+    komi = Math.abs(komi - 375) < 1 ? 7.5 : komi / 100;
+  }
   return {
     boardSize: metadata.boardSize,
     handicap: metadata.handicap,
+    komi,
+    ruleset,
     moves,
   };
 }
@@ -222,6 +252,8 @@ export interface SgfReplayEditorModalProps {
   initialHiddenMoves: readonly number[];
   blackWinrates?: readonly number[];
   blackScoreLeads?: readonly number[];
+  gameStats?: GameAccuracyStats;
+  moveBestPvs?: readonly string[];
   actorUid: string;
   /** Optional: focus right away on the first unsaved moment (when opened via "Tag to Pool"). */
   initialFocusTagging?: boolean;
@@ -241,6 +273,8 @@ export function SgfReplayEditorModal({
   initialHiddenMoves,
   blackWinrates,
   blackScoreLeads,
+  gameStats,
+  moveBestPvs,
   actorUid,
   initialFocusTagging = false,
   onChanged,
@@ -257,7 +291,13 @@ export function SgfReplayEditorModal({
     try {
       return extractMainLineMoves(sgf);
     } catch {
-      return { boardSize: 19, handicap: 0, moves: [] as GameMove[] };
+      return {
+        boardSize: 19,
+        handicap: 0,
+        komi: 7.5,
+        ruleset: 'chinese' as const,
+        moves: [] as GameMove[],
+      };
     }
   }, [sgf]);
 
@@ -285,8 +325,21 @@ export function SgfReplayEditorModal({
   const [activeBranch, setActiveBranch] = useState<ActiveBranchState | null>(
     null
   );
+  const [customBranch, setCustomBranch] = useState<{
+    label: string;
+    boardSize: number;
+    baseStones: BoardStone[];
+    baseToPlay: StoneColor;
+    moves: GameMove[];
+    step: number;
+  } | null>(null);
+  const [showHeatmap, setShowHeatmap] = useState(false);
+  const [showMoveHint, setShowMoveHint] = useState(true);
+  const [liveCheckResult, setLiveCheckResult] =
+    useState<LivePositionCheckResult | null>(null);
   const [trialMoves, setTrialMoves] = useState<ClassroomTrialMove[]>([]);
   const [stoneMode, setStoneMode] = useState<'auto' | 'B' | 'W'>('auto');
+  const isProOrTeacher = category === 'pro' || category === 'teacher';
 
   const [draftsByMove, setDraftsByMove] = useState<
     Record<number, MomentTagDraft>
@@ -380,6 +433,21 @@ export function SgfReplayEditorModal({
 
   // Left Board: Main Game OR Active Variation Branch
   const baseBoard = useMemo(() => {
+    if (customBranch) {
+      const snap = replayVariationToStep(
+        customBranch.boardSize,
+        customBranch.baseStones,
+        customBranch.baseToPlay,
+        customBranch.moves,
+        customBranch.step
+      );
+      return {
+        boardSize: customBranch.boardSize,
+        stones: snap.stones,
+        lastMove: snap.lastMove,
+        toPlay: snap.toPlay,
+      };
+    }
     if (activeBranch) {
       const m = activeBranch.moment;
       const snap = replayVariationToStep(
@@ -426,7 +494,7 @@ export function SgfReplayEditorModal({
       lastMove,
       toPlay,
     };
-  }, [activeBranch, parsedGame, moveIndex]);
+  }, [customBranch, activeBranch, parsedGame, moveIndex]);
 
   const renderedBoard = useMemo(() => {
     if (trialMoves.length === 0) {
@@ -497,10 +565,79 @@ export function SgfReplayEditorModal({
     return out;
   }, [activeBranch, currentMoment, currentBranches]);
 
+  const nextMovePass1Pv = useMemo(() => {
+    if (!isProOrTeacher || activeBranch || customBranch || trialMoves.length > 0) {
+      return null;
+    }
+    const pvStr = moveBestPvs?.[moveIndex];
+    if (!pvStr) return null;
+    const moves = parsePvToGameMoves(pvStr, baseBoard.toPlay, baseBoard.boardSize);
+    if (moves.length === 0) return null;
+    const gtp = pvStr.split(',')[0]?.trim() || '';
+    return { gtp, point: parseGtpPoint(gtp, baseBoard.boardSize), moves };
+  }, [
+    isProOrTeacher,
+    activeBranch,
+    customBranch,
+    trialMoves.length,
+    moveBestPvs,
+    moveIndex,
+    baseBoard.toPlay,
+    baseBoard.boardSize,
+  ]);
+
+  const editorOwnershipGrid = useMemo(() => {
+    if (!isProOrTeacher || !showHeatmap) return null;
+    const encoded =
+      liveCheckResult?.ownershipMap ??
+      currentMoment?.puzzle.ownershipMap ??
+      null;
+    return decodeOwnershipMap(encoded, baseBoard.boardSize);
+  }, [
+    isProOrTeacher,
+    showHeatmap,
+    liveCheckResult?.ownershipMap,
+    currentMoment?.puzzle.ownershipMap,
+    baseBoard.boardSize,
+  ]);
+
+  const hasEditorHeatmap =
+    isProOrTeacher &&
+    Boolean(liveCheckResult?.ownershipMap || currentMoment?.puzzle.ownershipMap);
+
+  const editorCheckMoves = useMemo<GameMove[] | undefined>(() => {
+    if (activeBranch || customBranch) return undefined;
+    const base = parsedGame.moves.slice(0, moveIndex);
+    const extra: GameMove[] = trialMoves.map((tm) => ({
+      type: 'play',
+      color: tm.color,
+      x: tm.x,
+      y: tm.y,
+    }));
+    return [...base, ...extra];
+  }, [activeBranch, customBranch, parsedGame.moves, moveIndex, trialMoves]);
+
+  const enterEditorPass1Branch = useCallback(() => {
+    if (!nextMovePass1Pv) return;
+    setActiveBranch(null);
+    setTrialMoves([]);
+    setCustomBranch({
+      label: `一选 ${nextMovePass1Pv.gtp}`,
+      boardSize: baseBoard.boardSize,
+      baseStones: baseBoard.stones,
+      baseToPlay: baseBoard.toPlay,
+      moves: nextMovePass1Pv.moves,
+      step: Math.min(1, nextMovePass1Pv.moves.length),
+    });
+    playStoneClick();
+  }, [nextMovePass1Pv, baseBoard]);
+
   const stepMainLine = useCallback(
     (nextIdx: number, syncRef = false) => {
       const clamped = Math.max(0, Math.min(parsedGame.moves.length, nextIdx));
       setActiveBranch(null);
+      setCustomBranch(null);
+      setLiveCheckResult(null);
       setTrialMoves([]);
       setMoveIndex(clamped);
       if (syncRef) {
@@ -520,6 +657,8 @@ export function SgfReplayEditorModal({
 
   const enterBranch = useCallback(
     (moment: GameKeyMoment, branch: MomentBranchOption) => {
+      setCustomBranch(null);
+      setLiveCheckResult(null);
       setTrialMoves([]);
       setActiveBranch({
         moment,
@@ -535,6 +674,7 @@ export function SgfReplayEditorModal({
 
   const stepBranch = useCallback((nextStep: number) => {
     setTrialMoves([]);
+    setLiveCheckResult(null);
     setActiveBranch((prev) => {
       if (!prev) return null;
       const clamped = Math.max(0, Math.min(prev.moves.length, nextStep));
@@ -546,9 +686,10 @@ export function SgfReplayEditorModal({
     (x: number, y: number, button: 'left' | 'right') => {
       if (button === 'right') {
         setTrialMoves((prev) => prev.slice(0, -1));
+        setLiveCheckResult(null);
         return;
       }
-      if (!activeBranch && currentMoment) {
+      if (!activeBranch && !customBranch && currentMoment) {
         const hit = currentBranches.find(
           (b) => b.x === x && b.y === y && Boolean(b.label)
         );
@@ -557,9 +698,20 @@ export function SgfReplayEditorModal({
           return;
         }
       }
+      if (
+        showMoveHint &&
+        !currentMoment &&
+        nextMovePass1Pv?.point &&
+        nextMovePass1Pv.point.x === x &&
+        nextMovePass1Pv.point.y === y
+      ) {
+        enterEditorPass1Branch();
+        return;
+      }
       if (renderedBoard.stones.some((s) => s.x === x && s.y === y)) {
         return;
       }
+      setLiveCheckResult(null);
       setTrialMoves((prev) => [
         ...prev,
         {
@@ -574,40 +726,61 @@ export function SgfReplayEditorModal({
     },
     [
       activeBranch,
+      customBranch,
       currentMoment,
       currentBranches,
       enterBranch,
+      showMoveHint,
+      nextMovePass1Pv,
+      enterEditorPass1Branch,
       renderedBoard.stones,
       effectivePlayColor,
       actorUid,
     ]
   );
 
-  // Keyboard navigation (← / → steps active branch or main line; Esc exits branch)
+  // Keyboard navigation (← / → steps active/custom branch or main line; Esc exits branch first)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'Escape') {
-        if (activeBranch) {
+        if (customBranch) {
+          setCustomBranch(null);
+          setTrialMoves([]);
+          setLiveCheckResult(null);
+        } else if (activeBranch) {
           setActiveBranch(null);
           setTrialMoves([]);
+          setLiveCheckResult(null);
         } else {
           onClose();
         }
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        if (activeBranch) stepBranch(activeBranch.step - 1);
-        else stepMainLine(moveIndex - 1);
+        if (customBranch) {
+          setCustomBranch((b) => (b ? { ...b, step: Math.max(0, b.step - 1) } : null));
+        } else if (activeBranch) {
+          stepBranch(activeBranch.step - 1);
+        } else {
+          stepMainLine(moveIndex - 1);
+        }
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        if (activeBranch) stepBranch(activeBranch.step + 1);
-        else stepMainLine(moveIndex + 1);
+        if (customBranch) {
+          setCustomBranch((b) =>
+            b ? { ...b, step: Math.min(b.moves.length, b.step + 1) } : null
+          );
+        } else if (activeBranch) {
+          stepBranch(activeBranch.step + 1);
+        } else {
+          stepMainLine(moveIndex + 1);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeBranch, moveIndex, onClose, stepBranch, stepMainLine]);
+  }, [activeBranch, customBranch, moveIndex, onClose, stepBranch, stepMainLine]);
 
   // Per-moment tag updater
   const patchCurrentDraft = (
@@ -1162,7 +1335,65 @@ export function SgfReplayEditorModal({
           <div className="flex min-h-0 flex-col justify-between gap-1.5 rounded-xl border border-stone-200 bg-white p-2.5">
             {/* Compact Variation / Stepper Bar */}
             <div className="shrink-0 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
-              {activeBranch ? (
+              {customBranch ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded-full bg-sky-600 px-2 py-0.5 text-[11px] font-extrabold text-white">
+                    ★ {customBranch.label}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomBranch((b) =>
+                        b ? { ...b, step: Math.max(0, b.step - 1) } : null
+                      )
+                    }
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                  >
+                    ◀
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={customBranch.moves.length}
+                    value={customBranch.step}
+                    onChange={(e) =>
+                      setCustomBranch((b) =>
+                        b ? { ...b, step: Number(e.target.value) } : null
+                      )
+                    }
+                    className="min-w-[70px] flex-1 accent-sky-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomBranch((b) =>
+                        b
+                          ? {
+                              ...b,
+                              step: Math.min(b.moves.length, b.step + 1),
+                            }
+                          : null
+                      )
+                    }
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                  >
+                    ▶
+                  </button>
+                  <span className="font-mono text-[11px] font-semibold text-stone-600">
+                    {customBranch.step}/{customBranch.moves.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomBranch(null);
+                      setTrialMoves([]);
+                    }}
+                    className="ml-auto cursor-pointer rounded-md bg-stone-900 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-stone-800"
+                  >
+                    ↩ {ls.replay.returnToMainShort}
+                  </button>
+                </div>
+              ) : activeBranch ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span
                     className={`rounded-full px-2 py-0.5 text-[11px] font-extrabold text-white ${
@@ -1319,7 +1550,13 @@ export function SgfReplayEditorModal({
                   stones={renderedBoard.stones}
                   lastMove={renderedBoard.lastMove}
                   cropBounds={activeCropBounds}
-                  branchMarkers={boardBranchMarkers}
+                  branchMarkers={customBranch ? [] : boardBranchMarkers}
+                  ownershipMap={editorOwnershipGrid}
+                  bestHintPoint={
+                    showMoveHint && !currentMoment
+                      ? nextMovePass1Pv?.point ?? null
+                      : null
+                  }
                   interactive
                   activeTool="play"
                   playColor={effectivePlayColor}
@@ -1353,7 +1590,10 @@ export function SgfReplayEditorModal({
                 <button
                   type="button"
                   disabled={trialMoves.length === 0}
-                  onClick={() => setTrialMoves((prev) => prev.slice(0, -1))}
+                  onClick={() => {
+                    setTrialMoves((prev) => prev.slice(0, -1));
+                    setLiveCheckResult(null);
+                  }}
                   className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
                 >
                   ↩ {ls.undoMove}
@@ -1361,7 +1601,10 @@ export function SgfReplayEditorModal({
                 <button
                   type="button"
                   disabled={trialMoves.length === 0}
-                  onClick={() => setTrialMoves([])}
+                  onClick={() => {
+                    setTrialMoves([]);
+                    setLiveCheckResult(null);
+                  }}
                   className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
                 >
                   ↺ {ls.resetBoardBtn}
@@ -1378,6 +1621,41 @@ export function SgfReplayEditorModal({
                   >
                     {localZoom ? ls.fullBoardBtn : ls.localZoomBtn}
                   </button>
+                )}
+                {hasEditorHeatmap && (
+                  <button
+                    type="button"
+                    onClick={() => setShowHeatmap((v) => !v)}
+                    className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                      showHeatmap
+                        ? 'bg-indigo-600 text-white'
+                        : 'border border-indigo-200 bg-indigo-50 text-indigo-900 hover:bg-indigo-100'
+                    }`}
+                  >
+                    🗺️ {showHeatmap ? '关热力图' : '厚薄图'}
+                  </button>
+                )}
+                {isProOrTeacher && nextMovePass1Pv && !activeBranch && !customBranch && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowMoveHint((v) => !v)}
+                      className={`cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${
+                        showMoveHint
+                          ? 'bg-sky-600 text-white'
+                          : 'border border-sky-200 bg-white text-sky-800'
+                      }`}
+                    >
+                      ★ {nextMovePass1Pv.gtp}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={enterEditorPass1Branch}
+                      className="cursor-pointer rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-emerald-700"
+                    >
+                      ▶ 摆{nextMovePass1Pv.moves.length}步
+                    </button>
+                  </>
                 )}
               </div>
               {currentMoment &&
@@ -1505,8 +1783,70 @@ export function SgfReplayEditorModal({
             </div>
           )}
 
-          {/* COLUMN 3 (RIGHT): Independent Per-Puzzle Tagging & Classroom Curation Panel */}
+          {/* COLUMN 3 (RIGHT): Winrate + Live What-If + Independent Per-Puzzle Tagging Panel */}
           <aside className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-stone-200 bg-stone-50/90">
+            {/* Persistent Game-Level Winrate, Accuracy & Live What-If Check (visible on ANY move!) */}
+            {((blackWinrates && blackWinrates.length >= 2) || isProOrTeacher) && (
+              <div className="shrink-0 space-y-2 border-b border-stone-200 bg-white p-2.5">
+                {blackWinrates && blackWinrates.length >= 2 && (
+                  <WinrateChart
+                    blackWinrates={blackWinrates}
+                    blackScoreLeads={blackScoreLeads}
+                    currentMove={moveIndex}
+                    moments={moments}
+                    onSelectMove={(n) => stepMainLine(n, true)}
+                    compact
+                  />
+                )}
+                {isProOrTeacher && gameStats && (
+                  <div className="flex flex-wrap items-center justify-between gap-1 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[10px] font-semibold text-stone-700">
+                    <span>
+                      ● 黑均损 <strong className="font-mono">{gameStats.black.avgCappedLoss.toFixed(2)}</strong>目/手 (大勺{gameStats.black.blunders})
+                    </span>
+                    <span>
+                      ○ 白均损 <strong className="font-mono">{gameStats.white.avgCappedLoss.toFixed(2)}</strong>目/手 (大勺{gameStats.white.blunders})
+                    </span>
+                  </div>
+                )}
+                {isProOrTeacher && (
+                  <LivePositionCheckBar
+                    boardSize={baseBoard.boardSize as BoardSize}
+                    stones={renderedBoard.stones}
+                    toPlay={effectivePlayColor}
+                    ruleset={parsedGame.ruleset}
+                    komi={parsedGame.komi}
+                    handicap={parsedGame.handicap}
+                    moves={editorCheckMoves}
+                    result={liveCheckResult}
+                    onResult={(res) => {
+                      setLiveCheckResult(res);
+                      if (res?.ownershipMap) setShowHeatmap(true);
+                    }}
+                    onPlayBranch={(mv) => {
+                      const pvMoves = parsePvToGameMoves(
+                        mv.pv,
+                        effectivePlayColor,
+                        baseBoard.boardSize
+                      );
+                      if (pvMoves.length === 0) return;
+                      setActiveBranch(null);
+                      setLiveCheckResult(null);
+                      setCustomBranch({
+                        label: `即时验证 ${mv.gtp}`,
+                        boardSize: baseBoard.boardSize,
+                        baseStones: renderedBoard.stones,
+                        baseToPlay: effectivePlayColor,
+                        moves: pvMoves,
+                        step: Math.min(1, pvMoves.length),
+                      });
+                      setTrialMoves([]);
+                      playStoneClick();
+                    }}
+                  />
+                )}
+              </div>
+            )}
+
             {currentMoment && currentDraft ? (
               <>
                 <div className="flex-1 space-y-3 overflow-y-auto p-3">
@@ -1575,18 +1915,6 @@ export function SgfReplayEditorModal({
                       <span>{ed.includeThisInPoolLabel}</span>
                     </label>
                   </div>
-
-                  {/* 0. Compact Winrate Chart & Current Moment Winrate Delta (Teacher Only!) */}
-                  {blackWinrates && blackWinrates.length >= 2 && (
-                    <WinrateChart
-                      blackWinrates={blackWinrates}
-                      blackScoreLeads={blackScoreLeads}
-                      currentMove={moveIndex}
-                      moments={moments}
-                      onSelectMove={(n) => stepMainLine(n, true)}
-                      compact
-                    />
-                  )}
 
                   {/* 1. Per-Question Difficulty / Levels (Multi-Select) */}
                   <div className="space-y-1.5 rounded-xl border border-stone-200 bg-white p-2.5">

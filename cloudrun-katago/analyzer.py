@@ -95,6 +95,7 @@ class KataGoGpuEngine:
         game: dict[str, Any],
         analyze_turns: list[int],
         max_visits: int,
+        include_ownership: bool = False,
         timeout_sec: float = 180.0,
     ) -> dict[int, dict[str, Any]]:
         """Runs a single batched KataGo analysis query for `analyze_turns` (0-based)."""
@@ -126,6 +127,7 @@ class KataGoGpuEngine:
                 "analyzeTurns": analyze_turns,
                 "maxVisits": max_visits,
                 "includePolicy": False,
+                "includeOwnership": include_ownership,
                 "overrideSettings": {
                     "reportAnalysisWinratesAs": "BLACK",
                 },
@@ -162,10 +164,10 @@ class KataGoGpuEngine:
                     print(f"[katago-stdout] {line[:200]}", file=sys.stderr, flush=True)
                     continue
 
-                if "error" in resp:
-                    raise RuntimeError(f"KataGo error: {resp['error']}")
                 if resp.get("id") != qid:
                     continue
+                if "error" in resp:
+                    raise RuntimeError(f"KataGo error: {resp['error']}")
                 if resp.get("isDuringSearch"):
                     continue
                 turn_num = resp.get("turnNumber")
@@ -176,6 +178,143 @@ class KataGoGpuEngine:
 
             return results
 
+    def analyze_single_position(
+        self,
+        *,
+        board_size: int,
+        stones: list[dict[str, Any]],
+        to_play: str,
+        ruleset: str = "chinese",
+        komi: float = 7.5,
+        moves: list[dict[str, Any]] | None = None,
+        handicap: int = 0,
+        max_visits: int = 180,
+    ) -> dict[str, Any]:
+        """Stateless single-position deep check (0 Firestore writes) for interactive What-If study."""
+        visits = max(24, min(250, int(max_visits)))
+        t0 = time.monotonic()
+
+        use_moves = _can_replay_clean_moves(moves, to_play, board_size, handicap)
+        if use_moves:
+            assert moves is not None
+            initial_stones_gtp = [
+                ["B", xy_to_gtp(hx, hy, board_size)]
+                for hx, hy in _get_handicap_stones(board_size, handicap)
+            ]
+            moves_gtp = [
+                [
+                    "W" if mv.get("color") == "W" else "B",
+                    "pass"
+                    if (mv.get("isPass") or mv.get("type") == "pass")
+                    else xy_to_gtp(int(mv["x"]), int(mv["y"]), board_size),
+                ]
+                for mv in moves
+            ]
+            initial_player = moves_gtp[0][0]
+        else:
+            seen_pts: set[tuple[int, int]] = set()
+            initial_stones_gtp = []
+            for s in stones:
+                sx, sy = int(s["x"]), int(s["y"])
+                if sx < 0 or sy < 0 or sx >= board_size or sy >= board_size or (sx, sy) in seen_pts:
+                    continue
+                seen_pts.add((sx, sy))
+                initial_stones_gtp.append(
+                    ["W" if s.get("color") == "W" else "B", xy_to_gtp(sx, sy, board_size)]
+                )
+            moves_gtp = []
+            initial_player = to_play
+
+        with self._lock:
+            self._ensure_alive()
+            assert self.proc and self.proc.stdin and self.proc.stdout
+            self._qid += 1
+            qid = f"pos-{self._qid}"
+
+            req: dict[str, Any] = {
+                "id": qid,
+                "rules": "japanese" if ruleset == "japanese" else "chinese",
+                "komi": float(komi),
+                "boardXSize": board_size,
+                "boardYSize": board_size,
+                "initialPlayer": initial_player,
+                "initialStones": initial_stones_gtp,
+                "moves": moves_gtp,
+                "analyzeTurns": [len(moves_gtp)],
+                "maxVisits": visits,
+                "includePolicy": False,
+                "includeOwnership": True,
+                "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
+            }
+            self.proc.stdin.write(json.dumps(req) + "\n")
+            self.proc.stdin.flush()
+
+            deadline = time.monotonic() + 45.0
+            resp: dict[str, Any] | None = None
+            while True:
+                try:
+                    line = self._readline_with_timeout(deadline)
+                except TimeoutError as exc:
+                    tail = "\n".join(list(self.stderr_tail)[-15:])
+                    self.close()
+                    raise RuntimeError(f"KataGo position check timed out.\n{tail}") from exc
+                if not line:
+                    tail = "\n".join(list(self.stderr_tail)[-15:])
+                    self.close()
+                    raise RuntimeError(f"KataGo terminated unexpectedly:\n{tail}")
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if parsed.get("id") != qid:
+                    continue
+                if "error" in parsed:
+                    raise RuntimeError(f"KataGo error: {parsed['error']}")
+                if parsed.get("isDuringSearch"):
+                    continue
+                if parsed.get("noResults"):
+                    raise RuntimeError("KataGo returned noResults for position.")
+                resp = parsed
+                break
+
+        assert resp is not None
+        root = resp.get("rootInfo") or {}
+        black_wr = round(float(root.get("winrate", 0.5)) * 100.0, 1)
+        black_sc = round(float(root.get("scoreLead", 0.0)), 1)
+        best_moves: list[dict[str, Any]] = []
+        for info in (resp.get("moveInfos") or [])[:4]:
+            gtp = (info.get("move") or "").upper()
+            xy = gtp_to_xy(gtp, board_size)
+            if not xy:
+                continue
+            wr_m = _mover_winrate(float(info.get("winrate", 0.5)), to_play)
+            sc_m = _mover_score_lead(float(info.get("scoreLead", 0.0)), to_play)
+            best_moves.append(
+                {
+                    "gtp": gtp,
+                    "x": xy[0],
+                    "y": xy[1],
+                    "winrate": round(wr_m * 100.0, 1),
+                    "scoreLead": round(sc_m, 1),
+                    "pv": list(info.get("pv") or [gtp])[:12],
+                }
+            )
+        ownership_encoded = encode_ownership_map(resp.get("ownership"), board_size)
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return {
+            "blackWinrate": black_wr,
+            "blackScoreLead": black_sc,
+            "toPlay": to_play,
+            "bestMoves": best_moves,
+            "ownershipMap": ownership_encoded,
+            "visits": int(root.get("visits", visits)),
+            "elapsedMs": elapsed_ms,
+            "engine": "gpu",
+        }
+
 
 def _mover_winrate(black_wr: float, mover_color: str) -> float:
     return black_wr if mover_color == "B" else (1.0 - black_wr)
@@ -185,6 +324,69 @@ def _mover_score_lead(black_lead: float, mover_color: str) -> float:
     return black_lead if mover_color == "B" else -black_lead
 
 
+_HANDICAP_POINTS: dict[int, list[tuple[int, int]]] = {
+    9: [(6, 2), (2, 6), (6, 6), (2, 2), (4, 4), (2, 4), (6, 4), (4, 2), (4, 6)],
+    13: [(9, 3), (3, 9), (9, 9), (3, 3), (6, 6), (3, 6), (9, 6), (6, 3), (6, 9)],
+    19: [
+        (15, 3),
+        (3, 15),
+        (15, 15),
+        (3, 3),
+        (9, 9),
+        (3, 9),
+        (15, 9),
+        (9, 3),
+        (9, 15),
+    ],
+}
+
+
+def _get_handicap_stones(board_size: int, handicap: int) -> list[tuple[int, int]]:
+    if handicap < 2:
+        return []
+    pts = _HANDICAP_POINTS.get(board_size)
+    if not pts:
+        return []
+    c = min(handicap, 9)
+    order = {
+        2: [0, 1],
+        3: [0, 1, 2],
+        4: [0, 1, 2, 3],
+        5: [0, 1, 2, 3, 4],
+        6: [0, 1, 2, 3, 5, 6],
+        7: [0, 1, 2, 3, 5, 6, 4],
+        8: [0, 1, 2, 3, 5, 6, 7, 8],
+        9: [0, 1, 2, 3, 4, 5, 6, 7, 8],
+    }
+    return [pts[i] for i in order[c]]
+
+
+def _can_replay_clean_moves(
+    moves: list[dict[str, Any]] | None,
+    to_play: str,
+    board_size: int,
+    handicap: int = 0,
+) -> bool:
+    if not moves:
+        return False
+    expected_first = "W" if handicap >= 2 else "B"
+    prev_color: str | None = None
+    for idx, mv in enumerate(moves):
+        color = "W" if mv.get("color") == "W" else "B"
+        if idx == 0 and handicap >= 2 and color != expected_first:
+            return False
+        if prev_color is not None and color == prev_color:
+            return False
+        is_pass = bool(mv.get("isPass") or mv.get("type") == "pass")
+        if not is_pass:
+            mx, my = int(mv.get("x", -1)), int(mv.get("y", -1))
+            if mx < 0 or my < 0 or mx >= board_size or my >= board_size:
+                return False
+        prev_color = color
+    next_after = "W" if prev_color == "B" else "B"
+    return next_after == to_play
+
+
 def _stage_for_move(move_number: int, total_moves: int, board_size: int) -> str:
     if board_size == 9:
         if move_number <= 14:
@@ -192,11 +394,186 @@ def _stage_for_move(move_number: int, total_moves: int, board_size: int) -> str:
         if move_number >= max(35, int(total_moves * 0.72)):
             return "收官"
         return "中盘"
+    if board_size == 13:
+        if move_number <= 28:
+            return "布局"
+        if move_number >= max(85, int(total_moves * 0.74)):
+            return "收官"
+        return "中盘"
     if move_number <= 45:
         return "布局"
     if move_number >= max(150, int(total_moves * 0.75)):
         return "收官"
     return "中盘"
+
+
+def _stage_key(stage_cn: str) -> str:
+    if stage_cn == "布局":
+        return "opening"
+    if stage_cn == "收官":
+        return "endgame"
+    return "middlegame"
+
+
+def _same_side_dead_zone(
+    b_wr_before: float, b_sc_before: float, b_wr_after: float, b_sc_after: float
+) -> bool:
+    """True iff BOTH before and after are decisively decided for the SAME player (never masks a polarity-flipping mega-blunder!)."""
+    black_won_before = b_wr_before >= 0.97 and b_sc_before >= 15.0
+    black_won_after = b_wr_after >= 0.97 and b_sc_after >= 15.0
+    white_won_before = b_wr_before <= 0.03 and b_sc_before <= -15.0
+    white_won_after = b_wr_after <= 0.03 and b_sc_after <= -15.0
+    return (black_won_before and black_won_after) or (white_won_before and white_won_after)
+
+
+def encode_ownership_map(
+    flat_ownership: Any, board_size: int
+) -> str | None:
+    """Quantizes KataGo [-1, +1] ownership grid into a compact ASCII string ('0'..'8', 361 chars for 19x19)."""
+    if not isinstance(flat_ownership, list) or len(flat_ownership) != board_size * board_size:
+        return None
+    chars: list[str] = []
+    for raw in flat_ownership:
+        v = max(-1.0, min(1.0, float(raw)))
+        bucket = int(round((v + 1.0) * 4.0))
+        bucket = max(0, min(8, bucket))
+        chars.append(str(bucket))
+    return "".join(chars)
+
+
+def classify_mistake_type(
+    *,
+    stage: str,
+    wr_drop_pct: float,
+    sc_loss_pts: float,
+    best_xy: tuple[int, int] | None,
+    prev_xy: tuple[int, int] | None,
+) -> str:
+    """Zero-cost heuristic classifying a key moment into local_fight | direction | life_death | endgame."""
+    if stage == "收官":
+        return "endgame"
+    if wr_drop_pct >= 25.0 or sc_loss_pts >= 10.0:
+        return "life_death"
+    if best_xy is not None and prev_xy is not None:
+        dist = abs(best_xy[0] - prev_xy[0]) + abs(best_xy[1] - prev_xy[1])
+        if dist >= 7:
+            return "direction"
+        if dist <= 4:
+            return "local_fight"
+    return "local_fight"
+
+
+def compute_game_accuracy_stats(
+    game: dict[str, Any], pass1: dict[int, dict[str, Any]]
+) -> dict[str, Any]:
+    """
+    Computes opponent-aware Black & White accuracy metrics strictly on active fighting turns
+    (excluding dead-zone garbage moves where both before and after are >=97% / <=3% and >=15 pts).
+    Uses capped score loss (max 5.0 pts/move) + separate blunder count (>=5.0 pts) so one
+    isolated life-and-death blunder never distorts baseline strength tracking.
+    """
+    moves = game["moves"]
+    total = len(moves)
+    board_size = int(game["boardSize"])
+    start_turn = 4 if board_size == 9 else 8
+
+    def _blank_side() -> dict[str, Any]:
+        return {
+            "moves": 0,
+            "top1Hits": 0,
+            "cappedLossSum": 0.0,
+            "blunders": 0,
+            "stages": {
+                "opening": {"moves": 0, "cappedLossSum": 0.0},
+                "middlegame": {"moves": 0, "cappedLossSum": 0.0},
+                "endgame": {"moves": 0, "cappedLossSum": 0.0},
+            },
+        }
+
+    accum = {"B": _blank_side(), "W": _blank_side()}
+
+    for t in range(start_turn, total):
+        mv = moves[t]
+        if mv["pass"]:
+            continue
+        before = pass1.get(t)
+        after = pass1.get(t + 1)
+        if not before or not after:
+            continue
+
+        b_root = before.get("rootInfo") or {}
+        a_root = after.get("rootInfo") or {}
+        b_wr_before = float(b_root.get("winrate", 0.5))
+        b_sc_before = float(b_root.get("scoreLead", 0.0))
+        b_wr_after = float(a_root.get("winrate", 0.5))
+        b_sc_after = float(a_root.get("scoreLead", 0.0))
+
+        # Skip pure dead-zone moves (both before AND after hopelessly decided for the SAME player)
+        if _same_side_dead_zone(b_wr_before, b_sc_before, b_wr_after, b_sc_after):
+            continue
+
+        mover = mv["color"]
+        if mover not in accum:
+            continue
+        sc_before = _mover_score_lead(b_sc_before, mover)
+        sc_after = _mover_score_lead(b_sc_after, mover)
+        sc_drop = max(0.0, sc_before - sc_after)
+        capped = min(5.0, sc_drop)
+
+        side = accum[mover]
+        side["moves"] += 1
+        side["cappedLossSum"] += capped
+        if sc_drop >= 5.0:
+            side["blunders"] += 1
+
+        move_infos = before.get("moveInfos") or []
+        if move_infos and (move_infos[0].get("move") or "").upper() == mv["gtp"].upper():
+            side["top1Hits"] += 1
+
+        st_key = _stage_key(_stage_for_move(t + 1, total, board_size))
+        side["stages"][st_key]["moves"] += 1
+        side["stages"][st_key]["cappedLossSum"] += capped
+
+    def _finalize(side: dict[str, Any]) -> dict[str, Any]:
+        cnt = side["moves"]
+        stages_out: dict[str, Any] = {}
+        for sk, sv in side["stages"].items():
+            sm = sv["moves"]
+            stages_out[sk] = {
+                "moves": sm,
+                "avgCappedLoss": round(sv["cappedLossSum"] / sm, 2) if sm > 0 else None,
+            }
+        return {
+            "moves": cnt,
+            "top1Pct": round((side["top1Hits"] / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+            "avgCappedLoss": round(side["cappedLossSum"] / cnt, 2) if cnt > 0 else 0.0,
+            "blunders": side["blunders"],
+            "byStage": stages_out,
+        }
+
+    return {"black": _finalize(accum["B"]), "white": _finalize(accum["W"])}
+
+
+def extract_move_best_pvs(
+    game: dict[str, Any], pass1: dict[int, dict[str, Any]], max_pv_len: int = 8
+) -> list[str]:
+    """
+    Extracts a compact flat array of per-move Top-1 PVs ("Q16,D4,R14,...") from Pass 1.
+    Zero extra GPU compute; ~6 KB for a 250-move game. Stored only for pro/teacher games.
+    """
+    total = len(game["moves"])
+    out: list[str] = []
+    for t in range(total):
+        r = pass1.get(t)
+        infos = (r.get("moveInfos") or []) if r else []
+        if infos:
+            pv = [str(m).upper() for m in (infos[0].get("pv") or [])[:max_pv_len] if m]
+            if not pv and infos[0].get("move"):
+                pv = [str(infos[0]["move"]).upper()]
+            out.append(",".join(pv))
+        else:
+            out.append("")
+    return out
 
 
 def _pv_to_variation_tree(
@@ -260,26 +637,9 @@ def select_key_turns_from_pass1(
     solo_score_min = 2.5 if is_high_dan else 4.0
     start_turn = 4 if int(game["boardSize"]) == 9 else 8
 
-    # Detect garbage time after move 100 (10 consecutive turns >= 96% decisive)
-    garbage_cutoff = total
-    if int(game["boardSize"]) == 19 and total > 115:
-        streak = 0
-        for t in range(100, total):
-            r = pass1.get(t)
-            if not r:
-                continue
-            bwr = float(r.get("rootInfo", {}).get("winrate", 0.5))
-            if bwr >= 0.96 or bwr <= 0.04:
-                streak += 1
-                if streak >= 10:
-                    garbage_cutoff = t - 9
-                    break
-            else:
-                streak = 0
-
     candidates: list[tuple[int, str, float]] = []
     fallback_candidates: list[tuple[int, str, float]] = []
-    for t in range(start_turn, min(total, garbage_cutoff)):
+    for t in range(start_turn, total):
         mv = moves[t]
         if mv["pass"]:
             continue
@@ -291,49 +651,79 @@ def select_key_turns_from_pass1(
         mover = mv["color"]
         b_root = before.get("rootInfo", {})
         a_root = after.get("rootInfo", {})
-        wr_before = _mover_winrate(float(b_root.get("winrate", 0.5)), mover)
-        wr_after = _mover_winrate(float(a_root.get("winrate", 0.5)), mover)
-        sc_before = _mover_score_lead(float(b_root.get("scoreLead", 0.0)), mover)
-        sc_after = _mover_score_lead(float(a_root.get("scoreLead", 0.0)), mover)
+        b_wr_before = float(b_root.get("winrate", 0.5))
+        b_wr_after = float(a_root.get("winrate", 0.5))
+        b_sc_before = float(b_root.get("scoreLead", 0.0))
+        b_sc_after = float(a_root.get("scoreLead", 0.0))
+
+        # Per-move dead-zone skip: ignore meaningless blunders strictly inside hopeless garbage time
+        # for the SAME side (never blind-truncates later comebacks, never skips polarity-flipping mega-blunders!)
+        if _same_side_dead_zone(b_wr_before, b_sc_before, b_wr_after, b_sc_after):
+            continue
+
+        wr_before = _mover_winrate(b_wr_before, mover)
+        wr_after = _mover_winrate(b_wr_after, mover)
+        sc_before = _mover_score_lead(b_sc_before, mover)
+        sc_after = _mover_score_lead(b_sc_after, mover)
 
         wr_drop = max(0.0, wr_before - wr_after)
         sc_drop = max(0.0, sc_before - sc_after)
 
-        # Check mistake (问题手): either combined winrate+score drop OR clear score loss even when winrate is saturated
+        # Check mistake (问题手): either combined winrate+score drop OR clear score loss
         if (wr_drop >= wr_drop_min and sc_drop >= score_drop_min) or sc_drop >= solo_score_min:
             impact = wr_drop * 100.0 + sc_drop * 1.8
             candidates.append((t, "mistake", impact))
             continue
 
-        # Check brilliant move (妙手): played top-1 move, clearly better than 2nd best
+        # Check true brilliant move (真妙手) using KataGo policy prior (Policy Surprise filter!):
+        # 1) Must be in an active fighting winrate band (10%..90%)
+        # 2) Must NOT be an obvious / forcing "至此一手" move (top1.prior <= 0.25)
+        # 3) Must beat a tempting human alternative (prior >= 0.12 or >= 0.8 * top1_prior) by clear margin
         move_infos = before.get("moveInfos") or []
         brilliant_hit = False
-        if len(move_infos) >= 2:
+        if len(move_infos) >= 2 and 0.10 <= wr_before <= 0.90:
             top1 = move_infos[0]
-            top2 = move_infos[1]
             if (top1.get("move") or "").upper() == mv["gtp"].upper():
-                wr1 = _mover_winrate(float(top1.get("winrate", 0.5)), mover)
-                wr2 = _mover_winrate(float(top2.get("winrate", 0.5)), mover)
-                sc1 = _mover_score_lead(float(top1.get("scoreLead", 0.0)), mover)
-                sc2 = _mover_score_lead(float(top2.get("scoreLead", 0.0)), mover)
-                gap_wr = wr1 - wr2
-                gap_sc = sc1 - sc2
-                if (gap_wr >= wr_drop_min and gap_sc >= score_drop_min) or gap_sc >= solo_score_min:
-                    impact = gap_wr * 95.0 + gap_sc * 1.5
-                    candidates.append((t, "brilliant", impact))
-                    brilliant_hit = True
+                top1_prior = float(top1.get("prior", 1.0))
+                if top1_prior <= 0.25:
+                    wr1 = _mover_winrate(float(top1.get("winrate", 0.5)), mover)
+                    sc1 = _mover_score_lead(float(top1.get("scoreLead", 0.0)), mover)
+                    best_trap_gap_wr = 0.0
+                    best_trap_gap_sc = 0.0
+                    for alt in move_infos[1:]:
+                        alt_prior = float(alt.get("prior", 0.0))
+                        if alt_prior < 0.12:
+                            continue
+                        wr_alt = _mover_winrate(float(alt.get("winrate", 0.5)), mover)
+                        sc_alt = _mover_score_lead(float(alt.get("scoreLead", 0.0)), mover)
+                        g_wr = wr1 - wr_alt
+                        g_sc = sc1 - sc_alt
+                        if (g_wr >= wr_drop_min and g_sc >= score_drop_min) or g_sc >= solo_score_min:
+                            if g_wr * 95.0 + g_sc * 1.5 > best_trap_gap_wr * 95.0 + best_trap_gap_sc * 1.5:
+                                best_trap_gap_wr = g_wr
+                                best_trap_gap_sc = g_sc
+                    if best_trap_gap_wr > 0.0 or best_trap_gap_sc > 0.0:
+                        # Slightly lower weight than major blunders so mistakes always take priority
+                        impact = best_trap_gap_wr * 70.0 + best_trap_gap_sc * 1.1
+                        candidates.append((t, "brilliant", impact))
+                        brilliant_hit = True
 
         # Keep meaningful secondary swings so we always top up to `max_moments` (e.g. 5) in tight high-dan games
         if not brilliant_hit and (wr_drop >= 0.02 or sc_drop >= 1.0):
             fallback_candidates.append((t, "mistake", wr_drop * 100.0 + sc_drop * 1.8))
 
-    # Greedy selection by impact with minimum spacing
+    # Greedy selection by impact with minimum spacing & max 2 brilliant moves per game
     candidates.sort(key=lambda item: item[2], reverse=True)
     picked: list[tuple[int, str, float]] = []
+    brilliant_count = 0
     for item in candidates:
+        if item[1] == "brilliant" and brilliant_count >= 2:
+            continue
         if any(abs(item[0] - prev[0]) < min_move_gap for prev in picked):
             continue
         picked.append(item)
+        if item[1] == "brilliant":
+            brilliant_count += 1
         if len(picked) >= max_moments:
             break
 
@@ -394,7 +784,7 @@ def build_key_moment_from_deep(
         wr_m = _mover_winrate(float(info.get("winrate", 0.5)), mover)
         sc_m = _mover_score_lead(float(info.get("scoreLead", 0.0)), mover)
         if len(right_moves) > 0 and (top1_wr - wr_m > 0.03 or top1_sc - sc_m > 1.5):
-            break
+            continue
         seen_coords.add(xy)
         pv = list(info.get("pv") or [gtp])
         right_moves.append(
@@ -483,6 +873,33 @@ def build_key_moment_from_deep(
     wr_drop_pct = round(max(0.0, (top1_wr - mover_wr_after) * 100.0), 1)
     sc_loss_pts = round(max(0.0, top1_sc - mover_sc_after), 1)
 
+    # If Pass 1 flagged a mistake, but Pass 2 deep search proved the played move is actually co-best
+    # (already inside right_moves with negligible drop), skip emitting a bogus "恶手" puzzle!
+    if kind == "mistake" and played_xy and any(
+        rm["x"] == played_xy[0] and rm["y"] == played_xy[1] for rm in right_moves
+    ) and wr_drop_pct < 2.0 and sc_loss_pts < 1.0:
+        return None
+
+    prev_mv = game["moves"][turn_index - 1] if turn_index > 0 else None
+    prev_xy = (
+        (int(prev_mv["x"]), int(prev_mv["y"]))
+        if prev_mv and not prev_mv["pass"] and prev_mv["x"] is not None
+        else None
+    )
+    best_xy = (int(right_moves[0]["x"]), int(right_moves[0]["y"]))
+    mistake_type = classify_mistake_type(
+        stage=stage,
+        wr_drop_pct=wr_drop_pct,
+        sc_loss_pts=sc_loss_pts,
+        best_xy=best_xy,
+        prev_xy=prev_xy,
+    )
+    ownership_encoded = (
+        encode_ownership_map(deep_before.get("ownership"), board_size)
+        if category in ("pro", "teacher")
+        else None
+    )
+
     puzzle: dict[str, Any] = {
         "id": f"auto_{slug}_m{move_number}",
         "kind": "puzzle",
@@ -500,9 +917,12 @@ def build_key_moment_from_deep(
         "sourceCategory": category,
         "stage": stage,
         "topic": [],
+        "mistakeType": mistake_type,
         "aiHighlight": ["妙手" if kind == "brilliant" else "恶手"],
         "status": "ready",
     }
+    if ownership_encoded:
+        puzzle["ownershipMap"] = ownership_encoded
 
     return {
         "moveNumber": move_number,
@@ -558,6 +978,9 @@ def analyze_sgf_game(
     t1 = time.monotonic()
 
     black_winrates, black_score_leads = extract_winrate_curves(pass1, total_moves)
+    is_pro_or_teacher = category in ("pro", "teacher")
+    game_stats = compute_game_accuracy_stats(game, pass1) if is_pro_or_teacher else None
+    move_best_pvs = extract_move_best_pvs(game, pass1, max_pv_len=8) if is_pro_or_teacher else []
 
     picked = select_key_turns_from_pass1(
         game=game,
@@ -575,9 +998,12 @@ def analyze_sgf_game(
             "moments": [],
             "blackWinrates": black_winrates,
             "blackScoreLeads": black_score_leads,
+            "gameStats": game_stats,
+            "moveBestPvs": move_best_pvs,
         }
 
     # Pass 2: deep analysis on selected key turns (+ turn+1 for played-move refutation PV)
+    # Only request ownership heatmap for pro/teacher games (0 Firestore bloat on student games)
     deep_turns_set: set[int] = set()
     for t, kind, _ in picked:
         deep_turns_set.add(t)
@@ -588,6 +1014,7 @@ def analyze_sgf_game(
         game=game,
         analyze_turns=sorted(deep_turns_set),
         max_visits=deep_visits,
+        include_ownership=is_pro_or_teacher,
         timeout_sec=120.0,
     )
     t2 = time.monotonic()
@@ -620,4 +1047,6 @@ def analyze_sgf_game(
         "moments": moments,
         "blackWinrates": black_winrates,
         "blackScoreLeads": black_score_leads,
+        "gameStats": game_stats,
+        "moveBestPvs": move_best_pvs,
     }

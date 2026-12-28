@@ -23,10 +23,33 @@ import {
   queryProblemPool,
   type PoolPuzzleDoc,
 } from './poolService';
-import type { AuthorDraftPuzzle } from '../types/curriculum';
+import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum';
+import type { GameMove } from '../lib/goEngine';
 import type { GameDoc } from '../types/phase3';
 
 export type KeyMomentKind = 'mistake' | 'brilliant';
+
+export interface StageAccuracyStat {
+  moves: number;
+  avgCappedLoss: number | null;
+}
+
+export interface SideAccuracyStats {
+  moves: number;
+  top1Pct: number;
+  avgCappedLoss: number;
+  blunders: number;
+  byStage: {
+    opening: StageAccuracyStat;
+    middlegame: StageAccuracyStat;
+    endgame: StageAccuracyStat;
+  };
+}
+
+export interface GameAccuracyStats {
+  black: SideAccuracyStats;
+  white: SideAccuracyStats;
+}
 
 export interface GameKeyMoment {
   moveNumber: number;
@@ -46,6 +69,10 @@ export interface GameAnalysisDoc {
   blackWinrates?: number[];
   /** Per-move Black score lead from Pass 1 scan (index = move number 0..N). Teacher/Dojo only! */
   blackScoreLeads?: number[];
+  /** Opponent-aware per-side & per-stage capped score loss stats (pro/teacher games only). */
+  gameStats?: GameAccuracyStats;
+  /** Per-move Pass-1 Top-1 8-move PVs ("Q16,D4,R14,...") for pro/teacher games only (~6 KB). */
+  moveBestPvs?: string[];
   /** Move numbers hidden by the teacher for this game's replay ONLY (never deletes or modifies problemPool). */
   hiddenMoveNumbers?: number[];
   /** Status of Cloud Run 1-click auto-analysis job (Phase 2). */
@@ -53,6 +80,68 @@ export interface GameAnalysisDoc {
   errorMessage?: string | null;
   updatedBy: string;
   updatedAt: Timestamp | null;
+}
+
+const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
+
+/** Decodes a compact 361-char quantized ownership string ('0'..'8') into a boardSize x boardSize grid in [-1, +1]. */
+export function decodeOwnershipMap(
+  encoded: string | null | undefined,
+  boardSize: number
+): number[][] | null {
+  if (!encoded || encoded.length !== boardSize * boardSize) return null;
+  const grid: number[][] = [];
+  for (let y = 0; y < boardSize; y += 1) {
+    const row: number[] = [];
+    for (let x = 0; x < boardSize; x += 1) {
+      const digit = Number(encoded[y * boardSize + x]);
+      if (!Number.isFinite(digit)) return null;
+      row.push((digit - 4) / 4);
+    }
+    grid.push(row);
+  }
+  return grid;
+}
+
+/** Converts a single GTP coordinate ("Q16") to zero-based {x, y}, or null for pass/invalid. */
+export function parseGtpPoint(
+  gtp: string,
+  boardSize: number
+): { x: number; y: number } | null {
+  const s = (gtp || '').trim().toUpperCase();
+  if (!s || s === 'PASS') return null;
+  const x = GTP_COLS.indexOf(s[0]);
+  if (x < 0 || x >= boardSize) return null;
+  const rowNum = Number(s.slice(1));
+  if (!Number.isInteger(rowNum)) return null;
+  const y = boardSize - rowNum;
+  if (y < 0 || y >= boardSize) return null;
+  return { x, y };
+}
+
+/** Converts a comma-separated GTP PV ("Q16,D4,R14") or string[] into alternating GameMove[]. */
+export function parsePvToGameMoves(
+  pvInput: string | readonly string[] | undefined,
+  startColor: StoneColor,
+  boardSize: number
+): GameMove[] {
+  if (!pvInput) return [];
+  const tokens =
+    typeof pvInput === 'string'
+      ? pvInput.split(',').map((s) => s.trim()).filter(Boolean)
+      : pvInput;
+  const moves: GameMove[] = [];
+  let color: StoneColor = startColor;
+  for (const tok of tokens) {
+    const pt = parseGtpPoint(tok, boardSize);
+    if (!pt) {
+      moves.push({ type: 'pass', color });
+    } else {
+      moves.push({ type: 'play', color, x: pt.x, y: pt.y });
+    }
+    color = color === 'B' ? 'W' : 'B';
+  }
+  return moves;
 }
 
 function requireDb() {
@@ -183,6 +272,20 @@ export function mergeGameKeyMoments(
     if (nextNodes >= prevNodes) {
       byMove.set(next.moveNumber, {
         ...next,
+        puzzle: {
+          ...next.puzzle,
+          // Preserve analysis-only fields stripped from lean problemPool copies
+          ownershipMap: next.puzzle.ownershipMap ?? prev.puzzle.ownershipMap,
+          mistakeType: next.puzzle.mistakeType ?? prev.puzzle.mistakeType,
+          rightMoves:
+            next.puzzle.rightMoves && next.puzzle.rightMoves.length > 0
+              ? next.puzzle.rightMoves
+              : prev.puzzle.rightMoves,
+          wrongMoves:
+            next.puzzle.wrongMoves && next.puzzle.wrongMoves.length > 0
+              ? next.puzzle.wrongMoves
+              : prev.puzzle.wrongMoves,
+        },
         savedPoolId: prev.savedPoolId ?? next.savedPoolId ?? null,
       });
     }
@@ -214,6 +317,20 @@ function parseNumericArray(raw: unknown): number[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+function parseGameStats(raw: unknown): GameAccuracyStats | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (!obj.black || !obj.white || typeof obj.black !== 'object' || typeof obj.white !== 'object') {
+    return undefined;
+  }
+  return obj as unknown as GameAccuracyStats;
+}
+
+function parseStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  return raw.map((v) => (typeof v === 'string' ? v : ''));
+}
+
 export async function getGameAnalysis(
   gameId: string
 ): Promise<GameAnalysisDoc | null> {
@@ -230,6 +347,8 @@ export async function getGameAnalysis(
     moments,
     blackWinrates: parseNumericArray(data.blackWinrates),
     blackScoreLeads: parseNumericArray(data.blackScoreLeads),
+    gameStats: parseGameStats(data.gameStats),
+    moveBestPvs: parseStringArray(data.moveBestPvs),
     hiddenMoveNumbers: parseHiddenMoves(data.hiddenMoveNumbers),
     status: parseStatus(data.status),
     errorMessage: typeof data.errorMessage === 'string' ? data.errorMessage : null,
@@ -452,6 +571,8 @@ export async function listAllGameAnalyses(): Promise<Map<string, GameAnalysisDoc
       moments,
       blackWinrates: parseNumericArray(data.blackWinrates),
       blackScoreLeads: parseNumericArray(data.blackScoreLeads),
+      gameStats: parseGameStats(data.gameStats),
+      moveBestPvs: parseStringArray(data.moveBestPvs),
       hiddenMoveNumbers: parseHiddenMoves(data.hiddenMoveNumbers),
       status: parseStatus(data.status),
       errorMessage: typeof data.errorMessage === 'string' ? data.errorMessage : null,
@@ -522,6 +643,8 @@ export function linkPoolPuzzlesToAnalyses(
       moments: combined,
       blackWinrates: existing?.blackWinrates,
       blackScoreLeads: existing?.blackScoreLeads,
+      gameStats: existing?.gameStats,
+      moveBestPvs: existing?.moveBestPvs,
       hiddenMoveNumbers: hidden,
       status: existing?.status,
       errorMessage: existing?.errorMessage ?? null,

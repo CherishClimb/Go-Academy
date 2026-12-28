@@ -1,3 +1,4 @@
+import { auth } from '../config/firebase';
 import type { BoardSize, GameMove, StoneColor } from '../lib/goEngine';
 import {
   estimateUnfinishedBoard,
@@ -62,9 +63,16 @@ export async function requestCpuScore(params: {
         : { color: m.color, x: m.x, y: m.y, isPass: false }
     );
 
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const user = auth?.currentUser;
+    if (user) {
+      const token = await user.getIdToken();
+      headers.Authorization = `Bearer ${token}`;
+    }
+
     const res = await fetch(`${baseUrl}/score`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       signal: controller.signal,
       body: JSON.stringify({
         boardSize: params.boardSize,

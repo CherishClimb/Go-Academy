@@ -23,6 +23,7 @@ import {
   extractGameIdFromSourceName,
   formatStudentSgfExportName,
   getExportableGameSgf,
+  getGameAnalysis,
   isCloudAutoAnalysisConfigured,
   listMergedGameAnalyses,
   listSavedStudentGames,
@@ -244,10 +245,21 @@ export function StudentSgfLibraryPage() {
     [profile?.role, classes]
   );
 
-  const silentReloadAnalyses = async () => {
+  // Spark-efficient single-doc refresh (1 read per job instead of 500-doc full scan!)
+  const reloadSingleAnalyses = async (analysisIds: readonly string[]) => {
+    const unique = Array.from(new Set(analysisIds.filter(Boolean)));
+    if (unique.length === 0) return;
     try {
-      const mergedRes = await listMergedGameAnalyses();
-      setAnalyses(mergedRes.analyses);
+      const results = await Promise.all(
+        unique.map(async (id) => ({ id, doc: await getGameAnalysis(id) }))
+      );
+      setAnalyses((prev) => {
+        const next = new Map(prev);
+        for (const { id, doc: fresh } of results) {
+          if (fresh) next.set(id, fresh);
+        }
+        return next;
+      });
     } catch {
       // keep existing state on transient poll hiccup
     }
@@ -277,21 +289,23 @@ export function StudentSgfLibraryPage() {
     return Date.now() - updatedMs >= STALE_RUNNING_MS;
   };
 
-  // Auto-poll Firestore analyses every 4s if any game has active remote status === 'running' (survives refresh!)
-  const hasRemoteRunning = useMemo(() => {
-    for (const docItem of analyses.values()) {
-      if (isDocRemotelyRunning(docItem)) return true;
+  // Auto-poll ONLY the specific running Firestore docs every 4s (1 read/job instead of full collection scan!)
+  const remoteRunningIdsKey = useMemo(() => {
+    const ids: string[] = [];
+    for (const [id, docItem] of analyses.entries()) {
+      if (isDocRemotelyRunning(docItem)) ids.push(id);
     }
-    return false;
+    return ids.sort().join(',');
   }, [analyses]);
 
   useEffect(() => {
-    if (!hasRemoteRunning || activeAnalyzingCount > 0) return;
+    if (!remoteRunningIdsKey || activeAnalyzingCount > 0) return;
+    const ids = remoteRunningIdsKey.split(',').filter(Boolean);
     const id = window.setInterval(() => {
-      void silentReloadAnalyses();
+      void reloadSingleAnalyses(ids);
     }, 4000);
     return () => window.clearInterval(id);
-  }, [hasRemoteRunning, activeAnalyzingCount]);
+  }, [remoteRunningIdsKey, activeAnalyzingCount]);
 
   const reloadLibrary = async () => {
     if (!profile) return;
@@ -763,7 +777,8 @@ export function StudentSgfLibraryPage() {
       let totalMoments = 0;
       const nextMap = new Map(analyses);
       for (const [analysisId, bucket] of incomingByAnalysisId.entries()) {
-        const prev = nextMap.get(analysisId)?.moments ?? [];
+        const prevDoc = nextMap.get(analysisId);
+        const prev = prevDoc?.moments ?? [];
         const merged = mergeGameKeyMoments(prev, bucket.moments);
         await saveGameAnalysis({
           gameId: analysisId,
@@ -772,11 +787,13 @@ export function StudentSgfLibraryPage() {
           actorUid: profile.uid,
         });
         nextMap.set(analysisId, {
+          ...prevDoc,
           gameId: analysisId,
           classId: bucket.classId,
           moments: merged,
+          hiddenMoveNumbers: prevDoc?.hiddenMoveNumbers ?? [],
           updatedBy: profile.uid,
-          updatedAt: null,
+          updatedAt: prevDoc?.updatedAt ?? null,
         });
         totalMoments += bucket.moments.length;
       }
@@ -1009,7 +1026,7 @@ export function StudentSgfLibraryPage() {
         setNotice(lib.autoAnalyzeSetupHint);
         return;
       }
-      await silentReloadAnalyses();
+      await reloadSingleAnalyses([row.analysisId]);
       const found = res.momentsCount ?? 0;
       if (found > 0) {
         setLastAnalyzedSuccess({ row, momentsCount: found });
@@ -1017,7 +1034,7 @@ export function StudentSgfLibraryPage() {
         setNotice(lib.autoAnalyzeZeroMomentsNotice);
       }
     } catch (err) {
-      await silentReloadAnalyses();
+      await reloadSingleAnalyses([row.analysisId]);
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       setLocalRowErrors((prev) => ({ ...prev, [row.rowKey]: msg }));
@@ -1164,6 +1181,7 @@ export function StudentSgfLibraryPage() {
       const next = new Map(prev);
       const prevDoc = prev.get(row.analysisId);
       next.set(row.analysisId, {
+        ...prevDoc,
         gameId: row.analysisId,
         classId: row.classId ?? prevDoc?.classId ?? '',
         moments: nextMoments,
@@ -2050,6 +2068,12 @@ export function StudentSgfLibraryPage() {
           }
           blackScoreLeads={
             analyses.get(workbenchTarget.row.analysisId)?.blackScoreLeads
+          }
+          gameStats={
+            analyses.get(workbenchTarget.row.analysisId)?.gameStats
+          }
+          moveBestPvs={
+            analyses.get(workbenchTarget.row.analysisId)?.moveBestPvs
           }
           actorUid={profile.uid}
           initialFocusTagging={workbenchTarget.focusTagging}

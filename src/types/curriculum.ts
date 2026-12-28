@@ -37,6 +37,7 @@ export interface CurriculumData {
 }
 
 export type StoneColor = 'B' | 'W';
+export type MistakeCategory = 'local_fight' | 'direction' | 'life_death' | 'endgame';
 
 /** Unsolved original position for drafts.json and external solver processing. */
 export interface AuthorDraftPuzzle extends Partial<PuzzleTags>, Partial<CandidateSource> {
@@ -68,6 +69,10 @@ export interface AuthorDraftPuzzle extends Partial<PuzzleTags>, Partial<Candidat
   focusBox?: FocusBox;
   /** Pre-move score lead in points from side-to-move perspective. */
   scoreLead?: number;
+  /** Compact quantized KataGo ownership grid ('0'..'8', row-major) for pro/teacher thickness heatmap. */
+  ownershipMap?: string;
+  /** Auto-classified mistake category from Pass 2 geometry & winrate swing. */
+  mistakeType?: MistakeCategory;
   /** Auto-generated concise data summary from KataGo miner. */
   aiSummary?: string;
   /** Natural-language teaching explanation for students. */

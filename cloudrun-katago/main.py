@@ -55,6 +55,30 @@ class AnalyzeRequest(BaseModel):
     maxMoments: int = Field(default=5, ge=1, le=8)
 
 
+class StoneItem(BaseModel):
+    x: int = Field(..., ge=0, le=18)
+    y: int = Field(..., ge=0, le=18)
+    color: Literal["B", "W"]
+
+
+class MoveItem(BaseModel):
+    color: Literal["B", "W"]
+    x: int = Field(default=-1, ge=-1, le=18)
+    y: int = Field(default=-1, ge=-1, le=18)
+    isPass: bool = False
+
+
+class PositionCheckRequest(BaseModel):
+    boardSize: Literal[9, 13, 19] = 19
+    stones: list[StoneItem] = Field(default_factory=list, max_length=361)
+    toPlay: Literal["B", "W"] = "B"
+    ruleset: Literal["chinese", "japanese"] = "chinese"
+    komi: float = Field(default=7.5, ge=-50.0, le=50.0)
+    handicap: int = Field(default=0, ge=0, le=9)
+    moves: list[MoveItem] | None = Field(default=None, max_length=800)
+    maxVisits: int = Field(default=180, ge=24, le=250)
+
+
 def verify_staff_caller(authorization: str | None) -> str:
     """Verifies Firebase ID Token AND checks Firestore users/{uid} is an active teacher/admin."""
     if not authorization or not authorization.lower().startswith("bearer "):
@@ -156,21 +180,28 @@ def analyze_endpoint(
             deep_visits=400,
         )
         moments = analysis_out["moments"]
-        doc_ref.set(
-            {
-                "gameId": payload.analysisId,
-                "classId": payload.classId,
-                "moments": moments,
-                "blackWinrates": analysis_out["blackWinrates"],
-                "blackScoreLeads": analysis_out["blackScoreLeads"],
-                "hiddenMoveNumbers": existing_hidden,
-                "status": "ready",
-                "errorMessage": None,
-                "updatedBy": actor_uid,
-                "updatedAt": firestore.SERVER_TIMESTAMP,
-            },
-            merge=True,
-        )
+        update_doc: dict[str, object] = {
+            "gameId": payload.analysisId,
+            "classId": payload.classId,
+            "moments": moments,
+            "blackWinrates": analysis_out["blackWinrates"],
+            "blackScoreLeads": analysis_out["blackScoreLeads"],
+            "hiddenMoveNumbers": existing_hidden,
+            "status": "ready",
+            "errorMessage": None,
+            "updatedBy": actor_uid,
+            "updatedAt": firestore.SERVER_TIMESTAMP,
+        }
+        if analysis_out.get("gameStats"):
+            update_doc["gameStats"] = analysis_out["gameStats"]
+        else:
+            update_doc["gameStats"] = firestore.DELETE_FIELD
+        if analysis_out.get("moveBestPvs"):
+            update_doc["moveBestPvs"] = analysis_out["moveBestPvs"]
+        else:
+            update_doc["moveBestPvs"] = firestore.DELETE_FIELD
+
+        doc_ref.set(update_doc, merge=True)
         return {
             "ok": True,
             "analysisId": payload.analysisId,
@@ -192,3 +223,33 @@ def analyze_endpoint(
             merge=True,
         )
         raise HTTPException(status_code=500, detail=f"KataGo analysis failed: {exc}") from exc
+
+
+@app.post("/analyze_position")
+def analyze_position_endpoint(
+    payload: PositionCheckRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Stateless single-position deep check on L4 GPU (0 Firestore writes) for What-If study."""
+    verify_staff_caller(authorization)
+    size = payload.boardSize
+    for s in payload.stones:
+        if s.x >= size or s.y >= size:
+            raise HTTPException(status_code=400, detail="Stone coordinates out of bounds.")
+    if payload.moves:
+        for m in payload.moves:
+            if not m.isPass and (m.x < 0 or m.y < 0 or m.x >= size or m.y >= size):
+                raise HTTPException(status_code=400, detail="Move coordinates out of bounds.")
+    try:
+        return engine.analyze_single_position(
+            board_size=size,
+            stones=[s.model_dump() for s in payload.stones],
+            to_play=payload.toPlay,
+            ruleset=payload.ruleset,
+            komi=payload.komi,
+            moves=[m.model_dump() for m in payload.moves] if payload.moves is not None else None,
+            handicap=payload.handicap,
+            max_visits=payload.maxVisits,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Position check failed: {exc}") from exc

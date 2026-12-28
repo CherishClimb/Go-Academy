@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, type MouseEvent } from 'react';
+import { memo, useId, useMemo, useState, type MouseEvent } from 'react';
 import type { StoneColor } from '../types/curriculum';
 import type { FocusBox } from '../types/puzzle';
 
@@ -163,6 +163,10 @@ interface AuthorGoBoardProps {
   focusAnchor?: BoardPoint | null;
   /** Optional per-intersection territory owner overlay ('B' | 'W' | null) for scoring / estimate. */
   territoryMap?: readonly (readonly (StoneColor | null)[])[] | null;
+  /** Optional continuous ownership heatmap [-1, +1] (+1 = Black, -1 = White) for pro/teacher thickness study. */
+  ownershipMap?: readonly (readonly number[])[] | null;
+  /** Optional subtle sky-blue ring marking Pass-1 Top-1 recommendation on any move. */
+  bestHintPoint?: BoardPoint | null;
   /** Optional dead stone keys ("x,y") dimmed with an × marker during scoring. */
   deadStones?: readonly string[];
   /** Optional live classroom student pick badges rendered on empty intersections. */
@@ -177,7 +181,7 @@ interface AuthorGoBoardProps {
   ariaLabel?: string;
 }
 
-export function AuthorGoBoard({
+export const AuthorGoBoard = memo(function AuthorGoBoard({
   boardSize,
   stones,
   rightMoves = [],
@@ -190,6 +194,8 @@ export function AuthorGoBoard({
   focusBox = null,
   focusAnchor = null,
   territoryMap = null,
+  ownershipMap = null,
+  bestHintPoint = null,
   deadStones = [],
   studentPicks = [],
   showPickNames = true,
@@ -425,6 +431,11 @@ export function AuthorGoBoard({
           const stoneColor = stoneMap.get(key);
           const isDeadStone = Boolean(stoneColor) && deadSet.has(key);
           const territoryOwner = territoryMap?.[y]?.[x] ?? null;
+          const ownVal = ownershipMap?.[y]?.[x] ?? null;
+          const isBestHint =
+            bestHintPoint !== null &&
+            bestHintPoint.x === x &&
+            bestHintPoint.y === y;
           const isRight = rightSet.has(key);
           const isWrong = wrongSet.has(key);
           const branchMarker = branchMarkerMap.get(key);
@@ -529,6 +540,74 @@ export function AuthorGoBoard({
                   strokeWidth={1.1}
                   opacity={0.85}
                 />
+              )}
+
+              {/* Continuous thickness/territory ownership heatmap (pro/teacher study only!) */}
+              {ownVal !== null && Math.abs(ownVal) >= 0.22 && (() => {
+                const strength = Math.min(1, Math.abs(ownVal));
+                const isBlackOwn = ownVal > 0;
+                const stoneContradicts =
+                  (stoneColor === 'B' && ownVal <= -0.35) ||
+                  (stoneColor === 'W' && ownVal >= 0.35);
+                if (!stoneColor) {
+                  const box = cell * (0.48 + strength * 0.36);
+                  return (
+                    <rect
+                      x={cx - box / 2}
+                      y={cy - box / 2}
+                      width={box}
+                      height={box}
+                      rx={3}
+                      fill={isBlackOwn ? '#18181b' : '#ffffff'}
+                      stroke={isBlackOwn ? '#09090b' : '#78716c'}
+                      strokeWidth={0.7}
+                      opacity={0.14 + strength * 0.48}
+                      pointerEvents="none"
+                    />
+                  );
+                }
+                if (stoneContradicts) {
+                  return (
+                    <rect
+                      x={cx - 5}
+                      y={cy - 5}
+                      width={10}
+                      height={10}
+                      rx={1.5}
+                      fill={isBlackOwn ? '#18181b' : '#ffffff'}
+                      stroke={isBlackOwn ? '#fde047' : '#ef4444'}
+                      strokeWidth={1.3}
+                      opacity={0.88}
+                      pointerEvents="none"
+                    />
+                  );
+                }
+                return null;
+              })()}
+
+              {/* Subtle sky-blue hint marker for Pass-1 Top-1 on any move (clickable to play branch!) */}
+              {isBestHint && !stoneColor && !branchMarker && !isRight && !isWrong && (
+                <g pointerEvents="none">
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={cell * 0.4}
+                    fill="rgba(14, 165, 233, 0.22)"
+                    stroke="#0284c7"
+                    strokeWidth={2}
+                    strokeDasharray="3 2"
+                  />
+                  <text
+                    x={cx}
+                    y={cy + 4}
+                    textAnchor="middle"
+                    fontSize={11.5}
+                    fontWeight={800}
+                    fill="#0369a1"
+                  >
+                    ★
+                  </text>
+                </g>
               )}
 
               {/* Classic single last-move indicator (clean hollow circle, suppressed if a branch letter, teacher marker, or move number sits on this stone) */}
@@ -878,4 +957,4 @@ export function AuthorGoBoard({
       })()}
     </svg>
   );
-}
+});
