@@ -42,26 +42,33 @@ function normalizeToken(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
 }
 
-function formatDateShort(game: GameDoc): string {
-  const dt =
-    game.finishedAt?.toDate() ??
-    game.updatedAt?.toDate() ??
-    game.createdAt?.toDate();
-  if (!dt) return '—';
+function formatLocalYmd(dt: Date): string {
   const y = dt.getFullYear();
   const m = String(dt.getMonth() + 1).padStart(2, '0');
   const d = String(dt.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
 }
 
+function formatUploadDateTime(ms: number | null): string {
+  if (!ms) return '—';
+  const dt = new Date(ms);
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  return `${formatLocalYmd(dt)} ${hh}:${mm}`;
+}
+
+function formatDateShort(game: GameDoc): string {
+  const dt =
+    game.finishedAt?.toDate() ??
+    game.updatedAt?.toDate() ??
+    game.createdAt?.toDate();
+  return dt ? formatLocalYmd(dt) : '—';
+}
+
 function formatOrigDate(orig: OriginalGameDoc): string {
   if (orig.date && orig.date.trim()) return orig.date.trim();
   const dt = orig.updatedAt?.toDate();
-  if (!dt) return '—';
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, '0');
-  const d = String(dt.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return dt ? formatLocalYmd(dt) : '—';
 }
 
 interface UnifiedGameRow {
@@ -72,10 +79,19 @@ interface UnifiedGameRow {
   analysisId: string;
   blackName: string;
   whiteName: string;
+  /** Real tournament / competition name from SGF EV/GN or teacher upload field (optional) */
+  eventName: string | null;
   boardSize: number;
   resultLabel: string;
   isPendingVerdict: boolean;
+  /** Game date (SGF DT or match date) */
   dateLabel: string;
+  /** Exact upload / save timestamp in ms for filtering & sorting */
+  uploadedAtMs: number | null;
+  /** Local YYYY-MM-DD of uploadedAtMs for exact date filter matching */
+  uploadedDateKey: string | null;
+  /** Formatted upload time label (`YYYY-MM-DD HH:mm`) */
+  uploadedAtLabel: string;
   subtitle: string;
   classId: string | null;
   sessionType: 'in_class' | 'after_class' | null;
@@ -114,7 +130,7 @@ export function StudentSgfLibraryPage() {
   // Target class for replaying non-class original SGFs on Live Big Board
   const [targetReplayClassId, setTargetReplayClassId] = useState('');
 
-  // Filters
+  // Filters & sorting
   const [classFilter, setClassFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<
     'all' | 'unanalyzed' | 'analyzed' | 'pending_verdict'
@@ -122,6 +138,14 @@ export function StudentSgfLibraryPage() {
   const [sessionFilter, setSessionFilter] = useState<
     'all' | 'in_class' | 'after_class'
   >('all');
+  const [playerFilter, setPlayerFilter] = useState('all');
+  const [uploadTimeFilter, setUploadTimeFilter] = useState<
+    'all' | 'today' | '7d' | '30d' | 'date'
+  >('all');
+  const [uploadDateValue, setUploadDateValue] = useState('');
+  const [sortBy, setSortBy] = useState<
+    'upload_desc' | 'upload_asc' | 'player_asc'
+  >('upload_desc');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Multi-selection for batch ZIP export
@@ -288,6 +312,8 @@ export function StudentSgfLibraryPage() {
   const allRows = useMemo<UnifiedGameRow[]>(() => {
     const rows: UnifiedGameRow[] = [];
     for (const g of games) {
+      const ts = g.finishedAt ?? g.updatedAt ?? g.createdAt;
+      const uploadedAtMs = ts ? ts.toMillis() : null;
       rows.push({
         rowKey: `game:${g.id}`,
         source: 'class_game',
@@ -295,6 +321,7 @@ export function StudentSgfLibraryPage() {
         analysisId: g.id,
         blackName: g.blackName || 'Black',
         whiteName: g.whiteName || 'White',
+        eventName: null,
         boardSize: g.boardSize,
         resultLabel:
           g.result === 'Pending'
@@ -302,6 +329,11 @@ export function StudentSgfLibraryPage() {
             : g.result || '—',
         isPendingVerdict: g.result === 'Pending',
         dateLabel: formatDateShort(g),
+        uploadedAtMs,
+        uploadedDateKey: uploadedAtMs
+          ? formatLocalYmd(new Date(uploadedAtMs))
+          : null,
+        uploadedAtLabel: formatUploadDateTime(uploadedAtMs),
         subtitle: classNameById.get(g.classId) || g.classId,
         classId: g.classId,
         sessionType: g.sessionType ?? 'after_class',
@@ -310,9 +342,9 @@ export function StudentSgfLibraryPage() {
     }
     for (const orig of originalGames) {
       const displayB =
-        orig.blackName ||
-        orig.fileName.replace(/\.sgf$/i, '');
+        orig.blackName || orig.fileName.replace(/\.sgf$/i, '');
       const displayW = orig.whiteName || '';
+      const uploadedAtMs = orig.updatedAt ? orig.updatedAt.toMillis() : null;
       rows.push({
         rowKey: `orig:${orig.gameKey}`,
         source: 'original_doc',
@@ -320,11 +352,17 @@ export function StudentSgfLibraryPage() {
         analysisId: toOriginalAnalysisId(orig.gameKey),
         blackName: displayB,
         whiteName: displayW,
+        eventName: orig.event?.trim() || null,
         boardSize: orig.boardSize ?? 19,
         resultLabel: orig.result || '—',
         isPendingVerdict: false,
         dateLabel: formatOrigDate(orig),
-        subtitle: orig.event || orig.fileName,
+        uploadedAtMs,
+        uploadedDateKey: uploadedAtMs
+          ? formatLocalYmd(new Date(uploadedAtMs))
+          : null,
+        uploadedAtLabel: formatUploadDateTime(uploadedAtMs),
+        subtitle: orig.fileName,
         classId: null,
         sessionType: null,
         origDoc: orig,
@@ -343,14 +381,75 @@ export function StudentSgfLibraryPage() {
     return counts;
   }, [allRows]);
 
+  // Distinct player names in the active category tab for quick 1-click player filtering
+  const playerOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of allRows) {
+      if (r.category !== activeCategory) continue;
+      const b = r.blackName.trim();
+      const w = r.whiteName.trim();
+      if (b) counts.set(b, (counts.get(b) ?? 0) + 1);
+      if (w && w !== b) counts.set(w, (counts.get(w) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [allRows, activeCategory]);
+
+  const hasActiveFilters =
+    classFilter !== 'all' ||
+    sessionFilter !== 'all' ||
+    statusFilter !== 'all' ||
+    playerFilter !== 'all' ||
+    uploadTimeFilter !== 'all' ||
+    searchQuery.trim() !== '';
+
+  const resetAllFilters = () => {
+    setClassFilter('all');
+    setSessionFilter('all');
+    setStatusFilter('all');
+    setPlayerFilter('all');
+    setUploadTimeFilter('all');
+    setUploadDateValue('');
+    setSearchQuery('');
+  };
+
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return allRows.filter((row) => {
+    const todayKey = formatLocalYmd(new Date());
+    const nowMs = Date.now();
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+
+    const list = allRows.filter((row) => {
       if (row.category !== activeCategory) return false;
       if (activeCategory === 'student') {
         if (classFilter !== 'all' && row.classId !== classFilter) return false;
         if (sessionFilter !== 'all' && row.sessionType !== sessionFilter) {
           return false;
+        }
+      }
+      if (playerFilter !== 'all') {
+        if (
+          row.blackName.trim() !== playerFilter &&
+          row.whiteName.trim() !== playerFilter
+        ) {
+          return false;
+        }
+      }
+      if (uploadTimeFilter !== 'all') {
+        if (uploadTimeFilter === 'today') {
+          if (row.uploadedDateKey !== todayKey) return false;
+        } else if (uploadTimeFilter === '7d') {
+          if (!row.uploadedAtMs || nowMs - row.uploadedAtMs > sevenDaysMs) {
+            return false;
+          }
+        } else if (uploadTimeFilter === '30d') {
+          if (!row.uploadedAtMs || nowMs - row.uploadedAtMs > thirtyDaysMs) {
+            return false;
+          }
+        } else if (uploadTimeFilter === 'date' && uploadDateValue) {
+          if (row.uploadedDateKey !== uploadDateValue) return false;
         }
       }
       const analysis = analyses.get(row.analysisId);
@@ -361,10 +460,26 @@ export function StudentSgfLibraryPage() {
         return false;
       }
       if (q) {
-        const hay = `${row.blackName} ${row.whiteName} ${row.subtitle} ${row.origDoc?.fileName ?? ''} ${row.dateLabel}`.toLowerCase();
+        const hay =
+          `${row.blackName} ${row.whiteName} ${row.eventName ?? ''} ${row.subtitle} ${row.origDoc?.fileName ?? ''} ${row.dateLabel} ${row.uploadedAtLabel}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
+    });
+
+    return list.sort((a, b) => {
+      if (sortBy === 'player_asc') {
+        return (
+          a.blackName.localeCompare(b.blackName) ||
+          a.whiteName.localeCompare(b.whiteName)
+        );
+      }
+      const ta = a.uploadedAtMs ?? 0;
+      const tb = b.uploadedAtMs ?? 0;
+      if (sortBy === 'upload_asc') {
+        return ta - tb || a.dateLabel.localeCompare(b.dateLabel);
+      }
+      return tb - ta || b.dateLabel.localeCompare(a.dateLabel);
     });
   }, [
     allRows,
@@ -373,6 +488,10 @@ export function StudentSgfLibraryPage() {
     classFilter,
     sessionFilter,
     statusFilter,
+    playerFilter,
+    uploadTimeFilter,
+    uploadDateValue,
+    sortBy,
     searchQuery,
   ]);
 
@@ -877,6 +996,7 @@ export function StudentSgfLibraryPage() {
               type="button"
               onClick={() => {
                 setActiveCategory(tab.id);
+                setPlayerFilter('all');
                 setSelectedKeys(new Set());
               }}
               className={`cursor-pointer rounded-xl px-4 py-2 text-xs font-bold transition ${
@@ -1151,6 +1271,58 @@ export function StudentSgfLibraryPage() {
             )}
           </select>
 
+          <select
+            value={playerFilter}
+            onChange={(e) => setPlayerFilter(e.target.value)}
+            className="max-w-[190px] rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700"
+          >
+            <option value="all">{lib.allPlayers}</option>
+            {playerOptions.map((p) => (
+              <option key={p.name} value={p.name}>
+                {p.name} ({p.count})
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={uploadTimeFilter}
+            onChange={(e) =>
+              setUploadTimeFilter(
+                e.target.value as 'all' | 'today' | '7d' | '30d' | 'date'
+              )
+            }
+            className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700"
+          >
+            <option value="all">{lib.allUploadTimes}</option>
+            <option value="today">{lib.uploadToday}</option>
+            <option value="7d">{lib.uploadLast7Days}</option>
+            <option value="30d">{lib.uploadLast30Days}</option>
+            <option value="date">{lib.uploadSpecificDate}</option>
+          </select>
+
+          {uploadTimeFilter === 'date' && (
+            <input
+              type="date"
+              value={uploadDateValue}
+              onChange={(e) => setUploadDateValue(e.target.value)}
+              className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-800"
+            />
+          )}
+
+          <select
+            value={sortBy}
+            onChange={(e) =>
+              setSortBy(
+                e.target.value as 'upload_desc' | 'upload_asc' | 'player_asc'
+              )
+            }
+            className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700"
+          >
+            <option value="upload_desc">{lib.sortUploadNewest}</option>
+            <option value="upload_asc">{lib.sortUploadOldest}</option>
+            <option value="player_asc">{lib.sortPlayerName}</option>
+          </select>
+
           <input
             type="search"
             value={searchQuery}
@@ -1158,6 +1330,16 @@ export function StudentSgfLibraryPage() {
             placeholder={lib.searchPlaceholder}
             className="w-52 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs text-stone-800"
           />
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="cursor-pointer rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-xs font-semibold text-stone-600 hover:bg-stone-100"
+            >
+              {lib.resetFiltersBtn}
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2 text-xs">
@@ -1242,10 +1424,28 @@ export function StudentSgfLibraryPage() {
 
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <p className="truncate text-sm font-bold text-stone-900">
-                          ● {row.blackName}
-                          {row.whiteName ? ` vs ○ ${row.whiteName}` : ''}
+                        <p className="text-sm font-bold text-stone-900">
+                          <span className="inline-flex items-center gap-1">
+                            <span>●</span>
+                            <span>{row.blackName}</span>
+                          </span>
+                          {row.whiteName && (
+                            <>
+                              <span className="mx-1.5 text-xs font-semibold text-stone-400">
+                                vs
+                              </span>
+                              <span className="inline-flex items-center gap-1">
+                                <span>○</span>
+                                <span>{row.whiteName}</span>
+                              </span>
+                            </>
+                          )}
                         </p>
+                        {row.eventName && (
+                          <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[10px] font-bold text-indigo-800 ring-1 ring-indigo-200/70">
+                            🏆 {row.eventName}
+                          </span>
+                        )}
                         <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
                           {row.boardSize}×{row.boardSize}
                         </span>
@@ -1289,14 +1489,31 @@ export function StudentSgfLibraryPage() {
                           </span>
                         )}
                       </div>
-                      <p className="mt-0.5 text-[11px] text-stone-500">
-                        {row.subtitle} · {row.dateLabel}
-                        {row.gameDoc && (
-                          <>
-                            {' '}
-                            · {row.gameDoc.moves.length} {lib.movesUnit}
-                          </>
+                      <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-stone-500">
+                        <span>
+                          {lib.uploadedAtLabel}: {row.uploadedAtLabel}
+                        </span>
+                        {row.dateLabel &&
+                          row.dateLabel !== '—' &&
+                          row.dateLabel !== row.uploadedDateKey && (
+                            <span>
+                              · {lib.gameDateLabel}: {row.dateLabel}
+                            </span>
+                          )}
+                        {row.source === 'class_game' && row.subtitle && (
+                          <span>· {row.subtitle}</span>
                         )}
+                        {row.gameDoc && (
+                          <span>
+                            · {row.gameDoc.moves.length} {lib.movesUnit}
+                          </span>
+                        )}
+                        {row.source === 'original_doc' &&
+                          row.origDoc?.fileName && (
+                            <span className="max-w-[260px] truncate text-stone-400">
+                              · {row.origDoc.fileName}
+                            </span>
+                          )}
                       </p>
                       {isFailed && rowErrMsg && (
                         <p className="mt-0.5 break-all text-[11px] font-medium text-rose-600">

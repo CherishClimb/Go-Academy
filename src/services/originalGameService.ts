@@ -74,10 +74,57 @@ function normalizeCategory(raw: unknown): OriginalGameCategory {
 }
 
 function extractSgfHeaderProp(sgf: string, prop: string): string | undefined {
-  const re = new RegExp(`(?:^|[;\\s\\]])` + prop + `\\[([^\\]]*)\\]`);
-  const m = sgf.match(re);
+  // SGF root properties live near the start of the file; slicing keeps listing 500+ games instant
+  const head = sgf.length > 2500 ? sgf.slice(0, 2500) : sgf;
+  const re = new RegExp(`(?:^|[;\\s\\]])` + prop + `\\[((?:\\\\.|[^\\]])*)\\]`);
+  const m = head.match(re);
   const val = m?.[1]?.replace(/\\(.)/g, '$1').trim();
   return val || undefined;
+}
+
+function extractPlayersFromFileName(
+  fileName: string
+): { blackName?: string; whiteName?: string } {
+  const stem = fileName
+    .replace(/^.*[/\\]/, '')
+    .replace(/\.sgf$/i, '')
+    .replace(/__[A-Za-z0-9_-]{6,}$/, '')
+    .trim();
+
+  // Fox Weiqi style: `[6Xavi]vs[楚梦弈智88]1747599152030032795`
+  const bracketMatch = stem.match(/\[([^\]]+)\]\s*vs\.?\s*\[([^\]]+)\]/i);
+  if (bracketMatch) {
+    return {
+      blackName: bracketMatch[1].trim() || undefined,
+      whiteName: bracketMatch[2].trim() || undefined,
+    };
+  }
+
+  // Standard export style: `2026-12-27_Black_vs_White` or `Black vs White`
+  const cleaned = stem.replace(/^\d{4}[-_.]\d{1,2}[-_.]\d{1,2}[\s_-]+/, '');
+  const vsMatch = cleaned.match(/^(.+?)(?:[\s_-]+vs\.?[\s_-]+)(.+?)$/i);
+  if (vsMatch) {
+    const b = vsMatch[1].replace(/[_]+/g, ' ').trim();
+    const w = vsMatch[2].replace(/[_]+/g, ' ').trim();
+    if (b && w) return { blackName: b, whiteName: w };
+  }
+  return {};
+}
+
+function formatEventFromSgfHead(sgf: string): string | undefined {
+  const ev = extractSgfHeaderProp(sgf, 'EV');
+  const ro = extractSgfHeaderProp(sgf, 'RO');
+  if (ev) {
+    if (ro && !ev.toLowerCase().includes(ro.toLowerCase())) {
+      return `${ev} · ${ro}`;
+    }
+    return ev;
+  }
+  const gn = extractSgfHeaderProp(sgf, 'GN');
+  if (gn && !/\.sgf$/i.test(gn) && !/^(go game|untitled)$/i.test(gn)) {
+    return gn;
+  }
+  return undefined;
 }
 
 /**
@@ -102,7 +149,14 @@ export function extractSgfMetadata(
     whiteName = parsed.metadata.whiteName || undefined;
     result = parsed.metadata.result || undefined;
     const rootProps = parsed.tree.nodes[parsed.tree.rootNodeId]?.sgfProperties;
-    event = rootProps?.EV?.[0]?.trim() || undefined;
+    const ev = rootProps?.EV?.[0]?.trim();
+    const ro = rootProps?.RO?.[0]?.trim();
+    const gn = rootProps?.GN?.[0]?.trim();
+    if (ev) {
+      event = ro && !ev.toLowerCase().includes(ro.toLowerCase()) ? `${ev} · ${ro}` : ev;
+    } else if (gn && !/\.sgf$/i.test(gn) && !/^(go game|untitled)$/i.test(gn)) {
+      event = gn;
+    }
     date = rootProps?.DT?.[0]?.trim() || undefined;
   } catch {
     // Fallback regex extraction for loose SGF headers
@@ -114,8 +168,14 @@ export function extractSgfMetadata(
     blackName = extractSgfHeaderProp(sgf, 'PB');
     whiteName = extractSgfHeaderProp(sgf, 'PW');
     result = extractSgfHeaderProp(sgf, 'RE');
-    event = extractSgfHeaderProp(sgf, 'EV');
+    event = formatEventFromSgfHead(sgf);
     date = extractSgfHeaderProp(sgf, 'DT');
+  }
+
+  if (!blackName || !whiteName) {
+    const fromName = extractPlayersFromFileName(fileName);
+    if (!blackName && fromName.blackName) blackName = fromName.blackName;
+    if (!whiteName && fromName.whiteName) whiteName = fromName.whiteName;
   }
 
   return {
@@ -137,21 +197,67 @@ function mapOriginalGameDoc(
   data: Record<string, unknown>,
   fallbackFileName?: string
 ): OriginalGameDoc {
+  const fileName =
+    typeof data.fileName === 'string' && data.fileName.trim()
+      ? data.fileName
+      : fallbackFileName || id;
+  const sgf = typeof data.sgf === 'string' ? data.sgf : '';
+
+  let boardSize =
+    typeof data.boardSize === 'number' ? data.boardSize : undefined;
+  let blackName =
+    typeof data.blackName === 'string' && data.blackName.trim()
+      ? data.blackName.trim()
+      : undefined;
+  let whiteName =
+    typeof data.whiteName === 'string' && data.whiteName.trim()
+      ? data.whiteName.trim()
+      : undefined;
+  let result =
+    typeof data.result === 'string' && data.result.trim()
+      ? data.result.trim()
+      : undefined;
+  let event =
+    typeof data.event === 'string' && data.event.trim()
+      ? data.event.trim()
+      : undefined;
+  let date =
+    typeof data.date === 'string' && data.date.trim()
+      ? data.date.trim()
+      : undefined;
+
+  // Backfill metadata on the fly for older originalGames docs that only stored raw SGF
+  if (sgf) {
+    if (boardSize === undefined) {
+      const szRaw = extractSgfHeaderProp(sgf, 'SZ');
+      if (szRaw) {
+        const n = Number.parseInt(szRaw, 10);
+        if (Number.isInteger(n) && n >= 2 && n <= 19) boardSize = n;
+      }
+    }
+    if (!blackName) blackName = extractSgfHeaderProp(sgf, 'PB');
+    if (!whiteName) whiteName = extractSgfHeaderProp(sgf, 'PW');
+    if (!result) result = extractSgfHeaderProp(sgf, 'RE');
+    if (!event) event = formatEventFromSgfHead(sgf);
+    if (!date) date = extractSgfHeaderProp(sgf, 'DT');
+  }
+  if (!blackName || !whiteName) {
+    const fromName = extractPlayersFromFileName(fileName);
+    if (!blackName && fromName.blackName) blackName = fromName.blackName;
+    if (!whiteName && fromName.whiteName) whiteName = fromName.whiteName;
+  }
+
   return {
     gameKey: id,
-    fileName:
-      typeof data.fileName === 'string' && data.fileName.trim()
-        ? data.fileName
-        : fallbackFileName || id,
-    sgf: typeof data.sgf === 'string' ? data.sgf : '',
+    fileName,
+    sgf,
     category: normalizeCategory(data.category),
-    boardSize:
-      typeof data.boardSize === 'number' ? data.boardSize : undefined,
-    blackName: typeof data.blackName === 'string' ? data.blackName : undefined,
-    whiteName: typeof data.whiteName === 'string' ? data.whiteName : undefined,
-    result: typeof data.result === 'string' ? data.result : undefined,
-    event: typeof data.event === 'string' ? data.event : undefined,
-    date: typeof data.date === 'string' ? data.date : undefined,
+    boardSize,
+    blackName,
+    whiteName,
+    result,
+    event,
+    date,
     notes: typeof data.notes === 'string' ? data.notes : undefined,
     tags: Array.isArray(data.tags)
       ? data.tags.filter((v): v is string => typeof v === 'string')
