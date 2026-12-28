@@ -14,6 +14,15 @@ import { importCandidatePack } from '../lib/candidateImport';
 import { parsePuzzlePack } from '../lib/packExport';
 import { exportGameToSgf } from '../lib/sgf';
 import { countVariationNodes } from '../lib/variationTree';
+import {
+  toOriginalAnalysisId,
+  toOriginalGameKey,
+} from './originalGameService';
+import {
+  queryPoolPuzzlesBySourceGame,
+  queryProblemPool,
+  type PoolPuzzleDoc,
+} from './poolService';
 import type { AuthorDraftPuzzle } from '../types/curriculum';
 import type { GameDoc } from '../types/phase3';
 
@@ -245,6 +254,120 @@ export async function listAllGameAnalyses(): Promise<Map<string, GameAnalysisDoc
     });
   }
   return map;
+}
+
+/**
+ * Pure helper: automatically merges approved `problemPool` puzzles (created in Author Mode)
+ * into the `analyses` map keyed by student `gameId` AND original library `orig_<gameKey>`.
+ * Teachers NEVER have to re-import a JSON if they already reviewed puzzles in Author Mode!
+ */
+export function linkPoolPuzzlesToAnalyses(
+  poolPuzzles: readonly PoolPuzzleDoc[],
+  baseAnalyses: Map<string, GameAnalysisDoc>
+): Map<string, GameAnalysisDoc> {
+  const merged = new Map<string, GameAnalysisDoc>(baseAnalyses);
+  const byKey = new Map<string, GameKeyMoment[]>();
+
+  for (const p of poolPuzzles) {
+    if (!p.sourceGame || typeof p.moveNumber !== 'number' || p.moveNumber < 1) {
+      continue;
+    }
+    const moment: GameKeyMoment = {
+      moveNumber: p.moveNumber,
+      kind: classifyMomentKind(p),
+      puzzle: p,
+      savedPoolId: p.id,
+    };
+
+    const keys = new Set<string>();
+    const embeddedId = extractGameIdFromSourceName(p.sourceGame);
+    if (embeddedId) keys.add(embeddedId);
+    keys.add(toOriginalAnalysisId(toOriginalGameKey(p.sourceGame)));
+
+    for (const k of keys) {
+      const arr = byKey.get(k) ?? [];
+      arr.push(moment);
+      byKey.set(k, arr);
+    }
+  }
+
+  for (const [analysisId, poolMoments] of byKey.entries()) {
+    const existing = merged.get(analysisId);
+    const combined = mergeGameKeyMoments(existing?.moments ?? [], poolMoments);
+    merged.set(analysisId, {
+      gameId: analysisId,
+      classId: existing?.classId ?? '',
+      moments: combined,
+      updatedBy: existing?.updatedBy ?? '',
+      updatedAt: existing?.updatedAt ?? null,
+    });
+  }
+
+  return merged;
+}
+
+/**
+ * Loads all explicit `gameAnalyses` AND automatically merges all Author-approved
+ * `problemPool` puzzles that share a `sourceGame` + `moveNumber` (zero duplicate imports!).
+ */
+export async function listMergedGameAnalyses(): Promise<{
+  analyses: Map<string, GameAnalysisDoc>;
+  poolPuzzles: PoolPuzzleDoc[];
+}> {
+  const [rawAnalyses, poolPuzzles] = await Promise.all([
+    listAllGameAnalyses(),
+    queryProblemPool({ maxResults: 500 }),
+  ]);
+  return {
+    analyses: linkPoolPuzzlesToAnalyses(poolPuzzles, rawAnalyses),
+    poolPuzzles,
+  };
+}
+
+/**
+ * Loads key moments for a single game (explicit `gameAnalyses` + auto-linked Author `problemPool` puzzles).
+ */
+export async function getMergedGameAnalysis(
+  analysisId: string,
+  sourceFileName?: string | null
+): Promise<GameKeyMoment[]> {
+  const [explicitDoc, poolByName] = await Promise.all([
+    analysisId ? getGameAnalysis(analysisId) : Promise.resolve(null),
+    sourceFileName
+      ? queryPoolPuzzlesBySourceGame(sourceFileName)
+      : Promise.resolve<PoolPuzzleDoc[]>([]),
+  ]);
+
+  let poolMoments: GameKeyMoment[] = poolByName
+    .filter((p) => typeof p.moveNumber === 'number' && p.moveNumber >= 1)
+    .map((p) => ({
+      moveNumber: p.moveNumber!,
+      kind: classifyMomentKind(p),
+      puzzle: p,
+      savedPoolId: p.id,
+    }));
+
+  // Fallback when sourceFileName had different casing / path formatting in older pool docs
+  if (poolMoments.length === 0 && analysisId.startsWith('orig_')) {
+    const targetKey = analysisId.slice('orig_'.length);
+    const allPool = await queryProblemPool({ maxResults: 500 });
+    poolMoments = allPool
+      .filter(
+        (p) =>
+          Boolean(p.sourceGame) &&
+          typeof p.moveNumber === 'number' &&
+          p.moveNumber >= 1 &&
+          toOriginalGameKey(p.sourceGame!) === targetKey
+      )
+      .map((p) => ({
+        moveNumber: p.moveNumber!,
+        kind: classifyMomentKind(p),
+        puzzle: p,
+        savedPoolId: p.id,
+      }));
+  }
+
+  return mergeGameKeyMoments(explicitDoc?.moments ?? [], poolMoments);
 }
 
 /**

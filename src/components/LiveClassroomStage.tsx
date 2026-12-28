@@ -54,8 +54,8 @@ import {
 import {
   classifyMomentKind,
   getExportableGameSgf,
-  getGameAnalysis,
-  listAllGameAnalyses,
+  getMergedGameAnalysis,
+  listMergedGameAnalyses,
   listSavedStudentGames,
   mergeGameKeyMoments,
   parseKeyMomentsBundle,
@@ -118,6 +118,7 @@ interface IncomingSgfPayload {
   title: string;
   sgf: string;
   sourceCategory?: OriginalGameCategory;
+  sourceFileName?: string | null;
 }
 
 interface LiveClassroomStageProps {
@@ -138,6 +139,7 @@ interface LiveClassroomStageProps {
 interface LoadedSgfState {
   gameId?: string | null;
   sourceCategory?: OriginalGameCategory;
+  sourceFileName?: string | null;
   title: string;
   boardSize: number;
   handicap: number;
@@ -577,22 +579,22 @@ export function LiveClassroomStage({
     [classDoc.id, profile.uid, classroom?.handRaises, classroom?.lastStarAward]
   );
 
-  // Load saved key moments for a student game whenever loadedSgf.gameId changes
+  // Load saved key moments (explicit gameAnalyses + auto-linked Author Problem Pool puzzles!)
   useEffect(() => {
     if (!isTeacherView || !loadedSgf?.gameId) return;
     let cancelled = false;
-    getGameAnalysis(loadedSgf.gameId)
-      .then((docData) => {
+    getMergedGameAnalysis(loadedSgf.gameId, loadedSgf.sourceFileName)
+      .then((moments) => {
         if (cancelled) return;
-        setSgfKeyMoments(docData?.moments ?? []);
+        setSgfKeyMoments(moments);
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [isTeacherView, loadedSgf?.gameId]);
+  }, [isTeacherView, loadedSgf?.gameId, loadedSgf?.sourceFileName]);
 
-  // Handle incoming SGF pushed from Class Games tab or Student SGF Library (starts at Move 0 so teacher replays from the beginning!)
+  // Handle incoming SGF pushed from Class Games tab or Original SGF Library (starts at Move 0 so teacher replays from the beginning!)
   const lastIncomingIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isTeacherView || !incomingSgf) return;
@@ -603,6 +605,7 @@ export function LiveClassroomStage({
       const nextSgf: LoadedSgfState = {
         gameId: incomingSgf.id,
         sourceCategory: incomingSgf.sourceCategory ?? 'student',
+        sourceFileName: incomingSgf.sourceFileName ?? null,
         title:
           incomingSgf.title ||
           `${extracted.blackName || 'Black'} vs ${extracted.whiteName || 'White'}`,
@@ -666,14 +669,14 @@ export function LiveClassroomStage({
     setLibraryLoading(true);
     setError(null);
     try {
-      const [origList, stuList, analysisMap] = await Promise.all([
+      const [origList, stuList, mergedRes] = await Promise.all([
         listOriginalGames(),
         listSavedStudentGames([classDoc.id]),
-        listAllGameAnalyses(),
+        listMergedGameAnalyses(),
       ]);
       setLibraryOrigGames(origList);
       setLibraryStudentGames(stuList);
-      setLibraryAnalyses(analysisMap);
+      setLibraryAnalyses(mergedRes.analyses);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -686,12 +689,14 @@ export function LiveClassroomStage({
     title: string;
     sgf: string;
     category: OriginalGameCategory;
+    sourceFileName?: string | null;
   }) => {
     try {
       const extracted = extractMainLineMoves(item.sgf);
       const nextSgf: LoadedSgfState = {
         gameId: item.analysisId,
         sourceCategory: item.category,
+        sourceFileName: item.sourceFileName ?? null,
         title: item.title,
         boardSize: extracted.boardSize,
         handicap: extracted.handicap,
@@ -3290,6 +3295,7 @@ export function LiveClassroomStage({
                   meta: string;
                   sgf: string;
                   category: OriginalGameCategory;
+                  sourceFileName?: string | null;
                 }[] = [];
 
                 if (libraryCategory === 'student') {
@@ -3304,6 +3310,7 @@ export function LiveClassroomStage({
                       meta: `${g.boardSize}×${g.boardSize} · ${g.moves.length} ${t.sgfLibrary.movesUnit}`,
                       sgf: getExportableGameSgf(g),
                       category: 'student',
+                      sourceFileName: null,
                     });
                   }
                 }
@@ -3323,6 +3330,7 @@ export function LiveClassroomStage({
                     }${orig.date ? ` · ${orig.date}` : ''}`,
                     sgf: orig.sgf,
                     category: orig.category,
+                    sourceFileName: orig.fileName,
                   });
                 }
 

@@ -76,6 +76,7 @@ export function ClassPage() {
     title: string;
     sgf: string;
     sourceCategory?: OriginalGameCategory;
+    sourceFileName?: string | null;
   } | null>(null);
   const [incomingLectureId, setIncomingLectureId] = useState<string | null>(
     null
@@ -266,6 +267,7 @@ export function ClassPage() {
           title,
           sgf: orig.sgf,
           sourceCategory: orig.category,
+          sourceFileName: orig.fileName,
         });
         if (!classDoc.isLive) {
           void updateClass(classDoc.id, { isLive: true });

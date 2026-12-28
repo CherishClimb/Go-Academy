@@ -9,7 +9,7 @@ import {
   extractGameIdFromSourceName,
   formatStudentSgfExportName,
   getExportableGameSgf,
-  listAllGameAnalyses,
+  listMergedGameAnalyses,
   listSavedStudentGames,
   mergeGameKeyMoments,
   parseKeyMomentsBundle,
@@ -157,16 +157,16 @@ export function StudentSgfLibraryPage() {
     const classIds =
       profile.role === 'admin' ? undefined : classes.map((c) => c.id);
     try {
-      const [gameList, origList, analysisMap] = await Promise.all([
+      const [gameList, origList, mergedRes] = await Promise.all([
         profile.role !== 'admin' && classes.length === 0
           ? Promise.resolve<GameDoc[]>([])
           : listSavedStudentGames(classIds),
         listOriginalGames(),
-        listAllGameAnalyses(),
+        listMergedGameAnalyses(),
       ]);
       setGames(gameList);
       setOriginalGames(origList);
-      setAnalyses(analysisMap);
+      setAnalyses(mergedRes.analyses);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -187,13 +187,13 @@ export function StudentSgfLibraryPage() {
         ? Promise.resolve<GameDoc[]>([])
         : listSavedStudentGames(classIds),
       listOriginalGames(),
-      listAllGameAnalyses(),
+      listMergedGameAnalyses(),
     ])
-      .then(([gameList, origList, analysisMap]) => {
+      .then(([gameList, origList, mergedRes]) => {
         if (cancelled) return;
         setGames(gameList);
         setOriginalGames(origList);
-        setAnalyses(analysisMap);
+        setAnalyses(mergedRes.analyses);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -666,7 +666,8 @@ export function StudentSgfLibraryPage() {
             type="button"
             disabled={busy}
             onClick={() => importInputRef.current?.click()}
-            className="cursor-pointer rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+            title={lib.importJsonTooltip}
+            className="cursor-pointer rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50"
           >
             {lib.importJsonBtn}
           </button>

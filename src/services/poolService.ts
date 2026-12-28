@@ -305,3 +305,40 @@ export async function deletePuzzleFromPool(puzzleId: string): Promise<void> {
   const firestore = requireDb();
   await deleteDoc(doc(firestore, 'problemPool', puzzleId));
 }
+
+/**
+ * Fetches approved problemPool puzzles that originated from a specific sourceGame filename
+ * (single equality filter — zero composite index needed, Spark-friendly).
+ */
+export async function queryPoolPuzzlesBySourceGame(
+  sourceGame: string
+): Promise<PoolPuzzleDoc[]> {
+  const clean = sourceGame.trim();
+  if (!clean) return [];
+  const firestore = requireDb();
+  const col = collection(firestore, 'problemPool');
+  const candidates = new Set<string>([clean]);
+  const base = clean.replace(/^.*[/\\]/, '');
+  candidates.add(base);
+  if (!base.toLowerCase().endsWith('.sgf')) {
+    candidates.add(`${base}.sgf`);
+  }
+
+  const snaps = await Promise.all(
+    Array.from(candidates).map((name) =>
+      getDocs(query(col, where('sourceGame', '==', name)))
+    )
+  );
+  const byId = new Map<string, PoolPuzzleDoc>();
+  for (const snap of snaps) {
+    for (const d of snap.docs) {
+      if (byId.has(d.id)) continue;
+      try {
+        byId.set(d.id, mapPoolDoc(d.id, d.data() as Record<string, unknown>));
+      } catch {
+        // Ignore malformed docs
+      }
+    }
+  }
+  return Array.from(byId.values());
+}

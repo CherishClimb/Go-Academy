@@ -1848,10 +1848,11 @@ export function AuthorPage() {
       const nextLoaded: LoadedOriginalSgf[] = [];
       const toSyncCloud: OriginalGameEntry[] = [];
 
+      const batchCategory = activeDraft?.sourceCategory ?? 'pro';
       for (const file of files) {
         const text = (await file.text()).replace(/^\uFEFF/, '');
         if (file.name.toLowerCase().endsWith('.json')) {
-          const entries = parseOriginalGamesBundle(text);
+          const entries = parseOriginalGamesBundle(text, batchCategory);
           for (const entry of entries) {
             const parsed = parseSgf(entry.sgf);
             nextLoaded.push({
@@ -1874,6 +1875,7 @@ export function AuthorPage() {
             gameKey: toOriginalGameKey(file.name),
             fileName: file.name,
             sgf: text,
+            category: batchCategory,
             boardSize: parsed.metadata.boardSize,
             blackName: parsed.metadata.blackName,
             whiteName: parsed.metadata.whiteName,
