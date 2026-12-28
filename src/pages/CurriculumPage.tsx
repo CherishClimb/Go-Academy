@@ -7,7 +7,7 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AuthorGoBoard,
   computeCropBounds,
@@ -57,6 +57,7 @@ import {
   deleteLecture,
   listLectures,
   removePuzzleFromLecture,
+  reorderLectures,
   updateLecture,
   type LectureDoc,
 } from '../services/lectureService';
@@ -157,6 +158,7 @@ export function CurriculumPage() {
     return 'lectures';
   });
   const [poolInitialLevel, setPoolInitialLevel] = useState<'all' | PuzzleLevel>('all');
+  const [focusLectureId, setFocusLectureId] = useState<string | null>(null);
 
   // Shared lectures & classes lists (loaded on demand — Spark free-tier safe)
   const [lectures, setLectures] = useState<LectureDoc[]>([]);
@@ -209,6 +211,18 @@ export function CurriculumPage() {
             {t.curriculum.tabs.lectures} ({lectures.length})
           </button>
 
+          <button
+            type="button"
+            onClick={() => setActiveTab('matrix')}
+            className={`cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition ${
+              activeTab === 'matrix'
+                ? 'bg-stone-900 text-white'
+                : 'text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            {t.curriculum.tabs.matrix}
+          </button>
+
           {isStaff && (
             <>
               <button
@@ -235,18 +249,6 @@ export function CurriculumPage() {
               </button>
             </>
           )}
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('matrix')}
-            className={`cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition ${
-              activeTab === 'matrix'
-                ? 'bg-stone-900 text-white'
-                : 'text-stone-700 hover:bg-stone-100'
-            }`}
-          >
-            {t.curriculum.tabs.matrix}
-          </button>
         </div>
 
         {isStaff && (
@@ -268,6 +270,8 @@ export function CurriculumPage() {
           isStaff={isStaff}
           isAdmin={isAdmin}
           uid={profile?.uid ?? ''}
+          focusLectureId={focusLectureId}
+          onClearFocusLecture={() => setFocusLectureId(null)}
           onRefresh={() => void loadLecturesList()}
           onJumpToPool={(initialLevel?: PuzzleLevel) => {
             setPoolInitialLevel(initialLevel ?? 'all');
@@ -298,7 +302,20 @@ export function CurriculumPage() {
         />
       )}
 
-      {activeTab === 'matrix' && <MatrixView isStaff={isStaff} />}
+      {activeTab === 'matrix' && (
+        <MatrixView
+          isStaff={isStaff}
+          isAdmin={isAdmin}
+          uid={profile?.uid ?? ''}
+          lectures={lectures}
+          classes={classes}
+          onRefreshLectures={() => void loadLecturesList()}
+          onOpenLecture={(lectureId) => {
+            setFocusLectureId(lectureId);
+            setActiveTab('lectures');
+          }}
+        />
+      )}
     </main>
   );
 }
@@ -314,6 +331,8 @@ function LecturesView({
   isStaff,
   isAdmin,
   uid,
+  focusLectureId,
+  onClearFocusLecture,
   onRefresh,
   onJumpToPool,
 }: {
@@ -324,6 +343,8 @@ function LecturesView({
   isStaff: boolean;
   isAdmin: boolean;
   uid: string;
+  focusLectureId?: string | null;
+  onClearFocusLecture?: () => void;
   onRefresh: () => void;
   onJumpToPool: (initialLevel?: PuzzleLevel) => void;
 }) {
@@ -333,9 +354,18 @@ function LecturesView({
     'all'
   );
   const [showCreate, setShowCreate] = useState(false);
-  const [openLectureId, setOpenLectureId] = useState<string | null>(null);
+  const [openLectureId, setOpenLectureId] = useState<string | null>(
+    focusLectureId ?? null
+  );
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (focusLectureId) {
+      setOpenLectureId(focusLectureId);
+      onClearFocusLecture?.();
+    }
+  }, [focusLectureId, onClearFocusLecture]);
 
   // Create lecture form (restricted to 5 taught Academy tiers)
   const [title, setTitle] = useState('');
@@ -3883,16 +3913,59 @@ function ProblemPoolView({
 }
 
 /* ============================================================================
- * TAB 3: EXISTING 5×5 CURRICULUM MATRIX (Preserved Intact)
+ * TAB: INTERACTIVE 5×5 CURRICULUM MATRIX (Directly Connected to Ordered Lectures)
  * ========================================================================== */
-function MatrixView({ isStaff }: { isStaff: boolean }) {
+const PILLAR_DEFAULT_STAGE: Record<CurriculumPillar, PuzzleStage> = {
+  opening: '布局',
+  middle: '中盘',
+  endgame: '收官',
+  tsumego: '中盘',
+  semeai: '中盘',
+};
+
+function MatrixView({
+  isStaff,
+  isAdmin,
+  uid,
+  lectures,
+  classes,
+  onRefreshLectures,
+  onOpenLecture,
+}: {
+  isStaff: boolean;
+  isAdmin: boolean;
+  uid: string;
+  lectures: LectureDoc[];
+  classes: ClassDoc[];
+  onRefreshLectures: () => void;
+  onOpenLecture: (lectureId: string) => void;
+}) {
   const { locale, t } = useI18n();
+  const navigate = useNavigate();
+  const m = t.curriculum.matrixPanel;
   const [baseData, setBaseData] = useState<CurriculumData | null>(null);
   const [overlay, setOverlay] = useState<CurriculumOverlay | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [levelFilter, setLevelFilter] = useState<CurriculumLevel | 'all'>('all');
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
+
+  // Unit drawer interactive state
+  const [newTitle, setNewTitle] = useState('');
+  const [newNotes, setNewNotes] = useState('');
+  const [newIgsUrl, setNewIgsUrl] = useState('');
+  const [newIsTemplate, setNewIsTemplate] = useState(isAdmin);
+  const [attachLectureId, setAttachLectureId] = useState('');
+  const [launchClassId, setLaunchClassId] = useState('');
+  const [unitBusy, setUnitBusy] = useState(false);
+  const [unitNotice, setUnitNotice] = useState<string | null>(null);
+  const [unitError, setUnitError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!launchClassId && classes.length > 0) {
+      setLaunchClassId(classes[0].id);
+    }
+  }, [classes, launchClassId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -3974,6 +4047,41 @@ function MatrixView({ isStaff }: { isStaff: boolean }) {
     return map;
   }, [data]);
 
+  const colByNumber = useMemo(() => {
+    const map = new Map<number, { pillar: CurriculumPillar; label: string }>();
+    if (!data) return map;
+    for (const c of data.columns) map.set(c.col, c);
+    return map;
+  }, [data]);
+
+  const lecturesByUnitId = useMemo(() => {
+    const map = new Map<string, LectureDoc[]>();
+    for (const lec of lectures) {
+      if (!lec.unitId) continue;
+      const arr = map.get(lec.unitId) ?? [];
+      arr.push(lec);
+      map.set(lec.unitId, arr);
+    }
+    for (const arr of map.values()) {
+      arr.sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
+    }
+    return map;
+  }, [lectures]);
+
+  const coverageStats = useMemo(() => {
+    if (!data) return { unitsWithLessons: 0, totalLessons: 0 };
+    let unitsWithLessons = 0;
+    let totalLessons = 0;
+    for (const u of data.units) {
+      const list = lecturesByUnitId.get(u.id) ?? [];
+      if (list.length > 0) {
+        unitsWithLessons += 1;
+        totalLessons += list.length;
+      }
+    }
+    return { unitsWithLessons, totalLessons };
+  }, [data, lecturesByUnitId]);
+
   const selectedUnit = useMemo(
     () =>
       selectedUnitId && data
@@ -3981,6 +4089,21 @@ function MatrixView({ isStaff }: { isStaff: boolean }) {
         : null,
     [selectedUnitId, data]
   );
+
+  const selectedUnitLectures = useMemo(
+    () => (selectedUnit ? lecturesByUnitId.get(selectedUnit.id) ?? [] : []),
+    [selectedUnit, lecturesByUnitId]
+  );
+
+  const attachableLectures = useMemo(() => {
+    if (!selectedUnit) return [];
+    return lectures.filter(
+      (l) =>
+        l.level === selectedUnit.levelTag &&
+        l.unitId !== selectedUnit.id &&
+        (!l.isTemplate || isAdmin)
+    );
+  }, [lectures, selectedUnit, isAdmin]);
 
   const sortedRows = useMemo(
     () =>
@@ -3998,6 +4121,159 @@ function MatrixView({ isStaff }: { isStaff: boolean }) {
     () => (data ? [...data.columns].sort((a, b) => a.col - b.col) : []),
     [data]
   );
+
+  const openUnitDrawer = (unitId: string) => {
+    setSelectedUnitId(unitId);
+    setNewTitle('');
+    setNewNotes('');
+    setNewIgsUrl('');
+    setNewIsTemplate(isAdmin);
+    setAttachLectureId('');
+    setUnitNotice(null);
+    setUnitError(null);
+  };
+
+  const handleCreateUnitLecture = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedUnit || !newTitle.trim() || !uid) return;
+    setUnitBusy(true);
+    setUnitError(null);
+    setUnitNotice(null);
+    try {
+      const colInfo = colByNumber.get(selectedUnit.col);
+      const nextOrder = selectedUnitLectures.length + 1;
+      await createLecture(
+        {
+          title: newTitle.trim(),
+          level: selectedUnit.levelTag,
+          stage: colInfo ? PILLAR_DEFAULT_STAGE[colInfo.pillar] : undefined,
+          moduleName: selectedUnit.title,
+          unitId: selectedUnit.id,
+          order: nextOrder,
+          teacherNotes: newNotes.trim(),
+          igsHomeworkUrl: newIgsUrl.trim(),
+          published: true,
+          isTemplate: isAdmin ? newIsTemplate : false,
+        },
+        uid
+      );
+      setNewTitle('');
+      setNewNotes('');
+      setNewIgsUrl('');
+      setUnitNotice(fmt(m.createdLessonNotice, { num: nextOrder }));
+      onRefreshLectures();
+    } catch (err) {
+      setUnitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnitBusy(false);
+    }
+  };
+
+  const handleAttachExistingLecture = async () => {
+    if (!selectedUnit || !attachLectureId) return;
+    setUnitBusy(true);
+    setUnitError(null);
+    setUnitNotice(null);
+    try {
+      const nextOrder = selectedUnitLectures.length + 1;
+      await updateLecture(attachLectureId, {
+        unitId: selectedUnit.id,
+        moduleName: selectedUnit.title,
+        order: nextOrder,
+      });
+      setAttachLectureId('');
+      setUnitNotice(fmt(m.attachedLessonNotice, { num: nextOrder }));
+      onRefreshLectures();
+    } catch (err) {
+      setUnitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnitBusy(false);
+    }
+  };
+
+  const handleMoveUnitLecture = async (index: number, delta: -1 | 1) => {
+    const targetIdx = index + delta;
+    if (targetIdx < 0 || targetIdx >= selectedUnitLectures.length) return;
+    const reordered = [...selectedUnitLectures];
+    const [item] = reordered.splice(index, 1);
+    reordered.splice(targetIdx, 0, item);
+    if (!isAdmin && reordered.some((l) => l.isTemplate)) {
+      setUnitError(m.templateReorderAdminOnly);
+      return;
+    }
+    setUnitBusy(true);
+    setUnitError(null);
+    try {
+      await reorderLectures(reordered.map((l) => l.id));
+      onRefreshLectures();
+    } catch (err) {
+      setUnitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnitBusy(false);
+    }
+  };
+
+  const handleDetachUnitLecture = async (lec: LectureDoc) => {
+    if (lec.isTemplate && !isAdmin) {
+      setUnitError(m.templateReorderAdminOnly);
+      return;
+    }
+    setUnitBusy(true);
+    setUnitError(null);
+    try {
+      await updateLecture(lec.id, { unitId: null });
+      onRefreshLectures();
+    } catch (err) {
+      setUnitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnitBusy(false);
+    }
+  };
+
+  const handleLaunchInClass = async (lec: LectureDoc) => {
+    if (!launchClassId) return;
+    setUnitBusy(true);
+    setUnitError(null);
+    try {
+      const targetClass = classes.find((c) => c.id === launchClassId);
+      let lectureIdToOpen = lec.id;
+      if (lec.isTemplate) {
+        // Reuse existing clone for this class or clone cleanly so master template stays untouched
+        const existingClone = lectures.find(
+          (l) =>
+            !l.isTemplate &&
+            l.templateId === lec.id &&
+            (l.classId === launchClassId ||
+              Boolean(targetClass?.assignedLectureIds.includes(l.id)))
+        );
+        if (existingClone) {
+          lectureIdToOpen = existingClone.id;
+        } else {
+          lectureIdToOpen = await cloneLectureTemplate({
+            template: lec,
+            targetClassId: launchClassId,
+            targetClassName: targetClass?.name ?? null,
+            actorUid: uid,
+            published: true,
+          });
+          await assignLectureToClass(launchClassId, lectureIdToOpen);
+          onRefreshLectures();
+        }
+      } else if (
+        targetClass &&
+        !targetClass.assignedLectureIds.includes(lec.id)
+      ) {
+        await assignLectureToClass(launchClassId, lec.id);
+      }
+      navigate(
+        `/academy/class/${launchClassId}?tab=live&lectureId=${encodeURIComponent(lectureIdToOpen)}`
+      );
+    } catch (err) {
+      setUnitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnitBusy(false);
+    }
+  };
 
   if (loading) {
     return (
@@ -4018,39 +4294,51 @@ function MatrixView({ isStaff }: { isStaff: boolean }) {
 
   return (
     <section className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setLevelFilter('all')}
-          className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
-            levelFilter === 'all'
-              ? 'bg-stone-900 text-white'
-              : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
-          }`}
-        >
-          {fmt(t.curriculum.allTiers, { count: data.units.length })}
-        </button>
-        {[...data.rows]
-          .sort((a, b) => a.row - b.row)
-          .map((rowMeta) => (
-            <button
-              key={rowMeta.row}
-              type="button"
-              onClick={() => setLevelFilter(rowMeta.levelTag)}
-              className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
-                levelFilter === rowMeta.levelTag
-                  ? 'bg-stone-900 text-white'
-                  : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
-              }`}
-            >
-              {rowMeta.label}
-            </button>
-          ))}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setLevelFilter('all')}
+            className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
+              levelFilter === 'all'
+                ? 'bg-stone-900 text-white'
+                : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            {fmt(t.curriculum.allTiers, { count: data.units.length })}
+          </button>
+          {[...data.rows]
+            .sort((a, b) => a.row - b.row)
+            .map((rowMeta) => (
+              <button
+                key={rowMeta.row}
+                type="button"
+                onClick={() => setLevelFilter(rowMeta.levelTag)}
+                className={`cursor-pointer rounded-full px-3 py-1 text-xs font-semibold ${
+                  levelFilter === rowMeta.levelTag
+                    ? 'bg-stone-900 text-white'
+                    : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                }`}
+              >
+                {rowMeta.label}
+              </button>
+            ))}
+        </div>
+
+        <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
+          {fmt(m.coverageSummary, {
+            units: coverageStats.unitsWithLessons,
+            totalUnits: data.units.length,
+            lessons: coverageStats.totalLessons,
+          })}
+        </span>
       </div>
 
+      <p className="text-xs text-stone-500">{m.introHint}</p>
+
       <div className="overflow-x-auto rounded-2xl border border-stone-200 bg-white shadow-xs">
-        <div className="min-w-[820px]">
-          <div className="grid grid-cols-[180px_repeat(5,minmax(0,1fr))] border-b border-stone-200 bg-stone-50">
+        <div className="min-w-[860px]">
+          <div className="grid grid-cols-[175px_repeat(5,minmax(0,1fr))] border-b border-stone-200 bg-stone-50">
             <div className="p-3.5 text-xs font-semibold uppercase tracking-wide text-stone-500">
               {t.curriculum.tierPillarHeader}
             </div>
@@ -4073,7 +4361,7 @@ function MatrixView({ isStaff }: { isStaff: boolean }) {
             {sortedRows.map((rowMeta) => (
               <div
                 key={rowMeta.row}
-                className="grid grid-cols-[180px_repeat(5,minmax(0,1fr))]"
+                className="grid grid-cols-[175px_repeat(5,minmax(0,1fr))]"
               >
                 <div className="flex flex-col justify-center bg-stone-50/60 p-3.5">
                   <span
@@ -4100,23 +4388,69 @@ function MatrixView({ isStaff }: { isStaff: boolean }) {
                       </div>
                     );
                   }
+                  const unitLecs = lecturesByUnitId.get(unit.id) ?? [];
                   return (
                     <button
                       key={unit.id}
                       type="button"
-                      onClick={() => setSelectedUnitId(unit.id)}
-                      className="flex h-full cursor-pointer flex-col justify-between border-l border-stone-200 bg-white p-3.5 text-left hover:bg-stone-50"
+                      onClick={() => openUnitDrawer(unit.id)}
+                      className={`flex h-full cursor-pointer flex-col justify-between border-l border-stone-200 p-3 text-left transition ${
+                        unitLecs.length > 0
+                          ? 'bg-emerald-50/25 hover:bg-emerald-50/60'
+                          : 'bg-white hover:bg-stone-50'
+                      }`}
                     >
                       <div>
-                        <h2 className="text-sm font-bold leading-snug text-stone-900">
-                          {unit.title}
-                        </h2>
-                        <p className="mt-1 line-clamp-2 text-xs text-stone-600">
-                          {unit.summary}
-                        </p>
+                        <div className="flex items-start justify-between gap-1.5">
+                          <h2 className="text-xs font-bold leading-snug text-stone-900">
+                            {unit.title}
+                          </h2>
+                          <span
+                            className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                              unitLecs.length > 0
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-stone-100 text-stone-500'
+                            }`}
+                          >
+                            {unitLecs.length > 0
+                              ? fmt(m.cellLessonsCount, {
+                                  count: unitLecs.length,
+                                })
+                              : m.cellEmpty}
+                          </span>
+                        </div>
+
+                        {unitLecs.length > 0 ? (
+                          <ul className="mt-2 space-y-1">
+                            {unitLecs.slice(0, 3).map((lec, idx) => (
+                              <li
+                                key={lec.id}
+                                className="flex items-center gap-1 truncate text-[11px] text-stone-700"
+                              >
+                                <span className="shrink-0 rounded bg-amber-100 px-1 text-[10px] font-bold text-amber-900">
+                                  {fmt(m.lessonNumShort, { num: idx + 1 })}
+                                </span>
+                                <span className="truncate font-medium">
+                                  {lec.title}
+                                </span>
+                              </li>
+                            ))}
+                            {unitLecs.length > 3 && (
+                              <li className="text-[10px] font-semibold text-stone-500">
+                                {fmt(m.moreLessons, {
+                                  count: unitLecs.length - 3,
+                                })}
+                              </li>
+                            )}
+                          </ul>
+                        ) : (
+                          <p className="mt-1 line-clamp-2 text-[11px] text-stone-500">
+                            {unit.summary}
+                          </p>
+                        )}
                       </div>
-                      <span className="mt-2 text-[11px] font-medium text-amber-700">
-                        {t.curriculum.detailsCta}
+                      <span className="mt-2 text-[11px] font-semibold text-amber-700">
+                        {isStaff ? m.manageCellCta : t.curriculum.detailsCta}
                       </span>
                     </button>
                   );
@@ -4133,39 +4467,280 @@ function MatrixView({ isStaff }: { isStaff: boolean }) {
           onClick={() => setSelectedUnitId(null)}
         >
           <div
-            className="flex h-full w-full max-w-md flex-col overflow-y-auto bg-white p-6 shadow-xl"
+            className="flex h-full w-full max-w-xl flex-col overflow-y-auto bg-white p-6 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-start justify-between border-b border-stone-200 pb-4">
-              <h2 className="text-lg font-bold text-stone-900">
-                {selectedUnit.title}
-              </h2>
+            <div className="flex items-start justify-between gap-3 border-b border-stone-200 pb-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[10px] font-bold uppercase ${
+                      LEVEL_BADGE_STYLES[selectedUnit.levelTag]
+                    }`}
+                  >
+                    {selectedUnit.levelTag}
+                  </span>
+                  {colByNumber.get(selectedUnit.col) && (
+                    <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[10px] font-semibold text-stone-700">
+                      {colByNumber.get(selectedUnit.col)!.label}
+                    </span>
+                  )}
+                </div>
+                <h2 className="mt-1.5 text-lg font-bold text-stone-900">
+                  {selectedUnit.title}
+                </h2>
+              </div>
               <button
                 type="button"
                 onClick={() => setSelectedUnitId(null)}
-                className="cursor-pointer rounded border border-stone-300 px-2.5 py-1 text-xs font-semibold text-stone-700"
+                className="cursor-pointer rounded-lg border border-stone-300 px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100"
               >
                 {t.common.close}
               </button>
             </div>
-            <p className="mt-4 text-sm text-stone-700">{selectedUnit.summary}</p>
-            <ul className="mt-4 space-y-2">
+
+            <p className="mt-3 text-xs text-stone-600">{selectedUnit.summary}</p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
               {selectedUnit.objectives.map((obj, idx) => (
-                <li
+                <span
                   key={idx}
-                  className="rounded-lg bg-stone-50 px-3 py-2 text-sm text-stone-800"
+                  className="rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] text-stone-700"
                 >
                   {idx + 1}. {obj}
-                </li>
+                </span>
               ))}
-            </ul>
+            </div>
+
+            {unitError && (
+              <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                {unitError}
+              </div>
+            )}
+            {unitNotice && (
+              <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800">
+                ✓ {unitNotice}
+              </div>
+            )}
+
+            {/* Ordered Lectures in this Syllabus Unit */}
+            <div className="mt-5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-stone-900">
+                  {fmt(m.orderedListHeading, {
+                    count: selectedUnitLectures.length,
+                  })}
+                </h3>
+                {isStaff && classes.length > 0 && selectedUnitLectures.length > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-stone-500">
+                      {m.targetClassLabel}
+                    </span>
+                    <select
+                      value={launchClassId}
+                      onChange={(e) => setLaunchClassId(e.target.value)}
+                      className="rounded-md border border-stone-300 bg-white px-2 py-1 text-[11px] font-semibold text-stone-800"
+                    >
+                      {classes.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {selectedUnitLectures.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-stone-300 bg-stone-50 p-4 text-xs text-stone-500">
+                  {m.emptyUnitLessons}
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {selectedUnitLectures.map((lec, idx) => (
+                    <div
+                      key={lec.id}
+                      className="rounded-xl border border-stone-200 bg-stone-50/70 p-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-md bg-amber-600 px-2 py-0.5 text-[11px] font-bold text-white">
+                              {fmt(m.lessonNumBadge, { num: idx + 1 })}
+                            </span>
+                            {lec.isTemplate && (
+                              <span className="rounded-md bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                                {t.curriculum.lectures.templateBadge}
+                              </span>
+                            )}
+                            <span className="text-[11px] text-stone-500">
+                              {fmt(t.curriculum.lectures.puzzlesCount, {
+                                count: lec.puzzleIds.length,
+                              })}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-sm font-bold text-stone-900">
+                            {lec.title}
+                          </p>
+                          {lec.teacherNotes && (
+                            <p className="mt-0.5 line-clamp-2 text-[11px] text-stone-600">
+                              {lec.teacherNotes}
+                            </p>
+                          )}
+                        </div>
+
+                        {isStaff && (
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={unitBusy || idx === 0}
+                              onClick={() => void handleMoveUnitLecture(idx, -1)}
+                              title={t.curriculum.lectures.moveUp}
+                              className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-1 text-[11px] font-bold text-stone-700 hover:bg-stone-100 disabled:opacity-35"
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                unitBusy ||
+                                idx === selectedUnitLectures.length - 1
+                              }
+                              onClick={() => void handleMoveUnitLecture(idx, 1)}
+                              title={t.curriculum.lectures.moveDown}
+                              className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-1 text-[11px] font-bold text-stone-700 hover:bg-stone-100 disabled:opacity-35"
+                            >
+                              ↓
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedUnitId(null);
+                            onOpenLecture(lec.id);
+                          }}
+                          className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 hover:bg-stone-100"
+                        >
+                          ✏️ {m.openEditLectureBtn}
+                        </button>
+                        {isStaff && classes.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={unitBusy || !launchClassId}
+                            onClick={() => void handleLaunchInClass(lec)}
+                            className="cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-40"
+                          >
+                            🚀 {m.launchToClassBtn}
+                          </button>
+                        )}
+                        {isStaff && (!lec.isTemplate || isAdmin) && (
+                          <button
+                            type="button"
+                            disabled={unitBusy}
+                            onClick={() => void handleDetachUnitLecture(lec)}
+                            className="ml-auto cursor-pointer text-[11px] font-semibold text-stone-400 hover:text-rose-600"
+                          >
+                            {m.detachFromUnitBtn}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Staff Quick-Create Next Ordered Lesson in This Unit */}
             {isStaff && (
-              <Link
-                to="/author"
-                className="mt-6 text-xs font-semibold text-amber-700 hover:underline"
-              >
-                {t.curriculum.draftInAuthor}
-              </Link>
+              <div className="mt-6 space-y-4 border-t border-stone-200 pt-5">
+                <form
+                  onSubmit={(e) => void handleCreateUnitLecture(e)}
+                  className="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/50 p-4"
+                >
+                  <h4 className="text-xs font-bold text-amber-950">
+                    {fmt(m.addLessonHeading, {
+                      num: selectedUnitLectures.length + 1,
+                    })}
+                  </h4>
+                  <input
+                    type="text"
+                    required
+                    value={newTitle}
+                    onChange={(e) => setNewTitle(e.target.value)}
+                    placeholder={m.lessonTitlePlaceholder}
+                    className="w-full rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs text-stone-900"
+                  />
+                  <textarea
+                    rows={2}
+                    value={newNotes}
+                    onChange={(e) => setNewNotes(e.target.value)}
+                    placeholder={t.curriculum.lectures.notesPlaceholder}
+                    className="w-full rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs text-stone-900"
+                  />
+                  <input
+                    type="url"
+                    value={newIgsUrl}
+                    onChange={(e) => setNewIgsUrl(e.target.value)}
+                    placeholder={t.curriculum.lectures.igsUrlLabel}
+                    className="w-full rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs text-stone-900"
+                  />
+                  {isAdmin && (
+                    <label className="flex items-center gap-2 text-[11px] font-semibold text-indigo-900">
+                      <input
+                        type="checkbox"
+                        checked={newIsTemplate}
+                        onChange={(e) => setNewIsTemplate(e.target.checked)}
+                      />
+                      {t.curriculum.lectures.markAsTemplateLabel}
+                    </label>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={unitBusy || !newTitle.trim()}
+                    className="w-full cursor-pointer rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-40"
+                  >
+                    +{' '}
+                    {fmt(m.createLessonSubmitBtn, {
+                      num: selectedUnitLectures.length + 1,
+                    })}
+                  </button>
+                </form>
+
+                {/* Quick Attach Existing Lecture */}
+                {attachableLectures.length > 0 && (
+                  <div className="rounded-xl border border-stone-200 bg-stone-50 p-3.5">
+                    <p className="text-xs font-bold text-stone-800">
+                      {m.attachExistingHeading}
+                    </p>
+                    <div className="mt-2 flex items-center gap-2">
+                      <select
+                        value={attachLectureId}
+                        onChange={(e) => setAttachLectureId(e.target.value)}
+                        className="min-w-0 flex-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-800"
+                      >
+                        <option value="">{m.attachExistingPlaceholder}</option>
+                        {attachableLectures.map((l) => (
+                          <option key={l.id} value={l.id}>
+                            {l.isTemplate ? '⭐ ' : ''}
+                            {l.title} ({l.puzzleIds.length})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={unitBusy || !attachLectureId}
+                        onClick={() => void handleAttachExistingLecture()}
+                        className="shrink-0 cursor-pointer rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
+                      >
+                        {m.attachBtn}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>

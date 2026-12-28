@@ -3,6 +3,11 @@ import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import { getExportableGameSgf } from '../services/gameAnalysisService';
+import {
+  fetchOriginalGameByKey,
+  toOriginalAnalysisId,
+  type OriginalGameCategory,
+} from '../services/originalGameService';
 import { ClassGamesPanel } from '../components/ClassGamesPanel';
 import { CleanClassWorkbook } from '../components/CleanClassWorkbook';
 import { LiveClassroomStage } from '../components/LiveClassroomStage';
@@ -70,7 +75,11 @@ export function ClassPage() {
     id: string;
     title: string;
     sgf: string;
+    sourceCategory?: OriginalGameCategory;
   } | null>(null);
+  const [incomingLectureId, setIncomingLectureId] = useState<string | null>(
+    null
+  );
 
   const [students, setStudents] = useState<UserProfile[]>([]);
   const [manageableClasses, setManageableClasses] = useState<ClassDoc[]>([]);
@@ -218,6 +227,7 @@ export function ClassPage() {
           id: g.id,
           title,
           sgf: getExportableGameSgf(g),
+          sourceCategory: 'student',
         });
         if (!classDoc.isLive) {
           void updateClass(classDoc.id, { isLive: true });
@@ -237,6 +247,63 @@ export function ClassPage() {
       cancelled = true;
     };
   }, [canManage, classDoc, reviewGameIdParam, setSearchParams]);
+
+  // Deep-link from Original SGF Library (`?reviewOriginalKey=<gameKey>`) -> auto-open on Live Big Board with annotated key moments
+  const reviewOriginalKeyParam = searchParams.get('reviewOriginalKey');
+  useEffect(() => {
+    if (!canManage || !classDoc || !reviewOriginalKeyParam) return;
+    let cancelled = false;
+    fetchOriginalGameByKey(reviewOriginalKeyParam)
+      .then((orig) => {
+        if (cancelled || !orig) return;
+        const players =
+          orig.blackName || orig.whiteName
+            ? `${orig.blackName || 'Black'} vs ${orig.whiteName || 'White'}`
+            : orig.fileName.replace(/\.sgf$/i, '');
+        const title = `${players}${orig.result ? ` (${orig.result})` : ''}`;
+        setIncomingSgf({
+          id: toOriginalAnalysisId(orig.gameKey),
+          title,
+          sgf: orig.sgf,
+          sourceCategory: orig.category,
+        });
+        if (!classDoc.isLive) {
+          void updateClass(classDoc.id, { isLive: true });
+        }
+        setActiveTab('live');
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.delete('reviewOriginalKey');
+            return next;
+          },
+          { replace: true }
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [canManage, classDoc, reviewOriginalKeyParam, setSearchParams]);
+
+  // Deep-link from 5x5 Matrix / Lectures (`?lectureId=<id>`) -> auto-open that lecture on Live Big Board
+  const lectureIdParam = searchParams.get('lectureId');
+  useEffect(() => {
+    if (!canManage || !classDoc || !lectureIdParam) return;
+    setIncomingLectureId(lectureIdParam);
+    if (!classDoc.isLive) {
+      void updateClass(classDoc.id, { isLive: true });
+    }
+    setActiveTab('live');
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('lectureId');
+        return next;
+      },
+      { replace: true }
+    );
+  }, [canManage, classDoc, lectureIdParam, setSearchParams]);
 
   const studentGameStats = useMemo(() => {
     if (!profile) return { played: 0, won: 0 };
@@ -620,6 +687,8 @@ export function ClassPage() {
             enrolledStudents={enrolledStudents}
             incomingSgf={incomingSgf}
             onClearIncomingSgf={() => setIncomingSgf(null)}
+            incomingLectureId={incomingLectureId}
+            onClearIncomingLectureId={() => setIncomingLectureId(null)}
             onLecturesChanged={() => setLecturesReloadKey((k) => k + 1)}
           />
         ) : (

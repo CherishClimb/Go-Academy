@@ -570,7 +570,8 @@ service cloud.firestore {
         && request.resource.data.fileName.size() > 0
         && request.resource.data.sgf is string
         && request.resource.data.sgf.size() <= 750000;
-      allow delete: if isAdmin();
+      allow delete: if isAdmin()
+        || (isTeacher() && resource.data.updatedBy == request.auth.uid);
     }
 
     // Deny all other paths by default until later phases add games/boards.

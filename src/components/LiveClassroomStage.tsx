@@ -53,14 +53,24 @@ import {
 } from '../services/gameService';
 import {
   classifyMomentKind,
+  getExportableGameSgf,
   getGameAnalysis,
+  listAllGameAnalyses,
+  listSavedStudentGames,
   mergeGameKeyMoments,
   parseKeyMomentsBundle,
   saveGameAnalysis,
   updateGameMomentMeta,
+  type GameAnalysisDoc,
   type GameKeyMoment,
   type KeyMomentKind,
 } from '../services/gameAnalysisService';
+import {
+  listOriginalGames,
+  toOriginalAnalysisId,
+  type OriginalGameCategory,
+  type OriginalGameDoc,
+} from '../services/originalGameService';
 import {
   addPuzzleToLecture,
   cloneLectureTemplate,
@@ -107,6 +117,7 @@ interface IncomingSgfPayload {
   id: string;
   title: string;
   sgf: string;
+  sourceCategory?: OriginalGameCategory;
 }
 
 interface LiveClassroomStageProps {
@@ -115,14 +126,18 @@ interface LiveClassroomStageProps {
   isTeacherView: boolean;
   lectures: readonly LectureDoc[];
   enrolledStudents: readonly UserProfile[];
-  /** Optional SGF game pushed directly from the Class Games tab or Student SGF Library for live review. */
+  /** Optional SGF game pushed directly from the Class Games tab or Original SGF Library for live review. */
   incomingSgf?: IncomingSgfPayload | null;
   onClearIncomingSgf?: () => void;
+  /** Optional lecture ID deep-linked from 5x5 Matrix / Lectures to load immediately on the live board. */
+  incomingLectureId?: string | null;
+  onClearIncomingLectureId?: () => void;
   onLecturesChanged?: () => void;
 }
 
 interface LoadedSgfState {
   gameId?: string | null;
+  sourceCategory?: OriginalGameCategory;
   title: string;
   boardSize: number;
   handicap: number;
@@ -195,6 +210,8 @@ export function LiveClassroomStage({
   enrolledStudents,
   incomingSgf,
   onClearIncomingSgf,
+  incomingLectureId,
+  onClearIncomingLectureId,
   onLecturesChanged,
 }: LiveClassroomStageProps) {
   const { t } = useI18n();
@@ -228,6 +245,20 @@ export function LiveClassroomStage({
   const [pushedPuzzle, setPushedPuzzle] = useState<PoolPuzzleDoc | null>(null);
   const boardSectionRef = useRef<HTMLDivElement | null>(null);
   const momentsJsonInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Lazy Original SGF Library Quick-Picker Modal (teacher only, fetched on demand!)
+  const [showLibraryPicker, setShowLibraryPicker] = useState(false);
+  const [libraryLoading, setLibraryLoading] = useState(false);
+  const [libraryCategory, setLibraryCategory] =
+    useState<OriginalGameCategory>('pro');
+  const [librarySearch, setLibrarySearch] = useState('');
+  const [libraryOrigGames, setLibraryOrigGames] = useState<OriginalGameDoc[]>(
+    []
+  );
+  const [libraryStudentGames, setLibraryStudentGames] = useState<GameDoc[]>([]);
+  const [libraryAnalyses, setLibraryAnalyses] = useState<
+    Map<string, GameAnalysisDoc>
+  >(() => new Map());
 
   // Teacher console controls
   const [consoleTab, setConsoleTab] = useState<
@@ -530,7 +561,7 @@ export function LiveClassroomStage({
           puzzleIndex: moveIndex,
           title: `${sgfState.title} (#${moveIndex}/${sgfState.moves.length})`,
           objective: '',
-          sourceCategory: 'student',
+          sourceCategory: sgfState.sourceCategory ?? 'student',
           boardSize: sgfState.boardSize,
           toPlay: snap.toPlay,
           baseStones: snap.stones,
@@ -571,6 +602,7 @@ export function LiveClassroomStage({
       const extracted = extractMainLineMoves(incomingSgf.sgf);
       const nextSgf: LoadedSgfState = {
         gameId: incomingSgf.id,
+        sourceCategory: incomingSgf.sourceCategory ?? 'student',
         title:
           incomingSgf.title ||
           `${extracted.blackName || 'Black'} vs ${extracted.whiteName || 'White'}`,
@@ -613,6 +645,69 @@ export function LiveClassroomStage({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingLecture(false);
+    }
+  };
+
+  // Auto-load lecture when deep-linked from 5x5 Matrix / Lectures (`?lectureId=...`)
+  const lastIncomingLectureRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isTeacherView || !incomingLectureId) return;
+    if (lastIncomingLectureRef.current === incomingLectureId) return;
+    const match = orderedLectures.all.find((l) => l.id === incomingLectureId);
+    if (!match) return;
+    lastIncomingLectureRef.current = incomingLectureId;
+    void handleSelectLecture(incomingLectureId);
+    onClearIncomingLectureId?.();
+  }, [isTeacherView, incomingLectureId, orderedLectures.all, onClearIncomingLectureId]);
+
+  // Open Original SGF Library Quick-Picker inside Live Classroom (Spark-safe lazy fetch on click)
+  const handleOpenLibraryPicker = async () => {
+    setShowLibraryPicker(true);
+    setLibraryLoading(true);
+    setError(null);
+    try {
+      const [origList, stuList, analysisMap] = await Promise.all([
+        listOriginalGames(),
+        listSavedStudentGames([classDoc.id]),
+        listAllGameAnalyses(),
+      ]);
+      setLibraryOrigGames(origList);
+      setLibraryStudentGames(stuList);
+      setLibraryAnalyses(analysisMap);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLibraryLoading(false);
+    }
+  };
+
+  const handlePickFromLibrary = async (item: {
+    analysisId: string;
+    title: string;
+    sgf: string;
+    category: OriginalGameCategory;
+  }) => {
+    try {
+      const extracted = extractMainLineMoves(item.sgf);
+      const nextSgf: LoadedSgfState = {
+        gameId: item.analysisId,
+        sourceCategory: item.category,
+        title: item.title,
+        boardSize: extracted.boardSize,
+        handicap: extracted.handicap,
+        moves: extracted.moves,
+        moveIndex: 0,
+      };
+      const existingMoments = libraryAnalyses.get(item.analysisId)?.moments ?? [];
+      setLoadedSgf(nextSgf);
+      setSgfKeyMoments(existingMoments);
+      setActiveKeyMomentMove(null);
+      setPushedPuzzle(null);
+      setActiveTreePath([]);
+      setShowLibraryPicker(false);
+      await broadcastSgfState(nextSgf, 0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -663,6 +758,7 @@ export function LiveClassroomStage({
           : file.name.replace(/\.sgf$/i, '');
       const nextSgf: LoadedSgfState = {
         gameId: null,
+        sourceCategory: 'teacher',
         title: label,
         boardSize: extracted.boardSize,
         handicap: extracted.handicap,
@@ -706,7 +802,7 @@ export function LiveClassroomStage({
     const puzzleDoc: PoolPuzzleDoc = {
       ...moment.puzzle,
       title: fmt(ls.replay.bannerTitle, { num: moveNumber, kind: kindLabel }),
-      sourceCategory: 'student',
+      sourceCategory: loadedSgf.sourceCategory ?? 'student',
       commercialUse: true,
       createdBy: profile.uid,
       updatedBy: profile.uid,
@@ -763,7 +859,10 @@ export function LiveClassroomStage({
       const incoming: GameKeyMoment[] = puzzles.map((p) => ({
         moveNumber: p.moveNumber!,
         kind: classifyMomentKind(p),
-        puzzle: { ...p, sourceCategory: 'student' },
+        puzzle: {
+          ...p,
+          sourceCategory: loadedSgf.sourceCategory ?? 'student',
+        },
         savedPoolId: null,
       }));
       const merged = mergeGameKeyMoments(sgfKeyMoments, incoming);
@@ -876,7 +975,7 @@ export function LiveClassroomStage({
           objective:
             m.puzzle.objective?.trim() ||
             t.author.tagging.studio.objectivePresets.bestNext,
-          sourceCategory: 'student',
+          sourceCategory: loadedSgf.sourceCategory ?? 'student',
           level: classDoc.tier,
           levels: [classDoc.tier],
           status: 'ready',
@@ -1924,7 +2023,7 @@ export function LiveClassroomStage({
               <optgroup label={ls.assignedLecturesGroup}>
                 {orderedLectures.assigned.map((lec) => (
                   <option key={lec.id} value={lec.id}>
-                    ★ {lec.title} ({lec.puzzleIds.length})
+                    ★ #{lec.order} · {lec.title} ({lec.puzzleIds.length})
                   </option>
                 ))}
               </optgroup>
@@ -1933,7 +2032,7 @@ export function LiveClassroomStage({
               <optgroup label={ls.allLecturesGroup}>
                 {orderedLectures.others.map((lec) => (
                   <option key={lec.id} value={lec.id}>
-                    {lec.title} ({lec.puzzleIds.length})
+                    #{lec.order} · {lec.title} ({lec.puzzleIds.length})
                   </option>
                 ))}
               </optgroup>
@@ -1994,6 +2093,13 @@ export function LiveClassroomStage({
               e.target.value = '';
             }}
           />
+          <button
+            type="button"
+            onClick={() => void handleOpenLibraryPicker()}
+            className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100"
+          >
+            📚 {ls.openSgfLibraryBtn}
+          </button>
           <button
             type="button"
             onClick={() => sgfFileRef.current?.click()}
@@ -3109,6 +3215,174 @@ export function LiveClassroomStage({
           </div>
         </div>
       </div>
+
+      {/* Original SGF Library Quick-Picker Modal (Student / Pro / Teacher annotated games) */}
+      {showLibraryPicker && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/45 p-4"
+          onClick={() => setShowLibraryPicker(false)}
+        >
+          <div
+            className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-stone-200 px-5 py-3.5">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">
+                  📚 {ls.libraryPickerTitle}
+                </h3>
+                <p className="text-[11px] text-stone-500">
+                  {ls.libraryPickerSubtitle}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLibraryPicker(false)}
+                className="cursor-pointer rounded-lg border border-stone-300 px-2.5 py-1 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+              >
+                {t.common.close}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 bg-stone-50 px-5 py-2.5">
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    { id: 'student' as const, icon: '👦', label: t.sgfLibrary.tabStudent },
+                    { id: 'pro' as const, icon: '🏆', label: t.sgfLibrary.tabPro },
+                    { id: 'teacher' as const, icon: '👨‍🏫', label: t.sgfLibrary.tabTeacher },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setLibraryCategory(tab.id)}
+                    className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                      libraryCategory === tab.id
+                        ? 'bg-stone-900 text-white'
+                        : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                    }`}
+                  >
+                    {tab.icon} {tab.label}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="search"
+                value={librarySearch}
+                onChange={(e) => setLibrarySearch(e.target.value)}
+                placeholder={t.sgfLibrary.searchPlaceholder}
+                className="w-44 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs text-stone-800"
+              />
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4">
+              {libraryLoading ? (
+                <p className="py-10 text-center text-xs text-stone-500">
+                  {t.common.loading}
+                </p>
+              ) : (() => {
+                const q = librarySearch.trim().toLowerCase();
+                const items: {
+                  key: string;
+                  analysisId: string;
+                  title: string;
+                  meta: string;
+                  sgf: string;
+                  category: OriginalGameCategory;
+                }[] = [];
+
+                if (libraryCategory === 'student') {
+                  for (const g of libraryStudentGames) {
+                    const title = `${g.blackName} vs ${g.whiteName ?? 'White'}${
+                      g.result && g.result !== 'Pending' ? ` (${g.result})` : ''
+                    }`;
+                    items.push({
+                      key: `stu_${g.id}`,
+                      analysisId: g.id,
+                      title,
+                      meta: `${g.boardSize}×${g.boardSize} · ${g.moves.length} ${t.sgfLibrary.movesUnit}`,
+                      sgf: getExportableGameSgf(g),
+                      category: 'student',
+                    });
+                  }
+                }
+                for (const orig of libraryOrigGames) {
+                  if (orig.category !== libraryCategory) continue;
+                  const players =
+                    orig.blackName || orig.whiteName
+                      ? `${orig.blackName || 'Black'} vs ${orig.whiteName || 'White'}`
+                      : orig.fileName.replace(/\.sgf$/i, '');
+                  const title = `${players}${orig.result ? ` (${orig.result})` : ''}`;
+                  items.push({
+                    key: `orig_${orig.gameKey}`,
+                    analysisId: toOriginalAnalysisId(orig.gameKey),
+                    title,
+                    meta: `${orig.boardSize ?? 19}×${orig.boardSize ?? 19}${
+                      orig.event ? ` · ${orig.event}` : ''
+                    }${orig.date ? ` · ${orig.date}` : ''}`,
+                    sgf: orig.sgf,
+                    category: orig.category,
+                  });
+                }
+
+                const filtered = q
+                  ? items.filter((it) =>
+                      `${it.title} ${it.meta}`.toLowerCase().includes(q)
+                    )
+                  : items;
+
+                if (filtered.length === 0) {
+                  return (
+                    <p className="py-10 text-center text-xs text-stone-500">
+                      {t.sgfLibrary.emptyTitle}
+                    </p>
+                  );
+                }
+
+                return (
+                  <div className="divide-y divide-stone-100 rounded-xl border border-stone-200">
+                    {filtered.map((it) => {
+                      const momentsCount =
+                        libraryAnalyses.get(it.analysisId)?.moments.length ?? 0;
+                      return (
+                        <button
+                          key={it.key}
+                          type="button"
+                          onClick={() => void handlePickFromLibrary(it)}
+                          className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-amber-50/70"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-bold text-stone-900">
+                              {it.title}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-stone-500">
+                              {it.meta}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {momentsCount > 0 && (
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-900">
+                                ✨{' '}
+                                {fmt(t.sgfLibrary.momentsReadyBadge, {
+                                  count: momentsCount,
+                                })}
+                              </span>
+                            )}
+                            <span className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white">
+                              {ls.libraryPickBtn}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

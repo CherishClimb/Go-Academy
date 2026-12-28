@@ -1,23 +1,37 @@
 import {
+  collection,
+  deleteDoc,
   doc,
   getDoc,
+  getDocs,
   serverTimestamp,
+  updateDoc,
   writeBatch,
   type Timestamp,
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
+import { parseSgf } from '../lib/sgf';
+
+export type OriginalGameCategory = 'student' | 'pro' | 'teacher';
 
 export interface OriginalGameEntry {
   gameKey: string;
   fileName: string;
   sgf: string;
+  /** Defaults to 'pro' for historical Colab pro-game batches when omitted. */
+  category?: OriginalGameCategory;
   boardSize?: number;
   blackName?: string;
   whiteName?: string;
   result?: string;
+  event?: string;
+  date?: string;
+  notes?: string;
+  tags?: string[];
 }
 
 export interface OriginalGameDoc extends OriginalGameEntry {
+  category: OriginalGameCategory;
   updatedBy: string;
   updatedAt: Timestamp | null;
 }
@@ -45,10 +59,116 @@ export function toOriginalGameKey(rawName: string): string {
 }
 
 /**
+ * Analysis document ID inside `gameAnalyses/{id}` for an Original Game Library entry.
+ * Prefixed with `orig_` so it never collides with live student `games/{gameId}`.
+ */
+export function toOriginalAnalysisId(gameKey: string): string {
+  return `orig_${gameKey}`;
+}
+
+function normalizeCategory(raw: unknown): OriginalGameCategory {
+  if (raw === 'student' || raw === 'teacher' || raw === 'pro') {
+    return raw;
+  }
+  return 'pro';
+}
+
+function extractSgfHeaderProp(sgf: string, prop: string): string | undefined {
+  const re = new RegExp(`(?:^|[;\\s\\]])` + prop + `\\[([^\\]]*)\\]`);
+  const m = sgf.match(re);
+  const val = m?.[1]?.replace(/\\(.)/g, '$1').trim();
+  return val || undefined;
+}
+
+/**
+ * Extracts clean metadata (players, result, boardSize, event, date) from a raw SGF string.
+ */
+export function extractSgfMetadata(
+  sgf: string,
+  fileName: string,
+  category: OriginalGameCategory = 'pro'
+): OriginalGameEntry {
+  let boardSize: number | undefined;
+  let blackName: string | undefined;
+  let whiteName: string | undefined;
+  let result: string | undefined;
+  let event: string | undefined;
+  let date: string | undefined;
+
+  try {
+    const parsed = parseSgf(sgf);
+    boardSize = parsed.metadata.boardSize;
+    blackName = parsed.metadata.blackName || undefined;
+    whiteName = parsed.metadata.whiteName || undefined;
+    result = parsed.metadata.result || undefined;
+    const rootProps = parsed.tree.nodes[parsed.tree.rootNodeId]?.sgfProperties;
+    event = rootProps?.EV?.[0]?.trim() || undefined;
+    date = rootProps?.DT?.[0]?.trim() || undefined;
+  } catch {
+    // Fallback regex extraction for loose SGF headers
+    const szRaw = extractSgfHeaderProp(sgf, 'SZ');
+    if (szRaw) {
+      const n = Number.parseInt(szRaw, 10);
+      if (Number.isInteger(n) && n >= 2 && n <= 19) boardSize = n;
+    }
+    blackName = extractSgfHeaderProp(sgf, 'PB');
+    whiteName = extractSgfHeaderProp(sgf, 'PW');
+    result = extractSgfHeaderProp(sgf, 'RE');
+    event = extractSgfHeaderProp(sgf, 'EV');
+    date = extractSgfHeaderProp(sgf, 'DT');
+  }
+
+  return {
+    gameKey: toOriginalGameKey(fileName),
+    fileName,
+    sgf: sgf.trim(),
+    category,
+    boardSize,
+    blackName,
+    whiteName,
+    result,
+    event,
+    date,
+  };
+}
+
+function mapOriginalGameDoc(
+  id: string,
+  data: Record<string, unknown>,
+  fallbackFileName?: string
+): OriginalGameDoc {
+  return {
+    gameKey: id,
+    fileName:
+      typeof data.fileName === 'string' && data.fileName.trim()
+        ? data.fileName
+        : fallbackFileName || id,
+    sgf: typeof data.sgf === 'string' ? data.sgf : '',
+    category: normalizeCategory(data.category),
+    boardSize:
+      typeof data.boardSize === 'number' ? data.boardSize : undefined,
+    blackName: typeof data.blackName === 'string' ? data.blackName : undefined,
+    whiteName: typeof data.whiteName === 'string' ? data.whiteName : undefined,
+    result: typeof data.result === 'string' ? data.result : undefined,
+    event: typeof data.event === 'string' ? data.event : undefined,
+    date: typeof data.date === 'string' ? data.date : undefined,
+    notes: typeof data.notes === 'string' ? data.notes : undefined,
+    tags: Array.isArray(data.tags)
+      ? data.tags.filter((v): v is string => typeof v === 'string')
+      : undefined,
+    updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
+    updatedAt: (data.updatedAt as Timestamp | null) ?? null,
+  };
+}
+
+/**
  * Parses a Colab-generated `original_games_*.json` bundle into OriginalGameEntry[].
  * Supports `{ schemaVersion: 1, games: [...] }` or a raw array of `{ fileName, sgf }`.
  */
-export function parseOriginalGamesBundle(rawText: string): OriginalGameEntry[] {
+export function parseOriginalGamesBundle(
+  rawText: string,
+  defaultCategory: OriginalGameCategory = 'pro'
+): OriginalGameEntry[] {
   const parsed: unknown = JSON.parse(rawText.replace(/^\uFEFF/, ''));
   const rawList = Array.isArray(parsed)
     ? parsed
@@ -78,17 +198,40 @@ export function parseOriginalGamesBundle(rawText: string): OriginalGameEntry[] {
     const sgf = typeof obj.sgf === 'string' ? obj.sgf.trim() : '';
     if (!fileName || !sgf) continue;
 
-    out.push({
-      gameKey: toOriginalGameKey(fileName),
-      fileName,
+    const extracted = extractSgfMetadata(
       sgf,
+      fileName,
+      obj.category === 'student' || obj.category === 'teacher' || obj.category === 'pro'
+        ? obj.category
+        : defaultCategory
+    );
+
+    out.push({
+      ...extracted,
       boardSize:
         typeof obj.boardSize === 'number' && Number.isInteger(obj.boardSize)
           ? obj.boardSize
-          : undefined,
-      blackName: typeof obj.blackName === 'string' ? obj.blackName : undefined,
-      whiteName: typeof obj.whiteName === 'string' ? obj.whiteName : undefined,
-      result: typeof obj.result === 'string' ? obj.result : undefined,
+          : extracted.boardSize,
+      blackName:
+        typeof obj.blackName === 'string' && obj.blackName.trim()
+          ? obj.blackName.trim()
+          : extracted.blackName,
+      whiteName:
+        typeof obj.whiteName === 'string' && obj.whiteName.trim()
+          ? obj.whiteName.trim()
+          : extracted.whiteName,
+      result:
+        typeof obj.result === 'string' && obj.result.trim()
+          ? obj.result.trim()
+          : extracted.result,
+      event:
+        typeof obj.event === 'string' && obj.event.trim()
+          ? obj.event.trim()
+          : extracted.event,
+      date:
+        typeof obj.date === 'string' && obj.date.trim()
+          ? obj.date.trim()
+          : extracted.date,
     });
   }
 
@@ -116,10 +259,12 @@ export async function saveOriginalGamesBatch(
     const batch = writeBatch(firestore);
     for (const entry of chunk) {
       const key = entry.gameKey || toOriginalGameKey(entry.fileName);
+      const category = normalizeCategory(entry.category);
       const payload: Record<string, unknown> = {
         gameKey: key,
         fileName: entry.fileName,
         sgf: entry.sgf,
+        category,
         updatedBy: actorUid,
         updatedAt: serverTimestamp(),
       };
@@ -127,11 +272,16 @@ export async function saveOriginalGamesBatch(
       if (entry.blackName) payload.blackName = entry.blackName;
       if (entry.whiteName) payload.whiteName = entry.whiteName;
       if (entry.result) payload.result = entry.result;
+      if (entry.event) payload.event = entry.event;
+      if (entry.date) payload.date = entry.date;
+      if (entry.notes) payload.notes = entry.notes;
+      if (entry.tags && entry.tags.length > 0) payload.tags = entry.tags;
 
       batch.set(doc(firestore, 'originalGames', key), payload, { merge: true });
       memoryCache.set(key, {
         ...entry,
         gameKey: key,
+        category,
         updatedBy: actorUid,
         updatedAt: null,
       });
@@ -159,19 +309,95 @@ export async function fetchOriginalGame(
     memoryCache.set(key, null);
     return null;
   }
-  const data = snap.data() as Record<string, unknown>;
-  const result: OriginalGameDoc = {
-    gameKey: snap.id,
-    fileName: typeof data.fileName === 'string' ? data.fileName : sourceGame,
-    sgf: typeof data.sgf === 'string' ? data.sgf : '',
-    boardSize:
-      typeof data.boardSize === 'number' ? data.boardSize : undefined,
-    blackName: typeof data.blackName === 'string' ? data.blackName : undefined,
-    whiteName: typeof data.whiteName === 'string' ? data.whiteName : undefined,
-    result: typeof data.result === 'string' ? data.result : undefined,
-    updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
-    updatedAt: (data.updatedAt as Timestamp | null) ?? null,
-  };
+  const result = mapOriginalGameDoc(
+    snap.id,
+    snap.data() as Record<string, unknown>,
+    sourceGame
+  );
   memoryCache.set(key, result);
   return result;
+}
+
+/**
+ * Fetches a single original SGF directly by its Firestore `gameKey`.
+ */
+export async function fetchOriginalGameByKey(
+  gameKey: string
+): Promise<OriginalGameDoc | null> {
+  const key = gameKey.trim();
+  if (!key) return null;
+  if (memoryCache.has(key)) {
+    return memoryCache.get(key) ?? null;
+  }
+  const firestore = requireDb();
+  const snap = await getDoc(doc(firestore, 'originalGames', key));
+  if (!snap.exists()) {
+    memoryCache.set(key, null);
+    return null;
+  }
+  const result = mapOriginalGameDoc(
+    snap.id,
+    snap.data() as Record<string, unknown>
+  );
+  memoryCache.set(key, result);
+  return result;
+}
+
+/**
+ * Spark-safe on-demand list of all original games in the academy library (teachers & admins only).
+ */
+export async function listOriginalGames(): Promise<OriginalGameDoc[]> {
+  const firestore = requireDb();
+  const snap = await getDocs(collection(firestore, 'originalGames'));
+  const list: OriginalGameDoc[] = [];
+  for (const d of snap.docs) {
+    const mapped = mapOriginalGameDoc(d.id, d.data() as Record<string, unknown>);
+    memoryCache.set(mapped.gameKey, mapped);
+    list.push(mapped);
+  }
+  return list.sort((a, b) => {
+    const ta = a.updatedAt?.toMillis() ?? 0;
+    const tb = b.updatedAt?.toMillis() ?? 0;
+    if (tb !== ta) return tb - ta;
+    return (b.date ?? '').localeCompare(a.date ?? '');
+  });
+}
+
+/**
+ * Updates category or metadata on an existing original game record.
+ */
+export async function updateOriginalGameMeta(
+  gameKey: string,
+  patch: Partial<
+    Pick<
+      OriginalGameDoc,
+      'category' | 'blackName' | 'whiteName' | 'result' | 'event' | 'date' | 'notes'
+    >
+  >,
+  actorUid: string
+): Promise<void> {
+  const firestore = requireDb();
+  const payload: Record<string, unknown> = {
+    updatedBy: actorUid,
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.category !== undefined) payload.category = patch.category;
+  if (patch.blackName !== undefined) payload.blackName = patch.blackName.trim();
+  if (patch.whiteName !== undefined) payload.whiteName = patch.whiteName.trim();
+  if (patch.result !== undefined) payload.result = patch.result.trim();
+  if (patch.event !== undefined) payload.event = patch.event.trim();
+  if (patch.date !== undefined) payload.date = patch.date.trim();
+  if (patch.notes !== undefined) payload.notes = patch.notes.trim();
+
+  await updateDoc(doc(firestore, 'originalGames', gameKey), payload);
+  const cached = memoryCache.get(gameKey);
+  if (cached) {
+    memoryCache.set(gameKey, { ...cached, ...patch, updatedBy: actorUid });
+  }
+}
+
+export async function deleteOriginalGame(gameKey: string): Promise<void> {
+  const firestore = requireDb();
+  await deleteDoc(doc(firestore, 'originalGames', gameKey));
+  memoryCache.delete(gameKey);
 }

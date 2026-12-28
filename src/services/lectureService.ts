@@ -27,6 +27,8 @@ export interface LectureDoc {
   stage?: PuzzleStage;
   /** Guojuan IGS-style curriculum module/group (e.g. "Opening Principles", "Life & Death"). */
   moduleName: string;
+  /** Optional 5x5 Curriculum Matrix unit ID (e.g. "beginner-opening"). */
+  unitId?: string | null;
   /** Ordered puzzle IDs referencing problemPool/{puzzleId}. */
   puzzleIds: string[];
   teacherNotes: string;
@@ -50,6 +52,7 @@ export interface CreateLectureInput {
   level: TaughtLevel;
   stage?: PuzzleStage;
   moduleName: string;
+  unitId?: string | null;
   puzzleIds?: string[];
   teacherNotes?: string;
   igsHomeworkUrl?: string;
@@ -66,6 +69,7 @@ export interface UpdateLectureInput {
   level?: TaughtLevel;
   stage?: PuzzleStage | null;
   moduleName?: string;
+  unitId?: string | null;
   puzzleIds?: string[];
   teacherNotes?: string;
   igsHomeworkUrl?: string;
@@ -102,6 +106,10 @@ function mapLectureDoc(id: string, data: Record<string, unknown>): LectureDoc {
       typeof data.moduleName === 'string' && data.moduleName.trim()
         ? data.moduleName.trim()
         : 'General',
+    unitId:
+      typeof data.unitId === 'string' && data.unitId.trim()
+        ? data.unitId.trim()
+        : null,
     puzzleIds: Array.isArray(data.puzzleIds)
       ? data.puzzleIds.filter((v): v is string => typeof v === 'string')
       : [],
@@ -180,6 +188,7 @@ export async function createLecture(
     title: input.title.trim(),
     level: input.level,
     moduleName: input.moduleName.trim() || 'General',
+    unitId: input.unitId?.trim() || null,
     puzzleIds: Array.isArray(input.puzzleIds) ? [...input.puzzleIds] : [],
     teacherNotes: input.teacherNotes?.trim() ?? '',
     igsHomeworkUrl: input.igsHomeworkUrl?.trim() ?? '',
@@ -219,6 +228,7 @@ export async function cloneLectureTemplate(input: {
       level: input.template.level,
       stage: input.template.stage,
       moduleName: input.template.moduleName,
+      unitId: input.template.unitId ?? null,
       puzzleIds: [...input.template.puzzleIds],
       teacherNotes: input.template.teacherNotes,
       igsHomeworkUrl: input.template.igsHomeworkUrl,
@@ -248,6 +258,9 @@ export async function updateLecture(
   }
   if (updates.moduleName !== undefined) {
     payload.moduleName = updates.moduleName.trim() || 'General';
+  }
+  if (updates.unitId !== undefined) {
+    payload.unitId = updates.unitId ? updates.unitId.trim() : null;
   }
   if (updates.puzzleIds !== undefined) payload.puzzleIds = updates.puzzleIds;
   if (updates.teacherNotes !== undefined) {
@@ -291,4 +304,21 @@ export async function removePuzzleFromLecture(
 export async function deleteLecture(lectureId: string): Promise<void> {
   const firestore = requireDb();
   await deleteDoc(doc(firestore, 'lectures', lectureId));
+}
+
+/**
+ * Updates `order` (1, 2, 3...) for a sequence of lectures inside a curriculum unit.
+ */
+export async function reorderLectures(
+  orderedLectureIds: readonly string[]
+): Promise<void> {
+  const firestore = requireDb();
+  await Promise.all(
+    orderedLectureIds.map((id, idx) =>
+      updateDoc(doc(firestore, 'lectures', id), {
+        order: idx + 1,
+        updatedAt: serverTimestamp(),
+      })
+    )
+  );
 }

@@ -17,6 +17,19 @@ import {
   type GameAnalysisDoc,
   type GameKeyMoment,
 } from '../services/gameAnalysisService';
+import {
+  deleteOriginalGame,
+  extractSgfMetadata,
+  listOriginalGames,
+  parseOriginalGamesBundle,
+  saveOriginalGamesBatch,
+  toOriginalAnalysisId,
+  toOriginalGameKey,
+  updateOriginalGameMeta,
+  type OriginalGameCategory,
+  type OriginalGameDoc,
+  type OriginalGameEntry,
+} from '../services/originalGameService';
 import type { ClassDoc } from '../types/models';
 import type { GameDoc } from '../types/phase3';
 
@@ -36,6 +49,35 @@ function formatDateShort(game: GameDoc): string {
   return `${y}-${m}-${d}`;
 }
 
+function formatOrigDate(orig: OriginalGameDoc): string {
+  if (orig.date && orig.date.trim()) return orig.date.trim();
+  const dt = orig.updatedAt?.toDate();
+  if (!dt) return '—';
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+interface UnifiedGameRow {
+  /** Unique row selection ID (`game:<id>` or `orig:<gameKey>`) */
+  rowKey: string;
+  source: 'class_game' | 'original_doc';
+  category: OriginalGameCategory;
+  analysisId: string;
+  blackName: string;
+  whiteName: string;
+  boardSize: number;
+  resultLabel: string;
+  isPendingVerdict: boolean;
+  dateLabel: string;
+  subtitle: string;
+  classId: string | null;
+  sessionType: 'in_class' | 'after_class' | null;
+  gameDoc?: GameDoc;
+  origDoc?: OriginalGameDoc;
+}
+
 export function StudentSgfLibraryPage() {
   const { profile } = useAuth();
   const { t } = useI18n();
@@ -44,6 +86,7 @@ export function StudentSgfLibraryPage() {
 
   const [classes, setClasses] = useState<ClassDoc[]>([]);
   const [games, setGames] = useState<GameDoc[]>([]);
+  const [originalGames, setOriginalGames] = useState<OriginalGameDoc[]>([]);
   const [analyses, setAnalyses] = useState<Map<string, GameAnalysisDoc>>(
     () => new Map()
   );
@@ -51,6 +94,20 @@ export function StudentSgfLibraryPage() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Category tab: 学生棋谱 / 专业棋谱 / 老师棋谱
+  const [activeCategory, setActiveCategory] =
+    useState<OriginalGameCategory>('student');
+
+  // Upload panel state
+  const [showUploadPanel, setShowUploadPanel] = useState(false);
+  const [uploadCategory, setUploadCategory] =
+    useState<OriginalGameCategory>('pro');
+  const [uploadEvent, setUploadEvent] = useState('');
+  const [uploadDate, setUploadDate] = useState('');
+
+  // Target class for replaying non-class original SGFs on Live Big Board
+  const [targetReplayClassId, setTargetReplayClassId] = useState('');
 
   // Filters
   const [classFilter, setClassFilter] = useState('all');
@@ -63,8 +120,9 @@ export function StudentSgfLibraryPage() {
   const [searchQuery, setSearchQuery] = useState('');
 
   // Multi-selection for batch ZIP export
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadSgfInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!profile) return;
@@ -74,6 +132,12 @@ export function StudentSgfLibraryPage() {
       (err) => setError(err.message)
     );
   }, [profile]);
+
+  useEffect(() => {
+    if (!targetReplayClassId && classes.length > 0) {
+      setTargetReplayClassId(classes[0].id);
+    }
+  }, [classes, targetReplayClassId]);
 
   const classKey = useMemo(
     () =>
@@ -86,23 +150,49 @@ export function StudentSgfLibraryPage() {
     [profile?.role, classes]
   );
 
+  const reloadLibrary = async () => {
+    if (!profile) return;
+    setLoading(true);
+    setError(null);
+    const classIds =
+      profile.role === 'admin' ? undefined : classes.map((c) => c.id);
+    try {
+      const [gameList, origList, analysisMap] = await Promise.all([
+        profile.role !== 'admin' && classes.length === 0
+          ? Promise.resolve<GameDoc[]>([])
+          : listSavedStudentGames(classIds),
+        listOriginalGames(),
+        listAllGameAnalyses(),
+      ]);
+      setGames(gameList);
+      setOriginalGames(origList);
+      setAnalyses(analysisMap);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (!profile) return;
-    if (profile.role !== 'admin' && classes.length === 0) {
-      setGames([]);
-      setLoading(false);
-      return;
-    }
     let cancelled = false;
     setLoading(true);
     setError(null);
     const classIds =
       profile.role === 'admin' ? undefined : classes.map((c) => c.id);
 
-    Promise.all([listSavedStudentGames(classIds), listAllGameAnalyses()])
-      .then(([gameList, analysisMap]) => {
+    Promise.all([
+      profile.role !== 'admin' && classes.length === 0
+        ? Promise.resolve<GameDoc[]>([])
+        : listSavedStudentGames(classIds),
+      listOriginalGames(),
+      listAllGameAnalyses(),
+    ])
+      .then(([gameList, origList, analysisMap]) => {
         if (cancelled) return;
         setGames(gameList);
+        setOriginalGames(origList);
         setAnalyses(analysisMap);
       })
       .catch((err) => {
@@ -125,80 +215,211 @@ export function StudentSgfLibraryPage() {
     return map;
   }, [classes]);
 
-  const filteredGames = useMemo(() => {
+  // Unified list across live student matches + uploaded originalGames (student / pro / teacher)
+  const allRows = useMemo<UnifiedGameRow[]>(() => {
+    const rows: UnifiedGameRow[] = [];
+    for (const g of games) {
+      rows.push({
+        rowKey: `game:${g.id}`,
+        source: 'class_game',
+        category: 'student',
+        analysisId: g.id,
+        blackName: g.blackName || 'Black',
+        whiteName: g.whiteName || 'White',
+        boardSize: g.boardSize,
+        resultLabel:
+          g.result === 'Pending'
+            ? t.games.pendingTeacherVerdict
+            : g.result || '—',
+        isPendingVerdict: g.result === 'Pending',
+        dateLabel: formatDateShort(g),
+        subtitle: classNameById.get(g.classId) || g.classId,
+        classId: g.classId,
+        sessionType: g.sessionType ?? 'after_class',
+        gameDoc: g,
+      });
+    }
+    for (const orig of originalGames) {
+      const displayB =
+        orig.blackName ||
+        orig.fileName.replace(/\.sgf$/i, '');
+      const displayW = orig.whiteName || '';
+      rows.push({
+        rowKey: `orig:${orig.gameKey}`,
+        source: 'original_doc',
+        category: orig.category,
+        analysisId: toOriginalAnalysisId(orig.gameKey),
+        blackName: displayB,
+        whiteName: displayW,
+        boardSize: orig.boardSize ?? 19,
+        resultLabel: orig.result || '—',
+        isPendingVerdict: false,
+        dateLabel: formatOrigDate(orig),
+        subtitle: orig.event || orig.fileName,
+        classId: null,
+        sessionType: null,
+        origDoc: orig,
+      });
+    }
+    return rows;
+  }, [games, originalGames, classNameById, t.games.pendingTeacherVerdict]);
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<OriginalGameCategory, number> = {
+      student: 0,
+      pro: 0,
+      teacher: 0,
+    };
+    for (const r of allRows) counts[r.category] += 1;
+    return counts;
+  }, [allRows]);
+
+  const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return games.filter((g) => {
-      if (classFilter !== 'all' && g.classId !== classFilter) return false;
-      const sess = g.sessionType ?? 'after_class';
-      if (sessionFilter !== 'all' && sess !== sessionFilter) return false;
-      const analysis = analyses.get(g.id);
+    return allRows.filter((row) => {
+      if (row.category !== activeCategory) return false;
+      if (activeCategory === 'student') {
+        if (classFilter !== 'all' && row.classId !== classFilter) return false;
+        if (sessionFilter !== 'all' && row.sessionType !== sessionFilter) {
+          return false;
+        }
+      }
+      const analysis = analyses.get(row.analysisId);
       const hasMoments = (analysis?.moments.length ?? 0) > 0;
       if (statusFilter === 'analyzed' && !hasMoments) return false;
       if (statusFilter === 'unanalyzed' && hasMoments) return false;
-      if (statusFilter === 'pending_verdict' && g.result !== 'Pending') {
+      if (statusFilter === 'pending_verdict' && !row.isPendingVerdict) {
         return false;
       }
       if (q) {
-        const hay = `${g.blackName} ${g.whiteName ?? ''} ${classNameById.get(g.classId) ?? ''}`.toLowerCase();
+        const hay = `${row.blackName} ${row.whiteName} ${row.subtitle} ${row.origDoc?.fileName ?? ''} ${row.dateLabel}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
   }, [
-    games,
+    allRows,
+    activeCategory,
     analyses,
     classFilter,
     sessionFilter,
     statusFilter,
     searchQuery,
-    classNameById,
   ]);
 
-  const toggleSelect = (id: string) => {
-    setSelectedIds((prev) => {
+  const toggleSelect = (rowKey: string) => {
+    setSelectedKeys((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
       return next;
     });
   };
 
   const selectAllFiltered = () => {
-    setSelectedIds(new Set(filteredGames.map((g) => g.id)));
+    setSelectedKeys(new Set(filteredRows.map((r) => r.rowKey)));
   };
 
   const clearSelection = () => {
-    setSelectedIds(new Set());
+    setSelectedKeys(new Set());
   };
 
   const handleBatchExportZip = () => {
-    const chosen = games.filter((g) => selectedIds.has(g.id));
+    const chosen = allRows.filter((r) => selectedKeys.has(r.rowKey));
     if (chosen.length === 0) return;
     setError(null);
     const usedNames = new Set<string>();
-    const entries = chosen.map((g) => {
-      let name = formatStudentSgfExportName(g);
+    const entries = chosen.map((row) => {
+      let name =
+        row.gameDoc
+          ? formatStudentSgfExportName(row.gameDoc)
+          : row.origDoc?.fileName.endsWith('.sgf')
+            ? row.origDoc.fileName
+            : `${row.origDoc?.fileName || row.rowKey}.sgf`;
       if (usedNames.has(name)) {
         name = name.replace(/\.sgf$/i, `_${usedNames.size}.sgf`);
       }
       usedNames.add(name);
-      return {
-        name,
-        content: getExportableGameSgf(g),
-      };
+      const content = row.gameDoc
+        ? getExportableGameSgf(row.gameDoc)
+        : row.origDoc?.sgf ?? '';
+      return { name, content };
     });
     const zipBlob = buildZipBlob(entries);
     const today = new Date().toISOString().slice(0, 10);
-    triggerBlobDownload(zipBlob, `student_games_${today}_${chosen.length}.zip`);
+    triggerBlobDownload(
+      zipBlob,
+      `academy_sgf_${activeCategory}_${today}_${chosen.length}.zip`
+    );
     setNotice(fmt(lib.exportDoneNotice, { count: chosen.length }));
   };
 
-  const handleSingleDownloadSgf = (game: GameDoc) => {
-    const sgf = getExportableGameSgf(game);
+  const handleSingleDownloadRow = (row: UnifiedGameRow) => {
+    const sgf = row.gameDoc
+      ? getExportableGameSgf(row.gameDoc)
+      : row.origDoc?.sgf ?? '';
+    const fileName = row.gameDoc
+      ? formatStudentSgfExportName(row.gameDoc)
+      : row.origDoc?.fileName.endsWith('.sgf')
+        ? row.origDoc.fileName
+        : `${row.origDoc?.fileName || 'game'}.sgf`;
     const blob = new Blob([sgf], { type: 'application/x-go-sgf' });
-    triggerBlobDownload(blob, formatStudentSgfExportName(game));
+    triggerBlobDownload(blob, fileName);
   };
 
+  // Upload one or more .sgf files OR Colab original_games_*.json bundles into the Original Game Library
+  const handleUploadOriginalFiles = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0 || !profile) return;
+
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const entries: OriginalGameEntry[] = [];
+      for (const file of files) {
+        const text = await file.text();
+        if (file.name.toLowerCase().endsWith('.json')) {
+          const parsed = parseOriginalGamesBundle(text, uploadCategory);
+          for (const item of parsed) {
+            entries.push({
+              ...item,
+              category: uploadCategory,
+              event: item.event || uploadEvent.trim() || undefined,
+              date: item.date || uploadDate.trim() || undefined,
+            });
+          }
+        } else {
+          const meta = extractSgfMetadata(text, file.name, uploadCategory);
+          entries.push({
+            ...meta,
+            event: meta.event || uploadEvent.trim() || undefined,
+            date: meta.date || uploadDate.trim() || undefined,
+          });
+        }
+      }
+
+      if (entries.length === 0) {
+        throw new Error(lib.uploadNoValidSgfError);
+      }
+
+      const savedCount = await saveOriginalGamesBatch(entries, profile.uid);
+      setActiveCategory(uploadCategory);
+      setUploadEvent('');
+      setUploadDate('');
+      setShowUploadPanel(false);
+      await reloadLibrary();
+      setNotice(fmt(lib.uploadDoneNotice, { count: savedCount }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Import annotated key-moments JSON (candidates_*.json / *_solved.json / puzzles_ready.json)
+  // Matches BOTH class student games (`games/{id}`) AND Original Library games (`originalGames/{gameKey}`)!
   const handleImportMomentsJson = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
@@ -211,7 +432,13 @@ export function StudentSgfLibraryPage() {
       const gameById = new Map<string, GameDoc>();
       for (const g of games) gameById.set(g.id, g);
 
-      const incomingByGame = new Map<string, GameKeyMoment[]>();
+      const origByKey = new Map<string, OriginalGameDoc>();
+      for (const orig of originalGames) origByKey.set(orig.gameKey, orig);
+
+      const incomingByAnalysisId = new Map<
+        string,
+        { classId: string; moments: GameKeyMoment[] }
+      >();
 
       for (const file of files) {
         const text = await file.text();
@@ -224,7 +451,7 @@ export function StudentSgfLibraryPage() {
               : null;
           if (!moveNum) continue;
 
-          // Match 1: deterministic `__<gameId>` embedded in exported SGF filename
+          // 1) Try matching in-app student match (`games/{id}`)
           let matchedGame: GameDoc | undefined;
           if (p.sourceGame) {
             const embeddedId = extractGameIdFromSourceName(p.sourceGame);
@@ -233,67 +460,93 @@ export function StudentSgfLibraryPage() {
             }
           }
 
-          // Match 2: fallback by player names + board size if filename was renamed
+          // 2) Try exact match against Original Library (`originalGames/{gameKey}`)
+          let matchedOrig: OriginalGameDoc | undefined;
           if (!matchedGame && p.sourceGame) {
+            const key = toOriginalGameKey(p.sourceGame);
+            matchedOrig = origByKey.get(key);
+          }
+
+          // 3) Fallback player-name match against student matches, then original library
+          if (!matchedGame && !matchedOrig && p.sourceGame) {
             const normSrc = normalizeToken(p.sourceGame);
             matchedGame = games.find((g) => {
               if (g.boardSize !== p.boardSize) return false;
               const bn = normalizeToken(g.blackName);
               const wn = normalizeToken(g.whiteName ?? '');
-              return Boolean(bn && wn && normSrc.includes(bn) && normSrc.includes(wn));
+              return Boolean(
+                bn && wn && normSrc.includes(bn) && normSrc.includes(wn)
+              );
             });
+            if (!matchedGame) {
+              matchedOrig = originalGames.find((orig) => {
+                if ((orig.boardSize ?? 19) !== p.boardSize) return false;
+                const bn = normalizeToken(orig.blackName ?? '');
+                const wn = normalizeToken(orig.whiteName ?? '');
+                return Boolean(
+                  bn && wn && normSrc.includes(bn) && normSrc.includes(wn)
+                );
+              });
+            }
           }
 
-          if (!matchedGame) continue;
+          if (!matchedGame && !matchedOrig) continue;
+
+          const analysisId = matchedGame
+            ? matchedGame.id
+            : toOriginalAnalysisId(matchedOrig!.gameKey);
+          const classId = matchedGame ? matchedGame.classId : '';
+          const category = matchedGame ? 'student' : matchedOrig!.category;
 
           const moment: GameKeyMoment = {
             moveNumber: moveNum,
             kind: classifyMomentKind(p),
             puzzle: {
               ...p,
-              sourceCategory: 'student',
+              sourceCategory: category,
             },
             savedPoolId: null,
           };
 
-          const list = incomingByGame.get(matchedGame.id) ?? [];
-          list.push(moment);
-          incomingByGame.set(matchedGame.id, list);
+          const bucket = incomingByAnalysisId.get(analysisId) ?? {
+            classId,
+            moments: [],
+          };
+          bucket.moments.push(moment);
+          incomingByAnalysisId.set(analysisId, bucket);
         }
       }
 
-      if (incomingByGame.size === 0) {
+      if (incomingByAnalysisId.size === 0) {
         setError(lib.importNoMatchError);
         return;
       }
 
       let totalMoments = 0;
       const nextMap = new Map(analyses);
-      for (const [gameId, newMoments] of incomingByGame.entries()) {
-        const gameDoc = gameById.get(gameId);
-        if (!gameDoc) continue;
-        const prev = nextMap.get(gameId)?.moments ?? [];
-        const merged = mergeGameKeyMoments(prev, newMoments);
+      for (const [analysisId, bucket] of incomingByAnalysisId.entries()) {
+        const prev = nextMap.get(analysisId)?.moments ?? [];
+        const merged = mergeGameKeyMoments(prev, bucket.moments);
         await saveGameAnalysis({
-          gameId,
-          classId: gameDoc.classId,
+          gameId: analysisId,
+          classId: bucket.classId,
           moments: merged,
           actorUid: profile.uid,
         });
-        nextMap.set(gameId, {
-          gameId,
-          classId: gameDoc.classId,
+        nextMap.set(analysisId, {
+          gameId: analysisId,
+          classId: bucket.classId,
           moments: merged,
           updatedBy: profile.uid,
           updatedAt: null,
         });
-        totalMoments += newMoments.length;
+        totalMoments += bucket.moments.length;
       }
 
       setAnalyses(nextMap);
       setNotice(
         fmt(lib.importDoneNotice, {
-          games: incomingByGame.size,
+          games: incomingByAnalysisId.size,
           moments: totalMoments,
         })
       );
@@ -301,6 +554,68 @@ export function StudentSgfLibraryPage() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleChangeCategory = async (
+    orig: OriginalGameDoc,
+    nextCategory: OriginalGameCategory
+  ) => {
+    if (!profile || orig.category === nextCategory) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await updateOriginalGameMeta(
+        orig.gameKey,
+        { category: nextCategory },
+        profile.uid
+      );
+      setOriginalGames((prev) =>
+        prev.map((o) =>
+          o.gameKey === orig.gameKey ? { ...o, category: nextCategory } : o
+        )
+      );
+      setNotice(lib.categoryUpdatedNotice);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteOriginal = async (orig: OriginalGameDoc) => {
+    if (!window.confirm(lib.deleteConfirm)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteOriginalGame(orig.gameKey);
+      setOriginalGames((prev) =>
+        prev.filter((o) => o.gameKey !== orig.gameKey)
+      );
+      setNotice(lib.deletedNotice);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOpenLiveReplay = (row: UnifiedGameRow) => {
+    if (row.source === 'class_game' && row.gameDoc) {
+      navigate(
+        `/academy/class/${row.gameDoc.classId}?tab=live&reviewGameId=${row.gameDoc.id}`
+      );
+      return;
+    }
+    if (row.origDoc) {
+      const destClassId = targetReplayClassId || classes[0]?.id;
+      if (!destClassId) {
+        setError(lib.noClassForReplayError);
+        return;
+      }
+      navigate(
+        `/academy/class/${destClassId}?tab=live&reviewOriginalKey=${encodeURIComponent(row.origDoc.gameKey)}`
+      );
     }
   };
 
@@ -325,16 +640,20 @@ export function StudentSgfLibraryPage() {
           </p>
         </div>
 
-        {/* Batch Actions */}
+        {/* Batch & Upload Actions */}
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={selectedIds.size === 0 || busy}
-            onClick={handleBatchExportZip}
-            className="cursor-pointer rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-40"
+            disabled={busy}
+            onClick={() => {
+              setUploadCategory(activeCategory);
+              setShowUploadPanel((v) => !v);
+            }}
+            className="cursor-pointer rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-amber-700 disabled:opacity-50"
           >
-            {fmt(lib.exportZipBtn, { count: selectedIds.size })}
+            + {lib.uploadSgfBtn}
           </button>
+
           <input
             ref={importInputRef}
             type="file"
@@ -351,8 +670,163 @@ export function StudentSgfLibraryPage() {
           >
             {lib.importJsonBtn}
           </button>
+
+          <button
+            type="button"
+            disabled={selectedKeys.size === 0 || busy}
+            onClick={handleBatchExportZip}
+            className="cursor-pointer rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {fmt(lib.exportZipBtn, { count: selectedKeys.size })}
+          </button>
         </div>
       </div>
+
+      {/* Category Tabs: 学生棋谱 / 专业棋谱 / 老师棋谱 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white px-4 py-3 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          {(
+            [
+              {
+                id: 'student' as const,
+                icon: '👦',
+                label: lib.tabStudent,
+              },
+              {
+                id: 'pro' as const,
+                icon: '🏆',
+                label: lib.tabPro,
+              },
+              {
+                id: 'teacher' as const,
+                icon: '👨‍🏫',
+                label: lib.tabTeacher,
+              },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setActiveCategory(tab.id);
+                setSelectedKeys(new Set());
+              }}
+              className={`cursor-pointer rounded-xl px-4 py-2 text-xs font-bold transition ${
+                activeCategory === tab.id
+                  ? 'bg-stone-900 text-white shadow-xs'
+                  : 'border border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              {tab.icon} {tab.label} ({categoryCounts[tab.id]})
+            </button>
+          ))}
+        </div>
+
+        {/* Target class picker for Live Replay */}
+        {classes.length > 0 && (
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-semibold text-stone-500">
+              {lib.replayClassLabel}
+            </span>
+            <select
+              value={targetReplayClassId}
+              onChange={(e) => setTargetReplayClassId(e.target.value)}
+              className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
+            >
+              {classes.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
+
+      {/* Inline Upload Original SGFs / Bundle Drawer */}
+      {showUploadPanel && (
+        <section className="rounded-2xl border border-amber-200 bg-amber-50/50 p-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-amber-950">
+                📤 {lib.uploadPanelTitle}
+              </h2>
+              <p className="mt-0.5 text-xs text-amber-900/80">
+                {lib.uploadPanelHint}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowUploadPanel(false)}
+              className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900"
+            >
+              {t.common.close}
+            </button>
+          </div>
+
+          <div className="mt-3 grid gap-3 sm:grid-cols-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {lib.uploadCategoryLabel}
+              </label>
+              <select
+                value={uploadCategory}
+                onChange={(e) =>
+                  setUploadCategory(e.target.value as OriginalGameCategory)
+                }
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
+              >
+                <option value="student">👦 {lib.tabStudent}</option>
+                <option value="pro">🏆 {lib.tabPro}</option>
+                <option value="teacher">👨‍🏫 {lib.tabTeacher}</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {lib.uploadEventLabel}
+              </label>
+              <input
+                type="text"
+                value={uploadEvent}
+                onChange={(e) => setUploadEvent(e.target.value)}
+                placeholder={lib.uploadEventPlaceholder}
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-800"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-stone-700">
+                {lib.uploadDateLabel}
+              </label>
+              <input
+                type="text"
+                value={uploadDate}
+                onChange={(e) => setUploadDate(e.target.value)}
+                placeholder="YYYY-MM-DD"
+                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-800"
+              />
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <input
+              ref={uploadSgfInputRef}
+              type="file"
+              accept=".sgf,.json,application/json"
+              multiple
+              className="hidden"
+              onChange={handleUploadOriginalFiles}
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => uploadSgfInputRef.current?.click()}
+              className="cursor-pointer rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50"
+            >
+              📂 {lib.uploadChooseFilesBtn}
+            </button>
+          </div>
+        </section>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-900">
@@ -361,227 +835,265 @@ export function StudentSgfLibraryPage() {
       )}
       {notice && (
         <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
-          <span>{notice}</span>
+          <span>✓ {notice}</span>
           <button
             type="button"
             onClick={() => setNotice(null)}
-            className="cursor-pointer font-bold text-emerald-700 hover:underline"
+            className="text-emerald-700 hover:underline"
           >
             ✕
           </button>
         </div>
       )}
 
-      {/* Filter Bar */}
-      <section className="flex flex-wrap items-center gap-2 rounded-2xl border border-stone-200 bg-white p-3.5 shadow-xs">
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder={lib.searchPlaceholder}
-          className="min-w-[160px] flex-1 rounded-lg border border-stone-300 px-3 py-1.5 text-xs focus:border-stone-900 focus:outline-none"
-        />
-        <select
-          value={classFilter}
-          onChange={(e) => setClassFilter(e.target.value)}
-          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
-        >
-          <option value="all">{lib.filterAllClasses}</option>
-          {classes.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.name}
-            </option>
-          ))}
-        </select>
-        <select
-          value={sessionFilter}
-          onChange={(e) =>
-            setSessionFilter(e.target.value as typeof sessionFilter)
-          }
-          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
-        >
-          <option value="all">{lib.filterAllSession}</option>
-          <option value="in_class">{lib.filterInClass}</option>
-          <option value="after_class">{lib.filterAfterClass}</option>
-        </select>
-        <select
-          value={statusFilter}
-          onChange={(e) =>
-            setStatusFilter(e.target.value as typeof statusFilter)
-          }
-          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
-        >
-          <option value="all">{lib.filterAllStatus}</option>
-          <option value="unanalyzed">{lib.filterUnanalyzed}</option>
-          <option value="analyzed">{lib.filterAnalyzed}</option>
-          <option value="pending_verdict">{lib.filterPendingVerdict}</option>
-        </select>
+      {/* Compact 3-Step Workflow Banner */}
+      <div className="grid gap-2.5 rounded-2xl border border-stone-200 bg-stone-50/70 p-4 sm:grid-cols-3">
+        <div className="rounded-xl bg-white p-3 shadow-2xs">
+          <p className="text-[11px] font-bold text-amber-800">
+            1. {lib.step1Title}
+          </p>
+          <p className="mt-0.5 text-[11px] text-stone-600">{lib.step1Desc}</p>
+        </div>
+        <div className="rounded-xl bg-white p-3 shadow-2xs">
+          <p className="text-[11px] font-bold text-emerald-800">
+            2. {lib.step2Title}
+          </p>
+          <p className="mt-0.5 text-[11px] text-stone-600">{lib.step2Desc}</p>
+        </div>
+        <div className="rounded-xl bg-white p-3 shadow-2xs">
+          <p className="text-[11px] font-bold text-indigo-800">
+            3. {lib.step3Title}
+          </p>
+          <p className="mt-0.5 text-[11px] text-stone-600">{lib.step3Desc}</p>
+        </div>
+      </div>
 
-        <div className="ml-auto flex items-center gap-2 text-xs">
-          <span className="font-medium text-stone-500">
-            {fmt(lib.totalGamesLabel, { count: filteredGames.length })}
+      {/* Filters & Selection Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-stone-200 bg-white px-4 py-3 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          {activeCategory === 'student' && (
+            <>
+              <select
+                value={classFilter}
+                onChange={(e) => setClassFilter(e.target.value)}
+                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700"
+              >
+                <option value="all">{lib.allClasses}</option>
+                {classes.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={sessionFilter}
+                onChange={(e) =>
+                  setSessionFilter(
+                    e.target.value as 'all' | 'in_class' | 'after_class'
+                  )
+                }
+                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700"
+              >
+                <option value="all">{lib.allSessions}</option>
+                <option value="in_class">{lib.inClassOnly}</option>
+                <option value="after_class">{lib.afterClassOnly}</option>
+              </select>
+            </>
+          )}
+
+          <select
+            value={statusFilter}
+            onChange={(e) =>
+              setStatusFilter(
+                e.target.value as
+                  | 'all'
+                  | 'unanalyzed'
+                  | 'analyzed'
+                  | 'pending_verdict'
+              )
+            }
+            className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700"
+          >
+            <option value="all">{lib.allStatuses}</option>
+            <option value="analyzed">{lib.analyzedOnly}</option>
+            <option value="unanalyzed">{lib.unanalyzedOnly}</option>
+            {activeCategory === 'student' && (
+              <option value="pending_verdict">{lib.pendingVerdictOnly}</option>
+            )}
+          </select>
+
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={lib.searchPlaceholder}
+            className="w-52 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs text-stone-800"
+          />
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          <span className="text-stone-500">
+            {fmt(lib.totalCount, { count: filteredRows.length })}
           </span>
           <button
             type="button"
             onClick={selectAllFiltered}
-            className="cursor-pointer rounded-md border border-stone-200 px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+            className="cursor-pointer rounded-md border border-stone-300 bg-white px-2.5 py-1 font-semibold text-stone-700 hover:bg-stone-50"
           >
             {lib.selectAllBtn}
           </button>
-          {selectedIds.size > 0 && (
+          {selectedKeys.size > 0 && (
             <button
               type="button"
               onClick={clearSelection}
-              className="cursor-pointer rounded-md border border-stone-200 px-2 py-1 text-[11px] font-semibold text-stone-500 hover:bg-stone-100"
+              className="cursor-pointer rounded-md border border-stone-300 bg-white px-2.5 py-1 font-semibold text-stone-500 hover:bg-stone-50"
             >
-              {lib.clearSelectBtn}
+              {lib.clearSelectionBtn}
             </button>
           )}
         </div>
-      </section>
+      </div>
 
-      {/* Games Table */}
-      <section className="overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-xs">
-        {loading ? (
-          <div className="px-6 py-16 text-center text-xs text-stone-500">
-            {t.common.loading}
-          </div>
-        ) : filteredGames.length === 0 ? (
-          <div className="px-6 py-16 text-center text-xs text-stone-500">
-            {lib.emptyLibrary}
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-stone-200 bg-stone-50 text-[11px] font-bold text-stone-600">
-                <tr>
-                  <th className="w-9 px-3 py-3 text-center">✓</th>
-                  <th className="px-3 py-3">{lib.colGame}</th>
-                  <th className="px-3 py-3">{lib.colClass}</th>
-                  <th className="px-3 py-3">{lib.colMeta}</th>
-                  <th className="px-3 py-3">{lib.colResult}</th>
-                  <th className="px-3 py-3">{lib.colAnalysis}</th>
-                  <th className="px-3 py-3 text-right">{lib.colActions}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-100">
-                {filteredGames.map((g) => {
-                  const analysis = analyses.get(g.id);
-                  const momentCount = analysis?.moments.length ?? 0;
-                  const mistakeCount =
-                    analysis?.moments.filter((m) => m.kind === 'mistake').length ?? 0;
-                  const brilliantCount =
-                    analysis?.moments.filter((m) => m.kind === 'brilliant').length ?? 0;
-                  const checked = selectedIds.has(g.id);
-                  return (
-                    <tr
-                      key={g.id}
-                      className={
-                        checked ? 'bg-amber-50/50' : 'hover:bg-stone-50/80'
-                      }
+      {/* Games Table / List */}
+      {loading ? (
+        <div className="rounded-2xl border border-stone-200 bg-white p-10 text-center text-sm text-stone-500">
+          {t.common.loading}
+        </div>
+      ) : filteredRows.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center">
+          <p className="text-sm font-semibold text-stone-700">
+            {lib.emptyTitle}
+          </p>
+          <p className="mt-1 text-xs text-stone-500">{lib.emptySubtitle}</p>
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-xs">
+          <div className="divide-y divide-stone-100">
+            {filteredRows.map((row) => {
+              const analysis = analyses.get(row.analysisId);
+              const momentsCount = analysis?.moments.length ?? 0;
+              const isSelected = selectedKeys.has(row.rowKey);
+
+              return (
+                <div
+                  key={row.rowKey}
+                  className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition ${
+                    isSelected ? 'bg-amber-50/50' : 'hover:bg-stone-50/70'
+                  }`}
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleSelect(row.rowKey)}
+                      className="mt-1 h-4 w-4 cursor-pointer rounded border-stone-300"
+                    />
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="truncate text-sm font-bold text-stone-900">
+                          ● {row.blackName}
+                          {row.whiteName ? ` vs ○ ${row.whiteName}` : ''}
+                        </p>
+                        <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
+                          {row.boardSize}×{row.boardSize}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            row.isPendingVerdict
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'bg-stone-100 text-stone-700'
+                          }`}
+                        >
+                          {row.resultLabel}
+                        </span>
+                        {momentsCount > 0 ? (
+                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-900">
+                            ✨ {fmt(lib.momentsReadyBadge, { count: momentsCount })}
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[10px] font-medium text-stone-500">
+                            {lib.noMomentsBadge}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-stone-500">
+                        {row.subtitle} · {row.dateLabel}
+                        {row.gameDoc && (
+                          <>
+                            {' '}
+                            · {row.gameDoc.moves.length} {lib.movesUnit}
+                          </>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {row.origDoc && (
+                      <select
+                        value={row.origDoc.category}
+                        disabled={busy}
+                        onChange={(e) =>
+                          void handleChangeCategory(
+                            row.origDoc!,
+                            e.target.value as OriginalGameCategory
+                          )
+                        }
+                        title={lib.uploadCategoryLabel}
+                        className="rounded-lg border border-stone-200 bg-stone-50 px-2 py-1.5 text-[11px] font-semibold text-stone-700"
+                      >
+                        <option value="student">👦 {lib.tabStudent}</option>
+                        <option value="pro">🏆 {lib.tabPro}</option>
+                        <option value="teacher">👨‍🏫 {lib.tabTeacher}</option>
+                      </select>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => handleSingleDownloadRow(row)}
+                      className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
                     >
-                      <td className="px-3 py-3 text-center">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleSelect(g.id)}
-                          className="h-4 w-4 cursor-pointer accent-stone-900"
-                        />
-                      </td>
-                      <td className="px-3 py-3">
-                        <p className="font-bold text-stone-900">
-                          ● {g.blackName} vs ○ {g.whiteName ?? '—'}
-                        </p>
-                        <p className="mt-0.5 text-[11px] text-stone-500">
-                          {formatDateShort(g)} ·{' '}
-                          {g.sessionType === 'in_class'
-                            ? lib.filterInClass
-                            : lib.filterAfterClass}
-                        </p>
-                      </td>
-                      <td className="px-3 py-3 text-stone-700">
-                        {classNameById.get(g.classId) ?? g.classId.slice(0, 8)}
-                      </td>
-                      <td className="px-3 py-3 font-mono text-stone-600">
-                        {g.boardSize}×{g.boardSize} · {g.moves.length} 手
-                        {g.handicap >= 2 ? ` · H${g.handicap}` : ''}
-                      </td>
-                      <td className="px-3 py-3">
-                        {g.result === 'Pending' ? (
-                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
-                            ⚖️ {t.games.pendingTeacherVerdict}
-                          </span>
-                        ) : g.result ? (
-                          <span className="font-mono font-bold text-stone-900">
-                            {g.result}
-                          </span>
-                        ) : (
-                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-                            {t.games.statusActive}
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-3 py-3">
-                        {momentCount > 0 ? (
-                          <div className="flex flex-wrap items-center gap-1">
-                            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-900">
-                              {fmt(lib.analyzedBadge, { count: momentCount })}
-                            </span>
-                            {mistakeCount > 0 && (
-                              <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
-                                {t.classPage.liveStage.replay.mistakeLabel} {mistakeCount}
-                              </span>
-                            )}
-                            {brilliantCount > 0 && (
-                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
-                                {t.classPage.liveStage.replay.brilliantLabel} {brilliantCount}
-                              </span>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[11px] text-stone-500">
-                            {lib.unanalyzedBadge}
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-3 py-3 text-right">
-                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              navigate(
-                                `/academy/class/${g.classId}?reviewGameId=${g.id}`
-                              )
-                            }
-                            className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
-                          >
-                            {lib.reviewInClassBtn}
-                          </button>
-                          <Link
-                            to={`/academy/class/${g.classId}/game/${g.id}`}
-                            className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
-                          >
-                            {lib.openRoomBtn}
-                          </Link>
-                          <button
-                            type="button"
-                            onClick={() => handleSingleDownloadSgf(g)}
-                            className="cursor-pointer rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100"
-                          >
-                            ⬇ {lib.downloadSgfBtn}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      ⬇ SGF
+                    </button>
+
+                    {row.gameDoc && (
+                      <Link
+                        to={`/academy/class/${row.gameDoc.classId}/game/${row.gameDoc.id}`}
+                        className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                      >
+                        {lib.openGameBtn}
+                      </Link>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => handleOpenLiveReplay(row)}
+                      className="cursor-pointer rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700"
+                    >
+                      🎓 {lib.reviewInClassBtn}
+                    </button>
+
+                    {row.origDoc &&
+                      (profile.role === 'admin' ||
+                        row.origDoc.updatedBy === profile.uid) && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleDeleteOriginal(row.origDoc!)}
+                          className="cursor-pointer rounded-lg px-2 py-1.5 text-xs font-semibold text-stone-400 hover:bg-rose-50 hover:text-rose-600"
+                        >
+                          ✕
+                        </button>
+                      )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
-        )}
-      </section>
+        </div>
+      )}
     </main>
   );
 }
-
-export default StudentSgfLibraryPage;
