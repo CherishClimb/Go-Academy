@@ -491,8 +491,8 @@ export function AuthorGoBoard({
                 />
               )}
 
-              {/* Classic single last-move indicator (clean hollow circle, no 1-2-3-4 clutter) */}
-              {isLastMove && stoneColor && (
+              {/* Classic single last-move indicator (clean hollow circle, suppressed if a branch letter sits on this stone) */}
+              {isLastMove && stoneColor && !branchMarker && (
                 <circle
                   cx={cx}
                   cy={cy}
@@ -550,35 +550,49 @@ export function AuthorGoBoard({
                 </g>
               )}
 
-              {/* Next-move variation branch letters (A, B, C...) */}
-              {!stoneColor && !isRight && !isWrong && branchMarker && (
+              {/* Next-move variation branch letters (A, B, C...) — green for best moves, red for problem moves */}
+              {!isRight && !isWrong && branchMarker && (
                 <g pointerEvents="none">
                   <circle
                     cx={cx}
                     cy={cy}
-                    r={cell * 0.37}
-                    fill="#e2be7d"
+                    r={cell * 0.4}
+                    fill={
+                      branchMarker.outcome === 'right'
+                        ? stoneColor
+                          ? '#059669'
+                          : 'rgba(16, 185, 129, 0.28)'
+                        : branchMarker.outcome === 'wrong'
+                          ? stoneColor
+                            ? '#e11d48'
+                            : 'rgba(225, 29, 72, 0.25)'
+                          : stoneColor
+                            ? '#57534e'
+                            : '#e2be7d'
+                    }
                     stroke={
                       branchMarker.outcome === 'right'
-                        ? '#059669'
+                        ? '#047857'
                         : branchMarker.outcome === 'wrong'
-                          ? '#e11d48'
+                          ? '#be123c'
                           : '#57534e'
                     }
-                    strokeWidth={1.8}
+                    strokeWidth={2}
                   />
                   <text
                     x={cx}
                     y={cy + 4}
                     textAnchor="middle"
-                    fontSize={11.5}
+                    fontSize={12}
                     fontWeight={800}
                     fill={
-                      branchMarker.outcome === 'right'
-                        ? '#065f46'
-                        : branchMarker.outcome === 'wrong'
-                          ? '#9f1239'
-                          : '#1c1917'
+                      stoneColor
+                        ? '#ffffff'
+                        : branchMarker.outcome === 'right'
+                          ? '#065f46'
+                          : branchMarker.outcome === 'wrong'
+                            ? '#9f1239'
+                            : '#1c1917'
                     }
                   >
                     {branchMarker.label}

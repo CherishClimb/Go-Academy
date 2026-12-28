@@ -623,7 +623,12 @@ export const de: TranslationDict = {
         savedPuzzleNotice: 'Zug #{num} ({kind}) zur heutigen Unterrichts-Zusammenfassung & zum Aufgabenpool hinzugefügt!',
         savedAllNotice: 'Alle {count} Schlüsselzüge wurden zur Zusammenfassung & zum Aufgabenpool hinzugefügt!',
         autoLectureTitle: 'Unterrichts-Zusammenfassung · {date}',
-        noMomentsHint: 'Noch keine Schlüsselzüge verknüpft. Probiere Varianten frei aus oder importiere Ergebnisse in der Schüler-SGF-Bibliothek.',
+        noMomentsHint: 'Noch keine Schlüsselzüge verknüpft. Probiere Varianten frei aus oder importiere Ergebnisse im Originalpartien-Archiv.',
+        variationTitleBadge: 'Variante {label} ({step}/{total})',
+        variationChipLabel: 'Variante {label}',
+        returnToMainShort: 'Zur Partie',
+        clickBoardMarkerHint: 'Klicke auf grüne A/B (Bestzug) oder rote Marker am Brett',
+        freeContinueHint: 'Klicke aufs Brett, um frei Schwarz/Weiß weiterzuspielen',
       },
     },
     cleanWorkbook: {

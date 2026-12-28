@@ -621,6 +621,11 @@ export const en = {
         savedAllNotice: 'Added all {count} key move(s) to today’s Class Recap & Problem Pool!',
         autoLectureTitle: 'Class Review Summary · {date}',
         noMomentsHint: 'No key moves attached yet. Play variations freely on the board or import key moves in the Original SGF Library.',
+        variationTitleBadge: 'Line {label} ({step}/{total})',
+        variationChipLabel: 'Line {label}',
+        returnToMainShort: 'Back to Game',
+        clickBoardMarkerHint: 'Click green A/B (best) or red markers on the board to step through',
+        freeContinueHint: 'Click any empty point to keep playing B/W stones',
       },
     },
     cleanWorkbook: {

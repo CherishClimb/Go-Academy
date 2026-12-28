@@ -3,6 +3,7 @@ import {
   AuthorGoBoard,
   computeCropBounds,
   toGtpCoord,
+  type BoardBranchMarker,
   type BoardPoint,
   type BoardStone,
 } from './AuthorGoBoard';
@@ -19,7 +20,11 @@ import {
 } from '../lib/goScoring';
 import { exportGameToSgf, parseSgf } from '../lib/sgf';
 import { playStoneClick } from '../lib/stoneSound';
-import { buildUnifiedMoveTree, resolveTreePath } from '../lib/variationTree';
+import {
+  buildUnifiedMoveTree,
+  nodeToGameMove,
+  resolveTreePath,
+} from '../lib/variationTree';
 import {
   aggregateTopMissed,
   fromAcademyPuzzle,
@@ -60,10 +65,8 @@ import {
   mergeGameKeyMoments,
   parseKeyMomentsBundle,
   saveGameAnalysis,
-  updateGameMomentMeta,
   type GameAnalysisDoc,
   type GameKeyMoment,
-  type KeyMomentKind,
 } from '../services/gameAnalysisService';
 import {
   listOriginalGames,
@@ -145,6 +148,69 @@ interface LoadedSgfState {
   handicap: number;
   moves: GameMove[];
   moveIndex: number;
+}
+
+interface MomentBranchOption {
+  label: string;
+  x: number;
+  y: number;
+  outcome: 'right' | 'wrong' | 'unknown';
+  moves: GameMove[];
+}
+
+interface ActiveReplayBranch {
+  moment: GameKeyMoment;
+  label: string;
+  outcome: 'right' | 'wrong' | 'unknown';
+  moves: GameMove[];
+  step: number;
+}
+
+/**
+ * Extracts clickable A/B/C... root variations from a key moment's puzzle.
+ * Green ('right') best moves appear first, followed by Red ('wrong') problem moves.
+ */
+function extractMomentBranches(puzzle: AuthorDraftPuzzle): MomentBranchOption[] {
+  const roots = buildUnifiedMoveTree(puzzle);
+  const rank = (o?: 'right' | 'wrong' | 'unknown') =>
+    o === 'right' ? 0 : o === 'wrong' ? 1 : 2;
+  const sorted = [...roots].sort((a, b) => rank(a.outcome) - rank(b.outcome));
+
+  const seen = new Set<string>();
+  const out: MomentBranchOption[] = [];
+
+  for (const root of sorted) {
+    if (root.pass || root.x === undefined || root.y === undefined) continue;
+    const key = `${root.x},${root.y}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const rootOutcome: 'right' | 'wrong' | 'unknown' = root.outcome ?? 'unknown';
+    const seq: GameMove[] = [nodeToGameMove(root)];
+    let cursor = root;
+    let guard = 0;
+    while (cursor.children.length > 0 && guard < 80) {
+      guard += 1;
+      const next =
+        cursor.children.find((c) => c.outcome === rootOutcome) ??
+        cursor.children[0];
+      if (!next) break;
+      seq.push(nodeToGameMove(next));
+      cursor = next;
+    }
+
+    const label = String.fromCharCode(65 + out.length);
+    out.push({
+      label,
+      x: root.x,
+      y: root.y,
+      outcome: rootOutcome,
+      moves: seq,
+    });
+    if (out.length >= 12) break;
+  }
+
+  return out;
 }
 
 function extractMainLineMoves(sgfText: string): {
@@ -241,9 +307,8 @@ export function LiveClassroomStage({
   );
   const [loadedSgf, setLoadedSgf] = useState<LoadedSgfState | null>(null);
   const [sgfKeyMoments, setSgfKeyMoments] = useState<GameKeyMoment[]>([]);
-  const [activeKeyMomentMove, setActiveKeyMomentMove] = useState<number | null>(
-    null
-  );
+  const [activeReplayBranch, setActiveReplayBranch] =
+    useState<ActiveReplayBranch | null>(null);
   const [pushedPuzzle, setPushedPuzzle] = useState<PoolPuzzleDoc | null>(null);
   const boardSectionRef = useRef<HTMLDivElement | null>(null);
   const momentsJsonInputRef = useRef<HTMLInputElement | null>(null);
@@ -458,14 +523,6 @@ export function LiveClassroomStage({
     };
   }, [isTeacherView, selectedLecture]);
 
-  const activeKeyMoment = useMemo(
-    () =>
-      loadedSgf && activeKeyMomentMove !== null
-        ? sgfKeyMoments.find((m) => m.moveNumber === activeKeyMomentMove) ?? null
-        : null,
-    [loadedSgf, activeKeyMomentMove, sgfKeyMoments]
-  );
-
   const currentMoveKeyMoment = useMemo(
     () =>
       loadedSgf
@@ -474,18 +531,34 @@ export function LiveClassroomStage({
     [loadedSgf, sgfKeyMoments]
   );
 
+  const currentMomentBranches = useMemo<MomentBranchOption[]>(() => {
+    const targetMoment = activeReplayBranch?.moment ?? currentMoveKeyMoment;
+    if (!loadedSgf || !targetMoment) return [];
+    return extractMomentBranches(targetMoment.puzzle);
+  }, [loadedSgf, activeReplayBranch, currentMoveKeyMoment]);
+
+  const teacherBoardBranchMarkers = useMemo<BoardBranchMarker[]>(() => {
+    if (!isTeacherView || !loadedSgf || activeReplayBranch || !currentMoveKeyMoment) {
+      return [];
+    }
+    if (classroom && classroom.trialMoves.length > 0) return [];
+    return currentMomentBranches.map((b) => ({
+      x: b.x,
+      y: b.y,
+      label: b.label,
+      outcome: b.outcome,
+    }));
+  }, [
+    isTeacherView,
+    loadedSgf,
+    activeReplayBranch,
+    currentMoveKeyMoment,
+    classroom,
+    currentMomentBranches,
+  ]);
+
   const currentPuzzle: PoolPuzzleDoc | null = loadedSgf
-    ? activeKeyMoment
-      ? ({
-          ...activeKeyMoment.puzzle,
-          sourceCategory: 'student',
-          commercialUse: true,
-          createdBy: profile.uid,
-          updatedBy: profile.uid,
-          createdAt: null,
-          updatedAt: null,
-        } as PoolPuzzleDoc)
-      : null
+    ? null
     : (pushedPuzzle ?? lecturePuzzles[puzzleIdx] ?? null);
 
   const currentVariationRoots = useMemo(
@@ -616,7 +689,7 @@ export function LiveClassroomStage({
       };
       setLoadedSgf(nextSgf);
       setSgfKeyMoments([]);
-      setActiveKeyMomentMove(null);
+      setActiveReplayBranch(null);
       setPushedPuzzle(null);
       setActiveTreePath([]);
       void broadcastSgfState(nextSgf, 0);
@@ -630,7 +703,7 @@ export function LiveClassroomStage({
   const handleSelectLecture = async (lectureId: string) => {
     setLoadedSgf(null);
     setSgfKeyMoments([]);
-    setActiveKeyMomentMove(null);
+    setActiveReplayBranch(null);
     setPushedPuzzle(null);
     setSelectedLectureId(lectureId);
     setPuzzleIdx(0);
@@ -706,7 +779,7 @@ export function LiveClassroomStage({
       const existingMoments = libraryAnalyses.get(item.analysisId)?.moments ?? [];
       setLoadedSgf(nextSgf);
       setSgfKeyMoments(existingMoments);
-      setActiveKeyMomentMove(null);
+      setActiveReplayBranch(null);
       setPushedPuzzle(null);
       setActiveTreePath([]);
       setShowLibraryPicker(false);
@@ -772,7 +845,7 @@ export function LiveClassroomStage({
       };
       setLoadedSgf(nextSgf);
       setSgfKeyMoments([]);
-      setActiveKeyMomentMove(null);
+      setActiveReplayBranch(null);
       setActiveTreePath([]);
       await broadcastSgfState(nextSgf, 0);
     } catch (err) {
@@ -785,68 +858,95 @@ export function LiveClassroomStage({
     const clamped = Math.max(0, Math.min(nextIndex, loadedSgf.moves.length));
     const nextState = { ...loadedSgf, moveIndex: clamped };
     setLoadedSgf(nextState);
-    setActiveKeyMomentMove(null);
+    setActiveReplayBranch(null);
     setActiveTreePath([]);
     await broadcastSgfState(nextState, clamped);
   };
 
-  // Smoothly transition from real game move -> Best-Move & Variation Tree walkthrough!
-  const handleEnterBestMoveAt = async (moveNumber: number) => {
-    if (!loadedSgf) return;
-    const moment = sgfKeyMoments.find((m) => m.moveNumber === moveNumber);
-    if (!moment) return;
-    const clamped = Math.max(0, Math.min(moveNumber, loadedSgf.moves.length));
-    setLoadedSgf((prev) => (prev ? { ...prev, moveIndex: clamped } : prev));
-    setActiveKeyMomentMove(moveNumber);
-    setActiveTreePath([]);
-    setShowVariationTree(true);
-    const kindLabel =
-      moment.kind === 'brilliant'
-        ? ls.replay.brilliantLabel
-        : ls.replay.mistakeLabel;
-    const puzzleDoc: PoolPuzzleDoc = {
-      ...moment.puzzle,
-      title: fmt(ls.replay.bannerTitle, { num: moveNumber, kind: kindLabel }),
-      sourceCategory: loadedSgf.sourceCategory ?? 'student',
-      commercialUse: true,
-      createdBy: profile.uid,
-      updatedBy: profile.uid,
-      createdAt: null,
-      updatedAt: null,
-    };
-    await broadcastPuzzle(puzzleDoc, moveNumber, null);
-  };
-
-  const handleReturnToMainLine = async () => {
-    if (!loadedSgf) return;
-    setActiveKeyMomentMove(null);
-    setActiveTreePath([]);
-    await broadcastSgfState(loadedSgf, loadedSgf.moveIndex);
-  };
-
-  const handleToggleMomentKind = async (moveNumber: number) => {
-    const target = sgfKeyMoments.find((m) => m.moveNumber === moveNumber);
-    if (!target) return;
-    const nextKind: KeyMomentKind =
-      target.kind === 'brilliant' ? 'mistake' : 'brilliant';
-    const nextList: GameKeyMoment[] = sgfKeyMoments.map((m) =>
-      m.moveNumber === moveNumber ? { ...m, kind: nextKind } : m
-    );
-    setSgfKeyMoments(nextList);
-    if (loadedSgf?.gameId) {
+  // Broadcast a specific step (0..branch.moves.length) of a clicked A/B/C variation right onto the live full board!
+  const broadcastReplayBranchStep = useCallback(
+    async (branch: ActiveReplayBranch, step: number) => {
+      if (!loadedSgf) return;
+      const clamped = Math.max(0, Math.min(step, branch.moves.length));
+      const snap = replayVariationToStep(
+        branch.moment.puzzle.boardSize,
+        branch.moment.puzzle.stones,
+        branch.moment.puzzle.toPlay,
+        branch.moves,
+        clamped
+      );
+      setError(null);
       try {
-        await updateGameMomentMeta({
-          gameId: loadedSgf.gameId,
+        await publishClassroomBoard({
           classId: classDoc.id,
-          moments: sgfKeyMoments,
-          moveNumber,
-          patch: { kind: nextKind },
           actorUid: profile.uid,
+          mode: 'lecture',
+          lectureId: null,
+          puzzleId: null,
+          puzzleIndex: clamped,
+          title: `${loadedSgf.title} · ${fmt(ls.replay.variationTitleBadge, {
+            label: branch.label,
+            step: clamped,
+            total: branch.moves.length,
+          })}`,
+          objective: '',
+          sourceCategory: loadedSgf.sourceCategory ?? 'student',
+          boardSize: branch.moment.puzzle.boardSize,
+          toPlay: snap.toPlay,
+          baseStones: snap.stones,
+          baseLastMove: snap.lastMove,
+          cropBounds: null,
+          preserveHandRaises: classroom?.handRaises ?? [],
+          preserveLastStar: classroom?.lastStarAward ?? null,
         });
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
-    }
+    },
+    [
+      loadedSgf,
+      classDoc.id,
+      profile.uid,
+      ls.replay.variationTitleBadge,
+      classroom?.handRaises,
+      classroom?.lastStarAward,
+    ]
+  );
+
+  // Teacher clicks A/B/C directly on the board (or pill) -> immediately starts variation at step 1!
+  const handleEnterReplayBranch = async (
+    moment: GameKeyMoment,
+    branchOpt: MomentBranchOption
+  ) => {
+    if (!loadedSgf) return;
+    const nextBranch: ActiveReplayBranch = {
+      moment,
+      label: branchOpt.label,
+      outcome: branchOpt.outcome,
+      moves: branchOpt.moves,
+      step: Math.min(1, branchOpt.moves.length),
+    };
+    setActiveReplayBranch(nextBranch);
+    setActiveTreePath([]);
+    await broadcastReplayBranchStep(nextBranch, nextBranch.step);
+  };
+
+  const handleReplayBranchStep = async (nextStep: number) => {
+    if (!activeReplayBranch) return;
+    const clamped = Math.max(
+      0,
+      Math.min(nextStep, activeReplayBranch.moves.length)
+    );
+    const updated = { ...activeReplayBranch, step: clamped };
+    setActiveReplayBranch(updated);
+    await broadcastReplayBranchStep(updated, clamped);
+  };
+
+  const handleReturnToMainLine = async () => {
+    if (!loadedSgf) return;
+    setActiveReplayBranch(null);
+    setActiveTreePath([]);
+    await broadcastSgfState(loadedSgf, loadedSgf.moveIndex);
   };
 
   const handleImportReplayMomentsJson = async (file: File) => {
@@ -1174,7 +1274,26 @@ export function LiveClassroomStage({
       return;
     }
 
-    // 3) Teacher placing stones live on the board (teaching demo or replying to student variation)
+    // 3) Teacher clicking a green/red A/B/C branch marker directly on the board during SGF replay!
+    if (
+      isTeacherView &&
+      !isPollActive &&
+      loadedSgf &&
+      !activeReplayBranch &&
+      currentMoveKeyMoment &&
+      classroom.trialMoves.length === 0
+    ) {
+      const hitBranch = currentMomentBranches.find(
+        (b) => b.x === x && b.y === y
+      );
+      if (hitBranch) {
+        playStoneClick();
+        await handleEnterReplayBranch(currentMoveKeyMoment, hitBranch);
+        return;
+      }
+    }
+
+    // 4) Teacher placing stones live on the board (teaching demo, continuing a variation, or replying to student)
     if (isTeacherView && !isPollActive) {
       if (computedLiveBoard.stones.some((s) => s.x === x && s.y === y)) return;
       try {
@@ -1689,7 +1808,7 @@ export function LiveClassroomStage({
       };
       setLoadedSgf(nextSgf);
       setSgfKeyMoments([]);
-      setActiveKeyMomentMove(null);
+      setActiveReplayBranch(null);
       setPushedPuzzle(null);
       setActiveTreePath([]);
       await broadcastSgfState(nextSgf, 0);
@@ -2217,253 +2336,269 @@ export function LiveClassroomStage({
             </div>
           </div>
 
-          {/* SGF Stepper Bar + Key Moments (Mistake / Brilliant) + Seamless Best-Move Transition */}
+          {/* SGF Stepper Bar — seamlessly switches between Main Game & Clicked Variation (A/B/C), no bulky tree! */}
           {loadedSgf && (
             <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50 p-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleSgfStep(0)}
-                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                >
-                  |◀
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleSgfStep(loadedSgf.moveIndex - 5)}
-                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                >
-                  -5
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleSgfStep(loadedSgf.moveIndex - 1)}
-                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                >
-                  ◀
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={loadedSgf.moves.length}
-                  value={loadedSgf.moveIndex}
-                  onChange={(e) => void handleSgfStep(Number(e.target.value))}
-                  className="min-w-[120px] flex-1 accent-stone-900"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleSgfStep(loadedSgf.moveIndex + 1)}
-                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                >
-                  ▶
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleSgfStep(loadedSgf.moveIndex + 5)}
-                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                >
-                  +5
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleSgfStep(loadedSgf.moves.length)}
-                  className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
-                >
-                  ▶|
-                </button>
-                <span className="font-mono text-xs font-semibold text-stone-600">
-                  #{loadedSgf.moveIndex}/{loadedSgf.moves.length}
-                </span>
-                <input
-                  ref={momentsJsonInputRef}
-                  type="file"
-                  accept=".json,application/json"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    e.target.value = '';
-                    if (f) void handleImportReplayMomentsJson(f);
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => momentsJsonInputRef.current?.click()}
-                  className="ml-auto cursor-pointer rounded-md border border-stone-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
-                >
-                  {ls.replay.importMomentsBtn}
-                </button>
-              </div>
-
-              {/* Key Moments Chips Strip (Mistake / Brilliant — zero AI labels!) */}
-              {sgfKeyMoments.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/80 pt-2">
-                  <span className="text-[11px] font-bold text-stone-500">
-                    {fmt(ls.replay.keyMomentsCount, {
-                      count: sgfKeyMoments.length,
-                    })}
-                    :
-                  </span>
-                  {sgfKeyMoments.map((m) => {
-                    const isHere = loadedSgf.moveIndex === m.moveNumber;
-                    const isActiveBranch = activeKeyMomentMove === m.moveNumber;
-                    const kindLabel =
-                      m.kind === 'brilliant'
-                        ? ls.replay.brilliantLabel
-                        : ls.replay.mistakeLabel;
-                    return (
-                      <button
-                        key={m.moveNumber}
-                        type="button"
-                        onClick={() => void handleSgfStep(m.moveNumber)}
-                        className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
-                          isActiveBranch
-                            ? 'bg-emerald-600 text-white shadow-xs'
-                            : isHere
-                              ? 'bg-stone-900 text-white shadow-xs'
-                              : m.kind === 'brilliant'
-                                ? 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                                : 'border border-rose-200 bg-rose-50 text-rose-800 hover:bg-rose-100'
-                        }`}
-                      >
-                        #{m.moveNumber} · {kindLabel}
-                        {m.savedPoolId ? ' ✓' : ''}
-                      </button>
-                    );
-                  })}
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      void handleSaveKeyMomentsAsPractice(sgfKeyMoments)
-                    }
-                    className="ml-auto cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
-                  >
-                    {fmt(ls.replay.saveAllTaughtBtn, {
-                      count: sgfKeyMoments.length,
-                    })}
-                  </button>
-                </div>
-              ) : (
-                <p className="border-t border-stone-200/70 pt-1.5 text-[11px] text-stone-500">
-                  {ls.replay.noMomentsHint}
-                </p>
-              )}
-
-              {/* Seamless Best-Move Transition Banner when stepping onto a Mistake/Brilliant move OR viewing its best-move branch */}
-              {activeKeyMoment ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-emerald-300 bg-emerald-50 px-3 py-2 text-xs">
+              {activeReplayBranch ? (
+                <div className="space-y-2">
+                  {/* Unified Progress Bar for Active Variation A/B/C + Compact Return Button */}
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
-                      {fmt(ls.replay.bestMoveModeBadge, {
-                        num: activeKeyMoment.moveNumber,
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-xs font-extrabold text-white ${
+                        activeReplayBranch.outcome === 'right'
+                          ? 'bg-emerald-600'
+                          : activeReplayBranch.outcome === 'wrong'
+                            ? 'bg-rose-600'
+                            : 'bg-stone-700'
+                      }`}
+                    >
+                      {fmt(ls.replay.variationChipLabel, {
+                        label: activeReplayBranch.label,
                       })}
                     </span>
                     <button
                       type="button"
-                      title={ls.replay.toggleKindTitle}
-                      onClick={() =>
-                        void handleToggleMomentKind(activeKeyMoment.moveNumber)
-                      }
-                      className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-bold ${
-                        activeKeyMoment.kind === 'brilliant'
-                          ? 'bg-amber-200 text-amber-950'
-                          : 'bg-rose-200 text-rose-950'
-                      }`}
+                      onClick={() => void handleReplayBranchStep(0)}
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
                     >
-                      {activeKeyMoment.kind === 'brilliant'
-                        ? ls.replay.brilliantLabel
-                        : ls.replay.mistakeLabel}
+                      |◀
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleReplayBranchStep(activeReplayBranch.step - 1)
+                      }
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    >
+                      ◀
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={activeReplayBranch.moves.length}
+                      value={activeReplayBranch.step}
+                      onChange={(e) =>
+                        void handleReplayBranchStep(Number(e.target.value))
+                      }
+                      className="min-w-[120px] flex-1 accent-emerald-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleReplayBranchStep(activeReplayBranch.step + 1)
+                      }
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    >
+                      ▶
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleReplayBranchStep(
+                          activeReplayBranch.moves.length
+                        )
+                      }
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    >
+                      ▶|
+                    </button>
+                    <span className="font-mono text-xs font-semibold text-stone-600">
+                      {activeReplayBranch.step}/{activeReplayBranch.moves.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleReturnToMainLine()}
+                      className="ml-auto cursor-pointer rounded-lg bg-stone-900 px-3 py-1 text-xs font-bold text-white hover:bg-stone-800"
+                    >
+                      ↩ {ls.replay.returnToMainShort}
                     </button>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {activeKeyMoment.savedPoolId ? (
-                      <span className="rounded-lg bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-800">
-                        {ls.replay.savedAsPuzzleBadge}
+
+                  {/* Quick A/B/C switcher + save-to-recap button */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-200/80 pt-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {currentMomentBranches.map((b) => (
+                        <button
+                          key={b.label}
+                          type="button"
+                          onClick={() =>
+                            void handleEnterReplayBranch(
+                              activeReplayBranch.moment,
+                              b
+                            )
+                          }
+                          className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                            activeReplayBranch.label === b.label
+                              ? b.outcome === 'right'
+                                ? 'bg-emerald-600 text-white shadow-xs'
+                                : b.outcome === 'wrong'
+                                  ? 'bg-rose-600 text-white shadow-xs'
+                                  : 'bg-stone-800 text-white'
+                              : b.outcome === 'right'
+                                ? 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                                : b.outcome === 'wrong'
+                                  ? 'border border-rose-300 bg-rose-50 text-rose-900 hover:bg-rose-100'
+                                  : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                          }`}
+                        >
+                          {b.label}
+                        </button>
+                      ))}
+                      <span className="text-[11px] text-stone-500">
+                        {ls.replay.freeContinueHint}
                       </span>
-                    ) : (
+                    </div>
+
+                    {!activeReplayBranch.moment.savedPoolId && (
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() =>
-                          void handleSaveKeyMomentsAsPractice([activeKeyMoment])
+                          void handleSaveKeyMomentsAsPractice([
+                            activeReplayBranch.moment,
+                          ])
                         }
-                        className="cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                        className="cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
                       >
                         {ls.replay.saveAsPuzzleBtn}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => void handleReturnToMainLine()}
-                      className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-bold text-stone-800 hover:bg-stone-100"
-                    >
-                      {fmt(ls.replay.returnToMainBtn, {
-                        num: activeKeyMoment.moveNumber,
-                      })}
-                    </button>
                   </div>
                 </div>
               ) : (
-                currentMoveKeyMoment && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-amber-300 bg-amber-50 px-3 py-2 text-xs">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          title={ls.replay.toggleKindTitle}
-                          onClick={() =>
-                            void handleToggleMomentKind(
-                              currentMoveKeyMoment.moveNumber
-                            )
-                          }
-                          className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-extrabold ${
-                            currentMoveKeyMoment.kind === 'brilliant'
-                              ? 'bg-amber-500 text-white'
-                              : 'bg-rose-600 text-white'
-                          }`}
-                        >
-                          {fmt(ls.replay.bannerTitle, {
-                            num: currentMoveKeyMoment.moveNumber,
-                            kind:
-                              currentMoveKeyMoment.kind === 'brilliant'
-                                ? ls.replay.brilliantLabel
-                                : ls.replay.mistakeLabel,
-                          })}
-                        </button>
-                        <span className="text-[11px] text-amber-900">
-                          {ls.replay.bannerHint}
+                <>
+                  {/* Main Game Stepper Bar */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleSgfStep(0)}
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    >
+                      |◀
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSgfStep(loadedSgf.moveIndex - 5)}
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    >
+                      -5
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSgfStep(loadedSgf.moveIndex - 1)}
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    >
+                      ◀
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={loadedSgf.moves.length}
+                      value={loadedSgf.moveIndex}
+                      onChange={(e) => void handleSgfStep(Number(e.target.value))}
+                      className="min-w-[120px] flex-1 accent-stone-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSgfStep(loadedSgf.moveIndex + 1)}
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    >
+                      ▶
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSgfStep(loadedSgf.moveIndex + 5)}
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    >
+                      +5
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSgfStep(loadedSgf.moves.length)}
+                      className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-semibold hover:bg-stone-100"
+                    >
+                      ▶|
+                    </button>
+                    <span className="font-mono text-xs font-semibold text-stone-600">
+                      #{loadedSgf.moveIndex}/{loadedSgf.moves.length}
+                    </span>
+                    <input
+                      ref={momentsJsonInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (f) void handleImportReplayMomentsJson(f);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => momentsJsonInputRef.current?.click()}
+                      className="ml-auto cursor-pointer rounded-md border border-stone-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                    >
+                      {ls.replay.importMomentsBtn}
+                    </button>
+                  </div>
+
+                  {/* Key Moments Chips Strip */}
+                  {sgfKeyMoments.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-200/80 pt-2">
+                      <span className="text-[11px] font-bold text-stone-500">
+                        {fmt(ls.replay.keyMomentsCount, {
+                          count: sgfKeyMoments.length,
+                        })}
+                        :
+                      </span>
+                      {sgfKeyMoments.map((m) => {
+                        const isHere = loadedSgf.moveIndex === m.moveNumber;
+                        const kindLabel =
+                          m.kind === 'brilliant'
+                            ? ls.replay.brilliantLabel
+                            : ls.replay.mistakeLabel;
+                        return (
+                          <button
+                            key={m.moveNumber}
+                            type="button"
+                            onClick={() => void handleSgfStep(m.moveNumber)}
+                            className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                              isHere
+                                ? 'bg-stone-900 text-white shadow-xs'
+                                : m.kind === 'brilliant'
+                                  ? 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                  : 'border border-rose-200 bg-rose-50 text-rose-800 hover:bg-rose-100'
+                            }`}
+                          >
+                            #{m.moveNumber} · {kindLabel}
+                            {m.savedPoolId ? ' ✓' : ''}
+                          </button>
+                        );
+                      })}
+                      {currentMoveKeyMoment && currentMomentBranches.length > 0 && (
+                        <span className="text-[11px] font-semibold text-emerald-700">
+                          {ls.replay.clickBoardMarkerHint}
                         </span>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
+                      )}
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={() =>
-                          void handleEnterBestMoveAt(
-                            currentMoveKeyMoment.moveNumber
-                          )
+                          void handleSaveKeyMomentsAsPractice(sgfKeyMoments)
                         }
-                        className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1 text-[11px] font-bold text-white hover:bg-stone-800"
+                        className="ml-auto cursor-pointer rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
                       >
-                        {ls.replay.enterBestMoveBtn}
+                        {fmt(ls.replay.saveAllTaughtBtn, {
+                          count: sgfKeyMoments.length,
+                        })}
                       </button>
-                      {!currentMoveKeyMoment.savedPoolId && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void handleSaveKeyMomentsAsPractice([
-                              currentMoveKeyMoment,
-                            ])
-                          }
-                          className="cursor-pointer rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
-                        >
-                          {ls.replay.saveAsPuzzleBtn}
-                        </button>
-                      )}
                     </div>
-                  </div>
-                )
+                  ) : (
+                    <p className="border-t border-stone-200/70 pt-1.5 text-[11px] text-stone-500">
+                      {ls.replay.noMomentsHint}
+                    </p>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -2496,6 +2631,7 @@ export function LiveClassroomStage({
                     ? livePoll.rightPoints
                     : []
                 }
+                branchMarkers={teacherBoardBranchMarkers}
                 studentPicks={visibleBoardPicks}
                 showPickNames={showPickNames}
                 interactive={!isPollActive}
@@ -2557,8 +2693,8 @@ export function LiveClassroomStage({
                 </button>
               </div>
 
-              {/* Teacher-only toggle for compact variation tree below board */}
-              {currentPuzzle && currentVariationRoots.length > 0 && (
+              {/* Teacher-only toggle for compact variation tree below board (hidden during SGF replay!) */}
+              {!loadedSgf && currentPuzzle && currentVariationRoots.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setShowVariationTree((v) => !v)}
@@ -2572,8 +2708,9 @@ export function LiveClassroomStage({
             </div>
           )}
 
-          {/* Compact Collapsible Variation Tree BELOW the Board (TEACHER ONLY) */}
-          {showVariationTree &&
+          {/* Compact Collapsible Variation Tree BELOW the Board (TEACHER ONLY, never shown in SGF replay) */}
+          {!loadedSgf &&
+            showVariationTree &&
             currentPuzzle &&
             currentVariationRoots.length > 0 && (
               <div className="max-h-[210px] overflow-auto rounded-xl border border-stone-200 bg-stone-50/70 p-2">

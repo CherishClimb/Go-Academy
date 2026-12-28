@@ -614,6 +614,11 @@ export const zh: TranslationDict = {
         savedAllNotice: '已将本局 {count} 处关键手全部加入本课课堂总结并收入题库！',
         autoLectureTitle: '课堂复盘与总结 · {date}',
         noMomentsHint: '暂未关联关键手。老师可在棋盘自由摆变化，或从「原谱库」导入批量关键手标注。',
+        variationTitleBadge: '变化 {label}（{step}/{total}）',
+        variationChipLabel: '变化 {label}',
+        returnToMainShort: '返回原谱',
+        clickBoardMarkerHint: '点棋盘绿色 A/B（最佳）或红色标记直接看变化',
+        freeContinueHint: '可直接点击棋盘继续摆黑/白子',
       },
     },
     cleanWorkbook: {
