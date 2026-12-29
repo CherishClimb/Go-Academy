@@ -530,15 +530,20 @@ export function HomePage() {
     <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
       {/* 1. WARM PERSONAL HERO ("Kid's Own Go World") */}
       <section className="relative overflow-hidden rounded-3xl border border-amber-200/80 bg-gradient-to-br from-amber-50 via-white to-emerald-50/60 p-6 shadow-xs sm:p-8">
-        <div className="flex flex-wrap items-start justify-between gap-5">
-          <div className="flex max-w-2xl items-start gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-6">
+          <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center sm:gap-6">
             <img
-              src="/logo.png"
+              src="/logo-main.png"
               alt={t.nav.brand}
-              className="hidden h-14 w-auto shrink-0 object-contain pt-0.5 sm:block"
+              className="h-28 w-auto shrink-0 object-contain drop-shadow-xs sm:h-36 md:h-40"
             />
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="max-w-xl space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <img
+                  src="/wordmark.png"
+                  alt={t.nav.brand}
+                  className="h-9 w-auto object-contain sm:h-10"
+                />
                 {profile && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-stone-900 px-3 py-1 text-xs font-extrabold text-amber-200 shadow-xs">
                     🎯 {t.home.myRankLabel}: {profile.rank}

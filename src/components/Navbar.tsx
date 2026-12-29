@@ -37,16 +37,22 @@ export function Navbar() {
     <header className="border-b border-stone-200 bg-white/95 backdrop-blur">
       <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
         <div className="flex flex-wrap items-center gap-4 sm:gap-6">
-          <Link to={isActiveMember ? '/' : '/academy'} className="flex items-center gap-2">
+          <Link
+            to={isActiveMember ? '/' : '/academy'}
+            className="flex items-center gap-2"
+            aria-label={t.nav.brand}
+          >
             <img
               src="/logo.png"
               alt=""
               aria-hidden="true"
               className="h-9 w-auto shrink-0 object-contain"
             />
-            <span className="text-base font-bold tracking-tight text-stone-900">
-              {t.nav.brand}
-            </span>
+            <img
+              src="/wordmark.png"
+              alt={t.nav.brand}
+              className="h-9 w-auto shrink-0 object-contain"
+            />
           </Link>
 
           {isActiveMember && (
