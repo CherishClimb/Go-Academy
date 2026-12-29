@@ -503,7 +503,7 @@ export function GameRoomPage() {
           komi: game.komi,
           handicap: game.handicap,
           moves: game.moves,
-          maxVisits: 28,
+          maxVisits: 40,
         });
         const unfinishedCheck = detectUnfinishedGame({
           boardSize: game.boardSize,

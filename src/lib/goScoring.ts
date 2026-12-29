@@ -35,6 +35,10 @@ export interface MonteCarloEstimate {
   suggestedDeadStones: string[];
   /** Number of playouts executed. */
   iterations: number;
+  /** Optional rule-aware Black score lead from the cloud KataGo CPU engine (handles seki, ko, dame, unfinished endgames). */
+  scoreLead?: number;
+  /** Optional Black winrate in [0, 1] from the cloud KataGo CPU engine. */
+  blackWinrate?: number;
 }
 
 const DIRS: readonly [number, number][] = [
@@ -645,14 +649,39 @@ export function detectUnfinishedGame(params: {
 }
 
 /**
+ * Snaps a continuous expected score lead (from Black's perspective) to a legal Go margin
+ * matching the game's komi parity:
+ * - Half-point komi (e.g. 6.5, 7.5, 0.5): snaps to nearest integer + 0.5 (never 0 / draw).
+ * - Integer komi (e.g. 0, 6, 7): snaps to nearest integer.
+ * - Other fractional komi: snaps to nearest 0.5.
+ */
+export function snapMarginToKomi(
+  rawLead: number,
+  komi: number,
+  blackWinrate?: number
+): number {
+  const frac = Math.abs(komi - Math.trunc(komi));
+  if (Math.abs(frac - 0.5) < 0.01) {
+    if (Math.abs(rawLead) < 1e-6 && typeof blackWinrate === 'number') {
+      return blackWinrate >= 0.5 ? 0.5 : -0.5;
+    }
+    return Math.floor(rawLead) + 0.5;
+  }
+  if (frac < 0.01) {
+    return Math.round(rawLead);
+  }
+  return Math.round(rawLead * 2) / 2;
+}
+
+/**
  * Evaluates who is ahead and by how many points on a finished OR unfinished board,
- * using KataGo CPU ownership (or local Monte Carlo fallback).
+ * using KataGo CPU scoreLead/ownership (or local Monte Carlo fallback).
  *
- * - On nearly finished / finished boards (`openBorderCount < 12`), uses standard
- *   rule scoring (`scoreGoPosition` with `useEstimate: true`).
- * - On genuinely unfinished mid-game boards (`openBorderCount >= 12`), uses continuous
- *   ownership expectation (`sum(ownership) - komi` rounded to 0.5) so moyo and
- *   unsettled areas match KataGo's true position evaluation accurately.
+ * - When the cloud CPU engine provides a rule-aware `scoreLead`, uses it directly
+ *   (snapped to the game's komi parity) — this natively accounts for Japanese/Chinese
+ *   rules, sekis, unplayed kos, dame, and mid-game moyo with pro-level accuracy.
+ * - Otherwise (local offline fallback): uses standard rule scoring on finished boards
+ *   and continuous ownership expectation on clearly unfinished boards (`openBorderCount >= 12`).
  */
 export function judgePositionFromEstimate(params: {
   board: readonly (readonly (StoneColor | null)[])[];
@@ -680,8 +709,26 @@ export function judgePositionFromEstimate(params: {
     precomputedEstimate: params.estimate,
   });
 
-  // For clearly unfinished boards with large open areas, continuous ownership expectation
-  // captures moyo & influence much more accurately than hard-thresholded points alone.
+  if (
+    typeof params.estimate.scoreLead === 'number' &&
+    Number.isFinite(params.estimate.scoreLead)
+  ) {
+    const snappedLead = snapMarginToKomi(
+      params.estimate.scoreLead,
+      params.komi,
+      params.estimate.blackWinrate
+    );
+    const { winner, resultText } = formatScoreResultText(snappedLead);
+    return {
+      winner: winner === 'draw' ? 'Draw' : winner,
+      margin: Math.abs(snappedLead),
+      resultText,
+      score,
+    };
+  }
+
+  // Offline local fallback: for clearly unfinished boards with large open areas, continuous ownership
+  // expectation captures moyo & influence much more accurately than hard-thresholded points alone.
   if (score.openBorderCount >= 12 && params.estimate.ownership.length === params.board.length) {
     let ownSum = 0;
     for (let y = 0; y < params.estimate.ownership.length; y += 1) {
@@ -691,7 +738,7 @@ export function judgePositionFromEstimate(params: {
       }
     }
     const rawLead = ownSum - params.komi;
-    const roundedLead = Math.round(rawLead * 2) / 2;
+    const roundedLead = snapMarginToKomi(rawLead, params.komi);
     const { winner, resultText } = formatScoreResultText(roundedLead);
     return {
       winner: winner === 'draw' ? 'Draw' : winner,

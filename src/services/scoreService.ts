@@ -137,6 +137,8 @@ export async function estimateBoardWithCpuFallback(params: {
         ownership: cpu.ownership,
         suggestedDeadStones: cpu.deadStones,
         iterations: cpu.visits,
+        scoreLead: cpu.scoreLead,
+        blackWinrate: cpu.blackWinrate,
       },
     };
   }

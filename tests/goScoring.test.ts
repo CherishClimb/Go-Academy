@@ -242,3 +242,60 @@ test('judgePositionFromEstimate accurately scores an unfinished board using cont
   assert.equal(verdict.margin, 1.5);
   assert.equal(verdict.resultText, 'B+1.5');
 });
+
+test('judgePositionFromEstimate prefers cloud rule-aware scoreLead and snaps to komi parity', () => {
+  const board = boardFromStrings([
+    '...B.W...',
+    '...BBW...',
+    '...BWW...',
+    '...BBW...',
+    '...B.W...',
+    '...BBW...',
+    '...BWW...',
+    '...BBW...',
+    '...B.W...',
+  ]);
+  const ownership = Array.from({ length: 9 }, () => Array.from({ length: 9 }, () => 0));
+
+  // Half-point komi: -1.1 snaps cleanly to W+1.5 (e.g. Japanese seki / unplayed ko)
+  const wLead = judgePositionFromEstimate({
+    board,
+    toPlay: 'B',
+    ruleset: 'japanese',
+    komi: 6.5,
+    capturedByBlack: 0,
+    capturedByWhite: 0,
+    estimate: { ownership, suggestedDeadStones: [], iterations: 40, scoreLead: -1.1, blackWinrate: 0.12 },
+  });
+  assert.equal(wLead.winner, 'W');
+  assert.equal(wLead.margin, 1.5);
+  assert.equal(wLead.resultText, 'W+1.5');
+
+  // Half-point komi: +0.1 snaps cleanly to B+0.5 (never Draw)
+  const bTiny = judgePositionFromEstimate({
+    board,
+    toPlay: 'B',
+    ruleset: 'japanese',
+    komi: 6.5,
+    capturedByBlack: 0,
+    capturedByWhite: 0,
+    estimate: { ownership, suggestedDeadStones: [], iterations: 40, scoreLead: 0.1, blackWinrate: 0.55 },
+  });
+  assert.equal(bTiny.winner, 'B');
+  assert.equal(bTiny.margin, 0.5);
+  assert.equal(bTiny.resultText, 'B+0.5');
+
+  // Integer komi: 0.2 snaps to Draw
+  const intDraw = judgePositionFromEstimate({
+    board,
+    toPlay: 'B',
+    ruleset: 'chinese',
+    komi: 0,
+    capturedByBlack: 0,
+    capturedByWhite: 0,
+    estimate: { ownership, suggestedDeadStones: [], iterations: 40, scoreLead: 0.2, blackWinrate: 0.51 },
+  });
+  assert.equal(intDraw.winner, 'Draw');
+  assert.equal(intDraw.margin, 0);
+  assert.equal(intDraw.resultText, 'Draw');
+});
