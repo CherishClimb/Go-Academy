@@ -17,12 +17,14 @@ import {
   compareOriginalWithKataGo,
   compareSgfFileNames,
   computeAutoFocusBox,
+  estimateKataGoDifficulty,
   extractCandidatesFromKataGo,
   parseCollectionExportJson,
   parseSgfCollectionText,
   slugifyCollectionId,
   type AutoSolvedCandidate,
   type CollectionLicenseScope,
+  type EstimatedDifficultyResult,
   type ParsedSgfSolveItem,
 } from '../lib/sgfAutoSolve';
 import { playStoneClick } from '../lib/stoneSound';
@@ -50,6 +52,8 @@ interface AutoSolveQueueItem {
   topics: PuzzleTopic[];
   /** Optional admin-drawn local focus box override; when null, auto-computed around stones. */
   customFocusBox: FocusBox | null;
+  /** KataGo auto-estimated difficulty level & reasoning (0 extra compute). */
+  estimatedDifficulty?: EstimatedDifficultyResult | null;
   status: SolveStatus;
   errorMsg: string | null;
   kataResult: LivePositionCheckResult | null;
@@ -94,6 +98,7 @@ export function SgfAutoSolveView() {
   // Stage-2 Deep Tsumego Tree: refutes top 2-4 tempting wrong moves + extracts dual opponent defenses
   const [expandTree, setExpandTree] = useState(() => gpuReady);
   const [wrongRefutationCount, setWrongRefutationCount] = useState<2 | 3 | 4>(3);
+  const [autoEstimateLevel, setAutoEstimateLevel] = useState(true);
   const [pickingBox, setPickingBox] = useState(false);
   const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
@@ -731,10 +736,18 @@ export function SgfAutoSolveView() {
         );
       }
 
+      const estimated = estimateKataGoDifficulty({
+        boardSize: item.parsed.boardSize,
+        stoneCount: item.parsed.stones.length,
+        candidates,
+      });
+
       updateItem(itemId, (cur) => ({
         ...cur,
         status: 'solved',
         errorMsg: null,
+        estimatedDifficulty: estimated,
+        ...(autoEstimateLevel ? { levels: [estimated.level] } : {}),
         // Strip heavy ownershipMap & raw bestMoves from state (already parsed into `candidates`)
         kataResult: {
           ...res,
@@ -1340,6 +1353,24 @@ export function SgfAutoSolveView() {
                 </div>
               )}
             </div>
+
+            {/* Auto-Level Estimation Toggle (0 extra compute) */}
+            <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] font-bold text-stone-800">
+              <input
+                type="checkbox"
+                checked={autoEstimateLevel}
+                disabled={batchRunning}
+                onChange={(e) => setAutoEstimateLevel(e.target.checked)}
+                className="accent-stone-900"
+              />
+              <span>
+                {locale === 'de'
+                  ? '🎯 Level auto-schätzen'
+                  : locale === 'en'
+                    ? '🎯 Auto-tag Level'
+                    : '🎯 KataGo 自动定级'}
+              </span>
+            </label>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1641,6 +1672,11 @@ export function SgfAutoSolveView() {
                         {it.parsed.toPlay === 'B'
                           ? L.blackToPlay
                           : L.whiteToPlay}
+                        {it.status === 'solved' && it.levels[0] ? (
+                          <span className="ml-1.5 rounded bg-stone-100 px-1 py-0.2 font-semibold text-stone-700">
+                            {it.levels[0]}
+                          </span>
+                        ) : null}
                       </span>
                       <button
                         type="button"
@@ -2202,9 +2238,19 @@ export function SgfAutoSolveView() {
                   </div>
 
                   <div className="space-y-1">
-                    <span className="text-[11px] font-bold text-stone-600">
-                      {L.levelsLabel}
-                    </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-stone-600">
+                        {L.levelsLabel}
+                      </span>
+                      {activeItem.estimatedDifficulty && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                          🎯{' '}
+                          {locale === 'zh'
+                            ? `KataGo 建议：${t.common.puzzleLevels[activeItem.estimatedDifficulty.level]}（${activeItem.estimatedDifficulty.reasonZh}）`
+                            : `KataGo est: ${t.common.puzzleLevels[activeItem.estimatedDifficulty.level]} (${activeItem.estimatedDifficulty.reasonEn})`}
+                        </span>
+                      )}
+                    </div>
                     <div className="flex flex-wrap gap-1.5">
                       {PUZZLE_LEVELS.map((lvl) => {
                         const on = activeItem.levels.includes(lvl);

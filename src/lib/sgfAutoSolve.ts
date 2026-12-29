@@ -161,6 +161,8 @@ export interface AutoSolvedCandidate {
   scoreLead: number;
   winrateDrop: number;
   scoreDrop: number;
+  /** KataGo neural-net raw policy prior (0..1) — primary signal for intuitive vs blind-spot difficulty. */
+  prior?: number;
   outcome: VariationOutcome;
   annotation: MoveAnnotationTag;
   pv: string[];
@@ -751,6 +753,9 @@ export function extractCandidatesFromKataGo(
       scoreLead: m.scoreLead,
       winrateDrop,
       scoreDrop,
+      ...(typeof m.prior === 'number' && Number.isFinite(m.prior)
+        ? { prior: m.prior }
+        : {}),
       outcome,
       annotation,
       pv: moves.map((_, idx) => pvList[idx] ?? ''),
@@ -761,6 +766,149 @@ export function extractCandidatesFromKataGo(
   }
 
   return out;
+}
+
+export interface EstimatedDifficultyResult {
+  level: PuzzleLevel;
+  /** Normalized difficulty score in 0..100. */
+  score: number;
+  reasonZh: string;
+  reasonEn: string;
+}
+
+/**
+ * Estimates problem difficulty level (`beginner` -> `4d+`) directly from KataGo's
+ * zero-extra-cost signals:
+ *  1) Neural-net raw policy `prior` of the winning move (blind-spot detector)
+ *  2) Whether a WRONG move has higher `prior` than the winning move (human trap detector)
+ *  3) Principal variation forcing depth (`pv.length`)
+ *  4) Single-solution strictness vs multiple solutions, board size & local stone density.
+ */
+export function estimateKataGoDifficulty(params: {
+  boardSize: BoardSize;
+  stoneCount: number;
+  candidates: readonly AutoSolvedCandidate[];
+}): EstimatedDifficultyResult {
+  const { boardSize, stoneCount, candidates } = params;
+  if (candidates.length === 0) {
+    return {
+      level: '8k-4k',
+      score: 45,
+      reasonZh: '暂无候选数据',
+      reasonEn: 'No candidates',
+    };
+  }
+
+  const rights = candidates.filter((c) => c.outcome === 'right');
+  const wrongs = candidates.filter((c) => c.outcome === 'wrong');
+  const top = rights[0] ?? candidates[0];
+  const topPrior =
+    typeof top.prior === 'number' && top.prior > 0 ? top.prior : null;
+  const pvLen = top.moves.length;
+
+  let score = 0;
+  const reasonsZh: string[] = [];
+  const reasonsEn: string[] = [];
+
+  // 1) Intuition / Blind-spot score from top move's raw neural-net prior (0..42 pts)
+  if (topPrior !== null) {
+    if (topPrior >= 0.55) {
+      score += 6;
+      reasonsZh.push(`第一感强(${Math.round(topPrior * 100)}%)`);
+      reasonsEn.push(`intuitive ${Math.round(topPrior * 100)}%`);
+    } else if (topPrior >= 0.35) {
+      score += 15;
+      reasonsZh.push(`较直观(${Math.round(topPrior * 100)}%)`);
+      reasonsEn.push(`clear ${Math.round(topPrior * 100)}%`);
+    } else if (topPrior >= 0.2) {
+      score += 24;
+      reasonsZh.push(`需细算(${Math.round(topPrior * 100)}%)`);
+      reasonsEn.push(`tactical ${Math.round(topPrior * 100)}%`);
+    } else if (topPrior >= 0.1) {
+      score += 33;
+      reasonsZh.push(`偏盲点(${Math.round(topPrior * 100)}%)`);
+      reasonsEn.push(`tricky ${Math.round(topPrior * 100)}%`);
+    } else {
+      score += 42;
+      reasonsZh.push(`强盲点妙手(${Math.round(topPrior * 100)}%)`);
+      reasonsEn.push(`blind-spot ${Math.round(topPrior * 100)}%`);
+    }
+  } else {
+    // Fallback if older backend didn't emit `prior`
+    score += 22;
+  }
+
+  // 2) Trap detector: wrong move more tempting than the right move! (0..22 pts)
+  const maxWrongPrior = wrongs.reduce(
+    (best, w) => (typeof w.prior === 'number' && w.prior > best ? w.prior : best),
+    0
+  );
+  const temptingWrongCount = wrongs.filter(
+    (w) => (typeof w.prior === 'number' ? w.prior >= 0.1 : w.scoreDrop >= 6)
+  ).length;
+
+  if (topPrior !== null && maxWrongPrior > topPrior) {
+    score += 18;
+    reasonsZh.push('含高诱惑陷阱');
+    reasonsEn.push('strong trap');
+  } else if (temptingWrongCount >= 2) {
+    score += 11;
+    reasonsZh.push(`${temptingWrongCount}处常见陷阱`);
+    reasonsEn.push(`${temptingWrongCount} traps`);
+  } else if (temptingWrongCount === 1) {
+    score += 6;
+  }
+
+  // 3) Reading depth (forcing PV length) (0..24 pts)
+  if (pvLen <= 2) {
+    score += 4;
+  } else if (pvLen <= 4) {
+    score += 11;
+  } else if (pvLen <= 6) {
+    score += 17;
+  } else if (pvLen <= 8) {
+    score += 21;
+  } else {
+    score += 24;
+  }
+  reasonsZh.push(`${pvLen}手算路`);
+  reasonsEn.push(`${pvLen}-ply`);
+
+  // 4) Board size & local stone density (0..12 pts)
+  if (boardSize === 9 && stoneCount <= 12) {
+    score += 0;
+  } else if (boardSize === 9) {
+    score += 4;
+  } else if (stoneCount >= 24) {
+    score += 12;
+  } else if (stoneCount >= 14) {
+    score += 8;
+  } else {
+    score += 5;
+  }
+
+  // 5) Multi-solution relaxation (-6 pts)
+  if (rights.length >= 2) {
+    score -= 6;
+    reasonsZh.push('双解');
+    reasonsEn.push('multi-answer');
+  }
+
+  const clamped = Math.max(0, Math.min(100, Math.round(score)));
+  let level: PuzzleLevel;
+  if (clamped <= 22) level = 'beginner';
+  else if (clamped <= 40) level = '15k-9k';
+  else if (clamped <= 56) level = '8k-4k';
+  else if (clamped <= 71) level = '3k-1k';
+  else if (clamped <= 85) level = '1d-3d';
+  else level = '4d+';
+
+  return {
+    level,
+    score: clamped,
+    reasonZh: reasonsZh.join(' · '),
+    reasonEn: reasonsEn.join(' · '),
+  };
 }
 
 /**

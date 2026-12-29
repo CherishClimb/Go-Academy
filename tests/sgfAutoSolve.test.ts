@@ -6,6 +6,7 @@ import {
   compareOriginalWithKataGo,
   compareSgfFileNames,
   computeAutoFocusBox,
+  estimateKataGoDifficulty,
   extractCandidatesFromKataGo,
   parseCollectionExportJson,
   parseSgfCollectionText,
@@ -340,4 +341,74 @@ test('extractOriginalSgfBranches and compareOriginalWithKataGo detect matches an
   const cmp = compareOriginalWithKataGo(item.originalBranches, differingCands);
   assert.equal(cmp.verdict, 'diff');
   assert.equal(cmp.originalInKataCandidate?.gtp, 'S17');
+});
+
+test('estimateKataGoDifficulty classifies easy 9x9 vs blind-spot deep 19x19 accurately', () => {
+  const easy = estimateKataGoDifficulty({
+    boardSize: 9,
+    stoneCount: 6,
+    candidates: [
+      {
+        id: 'a',
+        gtp: 'A8',
+        x: 0,
+        y: 1,
+        winrate: 99,
+        scoreLead: 20,
+        winrateDrop: 0,
+        scoreDrop: 0,
+        prior: 0.72,
+        outcome: 'right',
+        annotation: 'best',
+        pv: ['A8'],
+        moves: [{ x: 0, y: 1, color: 'B' }],
+      },
+    ],
+  });
+  assert.equal(easy.level, 'beginner');
+
+  const hard = estimateKataGoDifficulty({
+    boardSize: 19,
+    stoneCount: 26,
+    candidates: [
+      {
+        id: 'a',
+        gtp: 'S17',
+        x: 17,
+        y: 2,
+        winrate: 94,
+        scoreLead: 15,
+        winrateDrop: 0,
+        scoreDrop: 0,
+        prior: 0.04,
+        outcome: 'right',
+        annotation: 'best',
+        pv: ['S17', 'S18', 'R18', 'Q19', 'T18', 'T17', 'S19', 'R19', 'T16'],
+        moves: Array.from({ length: 9 }, (_, i) => ({
+          x: 17,
+          y: 2,
+          color: i % 2 === 0 ? ('B' as const) : ('W' as const),
+        })),
+      },
+      {
+        id: 'b',
+        gtp: 'R18',
+        x: 16,
+        y: 1,
+        winrate: 25,
+        scoreLead: -12,
+        winrateDrop: 69,
+        scoreDrop: 27,
+        prior: 0.35,
+        outcome: 'wrong',
+        annotation: 'bad',
+        pv: ['R18', 'S17'],
+        moves: [
+          { x: 16, y: 1, color: 'B' },
+          { x: 17, y: 2, color: 'W' },
+        ],
+      },
+    ],
+  });
+  assert.equal(hard.level, '4d+');
 });
