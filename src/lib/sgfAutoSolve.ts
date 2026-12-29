@@ -10,6 +10,7 @@ import {
 import { parseSgf } from './sgf.ts';
 import {
   buildUnifiedMoveTree,
+  exportPuzzleToSgf,
   mergeSequenceIntoTree,
 } from './variationTree.ts';
 import type { AuthorDraftPuzzle } from '../types/curriculum.ts';
@@ -1393,4 +1394,64 @@ export function parseCollectionExportJson(rawText: string): {
   }
 
   return { meta, problems };
+}
+
+function tagLeafOutcomesForSgf(
+  nodes: readonly VariationMoveNode[]
+): VariationMoveNode[] {
+  return nodes.map((n) => {
+    const children =
+      n.children.length > 0 ? tagLeafOutcomesForSgf(n.children) : [];
+    const isLeaf = children.length === 0;
+    let comment = n.comment ?? '';
+    if (isLeaf) {
+      if (n.outcome === 'right' && !/\bRIGHT\b/i.test(comment)) {
+        comment = comment ? `RIGHT — ${comment}` : 'RIGHT';
+      } else if (n.outcome === 'wrong' && !/\bWRONG\b/i.test(comment)) {
+        comment = comment ? `WRONG — ${comment}` : 'WRONG';
+      }
+    }
+    return {
+      ...n,
+      ...(comment ? { comment } : {}),
+      children,
+    };
+  });
+}
+
+/**
+ * Exports all solved problems in a collection as a standard FF[4] multi-game SGF file
+ * with `TE[1]`/`BM[1]` + `C[RIGHT]`/`C[WRONG]` leaf markers (compatible with Fun with Tsumego,
+ * Sabaki, MultiGo, and standard SGF tsumego importers; typically ~200 bytes/problem!).
+ */
+export function buildSolvedCollectionSgf(params: {
+  meta: CollectionMetaInput;
+  items: readonly CollectionBuildItemInput[];
+  locale?: 'zh' | 'en' | 'de';
+}): { sgf: string; count: number } {
+  const exported = buildCollectionExport({
+    meta: params.meta,
+    items: params.items,
+    onlySolved: true,
+    locale: params.locale,
+  });
+  const sgfBlocks: string[] = [];
+  for (const prob of exported.problems) {
+    if (!prob.moves || prob.moves.length === 0) continue;
+    const taggedMoves = tagLeafOutcomesForSgf(prob.moves);
+    const levelLabel = prob.levels[0] ? ` [${prob.levels[0]}]` : '';
+    const sgf = exportPuzzleToSgf({
+      title: `${prob.title}${levelLabel}`,
+      boardSize: prob.boardSize,
+      toPlay: prob.toPlay,
+      objective: prob.objective,
+      stones: prob.stones,
+      moves: taggedMoves,
+    });
+    sgfBlocks.push(sgf);
+  }
+  return {
+    sgf: sgfBlocks.join('\n'),
+    count: sgfBlocks.length,
+  };
 }

@@ -14,6 +14,7 @@ import {
 } from '../lib/puzzleTags';
 import {
   buildCollectionExport,
+  buildSolvedCollectionSgf,
   compareOriginalWithKataGo,
   compareSgfFileNames,
   computeAutoFocusBox,
@@ -64,11 +65,8 @@ interface AutoSolveQueueItem {
 
 const CHECKPOINT_STORAGE_KEY = 'fwga_autosolve_checkpoint_v1';
 
-function downloadJsonFile(data: unknown, fileName: string, compact = false) {
-  const text = compact ? JSON.stringify(data) : JSON.stringify(data, null, 2);
-  const blob = new Blob([text], {
-    type: 'application/json;charset=utf-8',
-  });
+function downloadTextFile(text: string, fileName: string, mime: string) {
+  const blob = new Blob([text], { type: mime });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -78,6 +76,11 @@ function downloadJsonFile(data: unknown, fileName: string, compact = false) {
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
   return blob.size;
+}
+
+function downloadJsonFile(data: unknown, fileName: string, compact = false) {
+  const text = compact ? JSON.stringify(data) : JSON.stringify(data, null, 2);
+  return downloadTextFile(text, fileName, 'application/json;charset=utf-8');
 }
 
 export function SgfAutoSolveView() {
@@ -883,6 +886,38 @@ export function SgfAutoSolveView() {
       locale === 'zh'
         ? `已导出「${fileName}」（${kb} KB，共 ${payload.problems.length} 题，已标注 ${payload.collection.solvedCount} 题，isOriginal: false）。`
         : `Exported "${fileName}" (${kb} KB · ${payload.problems.length} problems, ${payload.collection.solvedCount} solved).`
+    );
+  }
+
+  function handleExportCollectionSgf() {
+    const cleanTitle = collectionTitle.trim() || 'Classical Tsumego Collection';
+    const cleanId = slugifyCollectionId(collectionId || cleanTitle);
+    const { sgf, count } = buildSolvedCollectionSgf({
+      meta: {
+        id: cleanId,
+        title: cleanTitle,
+        author: collectionAuthor,
+        description: collectionDesc,
+        licenseScope,
+      },
+      items,
+      locale,
+    });
+    if (count === 0) {
+      setFeedback(
+        locale === 'zh'
+          ? '还没有已标注的题目可导出 SGF。'
+          : 'No solved problems to export as SGF yet.'
+      );
+      return;
+    }
+    const fileName = `${cleanId}_solved.sgf`;
+    const bytes = downloadTextFile(sgf, fileName, 'application/x-go-sgf;charset=utf-8');
+    const kb = (bytes / 1024).toFixed(1);
+    setFeedback(
+      locale === 'zh'
+        ? `已导出标准 SGF 题集「${fileName}」（${kb} KB，共 ${count} 题，含 RIGHT/WRONG 完整变化树）。`
+        : `Exported standard SGF collection "${fileName}" (${kb} KB · ${count} problems).`
     );
   }
 
@@ -1796,6 +1831,17 @@ export function SgfAutoSolveView() {
               className="cursor-pointer rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-40"
             >
               {L.exportSolvedBtn} ({solvedCount})
+            </button>
+
+            <button
+              type="button"
+              disabled={solvedCount === 0 || batchRunning}
+              onClick={handleExportCollectionSgf}
+              className="cursor-pointer rounded-lg border border-emerald-600 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-40"
+            >
+              {locale === 'zh'
+                ? `📄 导出标准 SGF 题集 (${solvedCount})`
+                : `📄 Export Solved SGF (${solvedCount})`}
             </button>
 
             <button

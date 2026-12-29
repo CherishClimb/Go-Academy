@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildCollectionExport,
   buildDraftFromSolvedCandidates,
+  buildSolvedCollectionSgf,
   compareOriginalWithKataGo,
   compareSgfFileNames,
   computeAutoFocusBox,
@@ -435,4 +436,38 @@ test('extractVolumeKey and suggestLevelsForVolumes map 6-volume Lee Chang-ho boo
   assert.equal(map['volume 4'], '3k-1k');
   assert.equal(map['volume 5'], '1d-3d');
   assert.equal(map['volume 6'], '4d+');
+});
+
+test('buildSolvedCollectionSgf emits standard FF[4] SGF with RIGHT and WRONG leaf markers', () => {
+  const sgf = '(;FF[4]GM[1]CA[UTF-8]SZ[19]PL[B]AB[qd][pe][qe]AW[pd][pc][qc])';
+  const item = parseUnansweredSgfItem('001.sgf', sgf);
+  const cands = extractCandidatesFromKataGo(19, item.stones, 'B', [
+    { gtp: 'S17', x: 17, y: 2, winrate: 94, scoreLead: 12, pv: ['S17', 'S18'] },
+    { gtp: 'O17', x: 13, y: 2, winrate: 40, scoreLead: -5, pv: ['O17', 'S17'] },
+  ]);
+  const res = buildSolvedCollectionSgf({
+    meta: {
+      id: 'test-book',
+      title: 'Test Book',
+      author: '',
+      description: '',
+      licenseScope: 'public_domain_classical',
+    },
+    items: [
+      {
+        parsed: item,
+        title: 'Problem 1',
+        objective: '黑先',
+        levels: ['1d-3d'],
+        stage: '中盘',
+        topics: ['死活'],
+        kataResult: null,
+        candidates: cands,
+      },
+    ],
+  });
+  assert.equal(res.count, 1);
+  assert.match(res.sgf, /FF\[4\]GM\[1\]/);
+  assert.match(res.sgf, /RIGHT/);
+  assert.match(res.sgf, /WRONG/);
 });
