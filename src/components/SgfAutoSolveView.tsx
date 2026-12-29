@@ -763,10 +763,19 @@ export function SgfAutoSolveView() {
     }
   }
 
-  async function handleRunBatch() {
-    const targets = items.filter(
+  async function handleRunBatch(options?: {
+    maxCount?: number;
+    onlyFiltered?: boolean;
+  }) {
+    const sourceList = options?.onlyFiltered
+      ? filteredQueueItems.map((x) => x.it)
+      : items;
+    let targets = sourceList.filter(
       (it) => it.status === 'pending' || it.status === 'error'
     );
+    if (options?.maxCount && options.maxCount > 0) {
+      targets = targets.slice(0, options.maxCount);
+    }
     if (targets.length === 0 || batchRunning) return;
 
     const controller = new AbortController();
@@ -1346,14 +1355,41 @@ export function SgfAutoSolveView() {
                   : ''}
               </button>
             ) : (
-              <button
-                type="button"
-                disabled={pendingCount === 0 || (!cpuReady && !gpuReady)}
-                onClick={() => void handleRunBatch()}
-                className="cursor-pointer rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-40"
-              >
-                {L.solveAllBtn} ({pendingCount})
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={pendingCount === 0 || (!cpuReady && !gpuReady)}
+                  onClick={() => void handleRunBatch()}
+                  className="cursor-pointer rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-amber-700 disabled:opacity-40"
+                >
+                  {L.solveAllBtn} ({pendingCount})
+                </button>
+                {pendingCount > 10 && (
+                  <button
+                    type="button"
+                    disabled={!cpuReady && !gpuReady}
+                    onClick={() => void handleRunBatch({ maxCount: 10 })}
+                    className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
+                  >
+                    {locale === 'zh' ? '⚡ 先试跑 10 题' : '⚡ Solve Next 10'}
+                  </button>
+                )}
+                {queueSearch.trim() &&
+                  filteredQueueItems.some(
+                    ({ it }) => it.status === 'pending' || it.status === 'error'
+                  ) && (
+                    <button
+                      type="button"
+                      disabled={!cpuReady && !gpuReady}
+                      onClick={() => void handleRunBatch({ onlyFiltered: true })}
+                      className="cursor-pointer rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-900 hover:bg-indigo-100 disabled:opacity-40"
+                    >
+                      {locale === 'zh'
+                        ? `⚡ 跑当前筛选 (${filteredQueueItems.filter(({ it }) => it.status === 'pending' || it.status === 'error').length})`
+                        : `⚡ Solve Filtered (${filteredQueueItems.filter(({ it }) => it.status === 'pending' || it.status === 'error').length})`}
+                    </button>
+                  )}
+              </>
             )}
 
             <button
@@ -1871,22 +1907,44 @@ export function SgfAutoSolveView() {
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  disabled={
-                    batchRunning ||
-                    activeItem.status === 'solving' ||
-                    (!cpuReady && !gpuReady)
-                  }
-                  onClick={() => void solveSingleItem(activeItem)}
-                  className="w-full cursor-pointer rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-40"
-                >
-                  {activeItem.status === 'solving'
-                    ? L.solvingBtn
-                    : activeItem.candidates.length > 0
-                      ? L.reSolveOneBtn
-                      : L.solveOneBtn}
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={
+                      batchRunning ||
+                      activeItem.status === 'solving' ||
+                      (!cpuReady && !gpuReady)
+                    }
+                    onClick={() => void solveSingleItem(activeItem)}
+                    className="flex-1 cursor-pointer rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-40"
+                  >
+                    {activeItem.status === 'solving'
+                      ? L.solvingBtn
+                      : activeItem.candidates.length > 0
+                        ? L.reSolveOneBtn
+                        : L.solveOneBtn}
+                  </button>
+                  {pendingCount > 1 && (
+                    <button
+                      type="button"
+                      disabled={batchRunning || (!cpuReady && !gpuReady)}
+                      onClick={() =>
+                        void handleRunBatch(
+                          pendingCount > 20 ? { maxCount: 10 } : undefined
+                        )
+                      }
+                      className="cursor-pointer rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
+                    >
+                      {pendingCount > 20
+                        ? locale === 'zh'
+                          ? '⚡ 批量跑 10 题'
+                          : '⚡ Batch 10'
+                        : locale === 'zh'
+                          ? `⚡ 批量跑全部 (${pendingCount})`
+                          : `⚡ Batch All (${pendingCount})`}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Right Details Column: Candidates + Tags */}
