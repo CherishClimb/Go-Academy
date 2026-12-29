@@ -191,6 +191,8 @@ class KataGoGpuEngine:
         max_visits: int = 180,
         focus_box: dict[str, int] | None = None,
         local_depth: int = 12,
+        expand_tree: bool = False,
+        wrong_refutation_count: int = 3,
     ) -> dict[str, Any]:
         """Stateless single-position deep check (0 Firestore writes) for What-If & local Tsumego."""
         visits = max(24, min(600, int(max_visits)))
@@ -244,16 +246,20 @@ class KataGoGpuEngine:
                 "moves": moves_gtp,
                 "analyzeTurns": [len(moves_gtp)],
                 "maxVisits": visits,
-                "includePolicy": False,
+                "includePolicy": bool(expand_tree),
                 "includeOwnership": True,
                 "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
             }
             local_restricted = False
+            local_bounds: tuple[int, int, int, int] | None = None
+            outside_gtps: list[str] = []
+            depth = max(1, min(20, int(local_depth)))
             if focus_box is not None:
                 min_x = max(0, min(board_size - 1, int(focus_box.get("minX", 0))))
                 max_x = max(min_x, min(board_size - 1, int(focus_box.get("maxX", board_size - 1))))
                 min_y = max(0, min(board_size - 1, int(focus_box.get("minY", 0))))
                 max_y = max(min_y, min(board_size - 1, int(focus_box.get("maxY", board_size - 1))))
+                local_bounds = (min_x, max_x, min_y, max_y)
                 outside_gtps = [
                     xy_to_gtp(x, y, board_size)
                     for y in range(board_size)
@@ -261,7 +267,6 @@ class KataGoGpuEngine:
                     if not (min_x <= x <= max_x and min_y <= y <= max_y)
                 ]
                 if outside_gtps and len(outside_gtps) < board_size * board_size:
-                    depth = max(1, min(20, int(local_depth)))
                     req["avoidMoves"] = [
                         {"player": "B", "moves": outside_gtps, "untilDepth": depth},
                         {"player": "W", "moves": outside_gtps, "untilDepth": depth},
@@ -307,24 +312,188 @@ class KataGoGpuEngine:
         root = resp.get("rootInfo") or {}
         black_wr = round(float(root.get("winrate", 0.5)) * 100.0, 1)
         black_sc = round(float(root.get("scoreLead", 0.0)), 1)
-        best_moves: list[dict[str, Any]] = []
-        for info in (resp.get("moveInfos") or [])[:4]:
+
+        raw_candidates: list[dict[str, Any]] = []
+        seen_gtps: set[str] = set()
+        limit_infos = 10 if expand_tree else 4
+        for info in (resp.get("moveInfos") or [])[:limit_infos]:
             gtp = (info.get("move") or "").upper()
             xy = gtp_to_xy(gtp, board_size)
-            if not xy:
+            if not xy or gtp in seen_gtps:
                 continue
+            seen_gtps.add(gtp)
             wr_m = _mover_winrate(float(info.get("winrate", 0.5)), to_play)
             sc_m = _mover_score_lead(float(info.get("scoreLead", 0.0)), to_play)
-            best_moves.append(
+            raw_candidates.append(
                 {
                     "gtp": gtp,
                     "x": xy[0],
                     "y": xy[1],
                     "winrate": round(wr_m * 100.0, 1),
                     "scoreLead": round(sc_m, 1),
+                    "prior": round(float(info.get("prior", 0.0)), 4),
                     "pv": list(info.get("pv") or [gtp])[:12],
                 }
             )
+
+        tree_expanded = False
+        if expand_tree and raw_candidates:
+            top = raw_candidates[0]
+            right_list = [top]
+            wrong_pool: list[dict[str, Any]] = []
+            for cand in raw_candidates[1:]:
+                wr_drop = top["winrate"] - cand["winrate"]
+                sc_drop = top["scoreLead"] - cand["scoreLead"]
+                if len(right_list) < 2 and wr_drop <= 3.0 and sc_drop <= 1.5:
+                    right_list.append(cand)
+                else:
+                    wrong_pool.append(cand)
+
+            # Supplement tempting human-intuitive wrong moves from neural policy inside local box
+            target_wrong = max(0, min(5, int(wrong_refutation_count)))
+            policy = resp.get("policy")
+            if isinstance(policy, list) and len(policy) >= board_size * board_size and len(wrong_pool) < target_wrong:
+                policy_extras: list[tuple[float, int, int, str]] = []
+                for y in range(board_size):
+                    for x in range(board_size):
+                        if local_bounds is not None:
+                            if not (local_bounds[0] <= x <= local_bounds[1] and local_bounds[2] <= y <= local_bounds[3]):
+                                continue
+                        p_val = float(policy[y * board_size + x])
+                        if p_val <= 0.008:
+                            continue
+                        gtp = xy_to_gtp(x, y, board_size)
+                        if gtp in seen_gtps:
+                            continue
+                        policy_extras.append((p_val, x, y, gtp))
+                policy_extras.sort(key=lambda item: item[0], reverse=True)
+                for p_val, x, y, gtp in policy_extras:
+                    if len(wrong_pool) >= target_wrong:
+                        break
+                    seen_gtps.add(gtp)
+                    wrong_pool.append(
+                        {
+                            "gtp": gtp,
+                            "x": x,
+                            "y": y,
+                            "winrate": round(max(0.1, top["winrate"] - 20.0), 1),
+                            "scoreLead": round(top["scoreLead"] - 8.0, 1),
+                            "prior": round(p_val, 4),
+                            "pv": [gtp],
+                        }
+                    )
+
+            # Pick the most tempting wrong moves by human intuition (`prior`)
+            wrong_pool.sort(key=lambda c: float(c.get("prior", 0.0)), reverse=True)
+            chosen_wrongs = wrong_pool[:target_wrong]
+
+            # Batch follow-up queries on L4 GPU:
+            # 1) After top正解 -> capture opponent's top 2 toughest resistances (dual defense tree)
+            # 2) After each tempting wrong move -> capture opponent's sharpest 6-10 move refutation!
+            followup_specs: list[tuple[str, dict[str, Any], int]] = []
+            followup_specs.append(("right", top, 120))
+            for w_cand in chosen_wrongs:
+                followup_specs.append(("wrong", w_cand, 100))
+
+            followup_resps: dict[str, dict[str, Any]] = {}
+            sent_specs: list[tuple[str, str, dict[str, Any]]] = []
+            with self._lock:
+                self._ensure_alive()
+                assert self.proc and self.proc.stdin and self.proc.stdout
+                pending_ids: dict[str, tuple[str, dict[str, Any]]] = {}
+                sub_depth = max(1, depth - 1)
+                for kind, cand, sub_visits in followup_specs:
+                    self._qid += 1
+                    sub_qid = f"pos-sub-{self._qid}"
+                    sent_specs.append((sub_qid, kind, cand))
+                    sub_moves = list(moves_gtp) + [[to_play, cand["gtp"]]]
+                    sub_req: dict[str, Any] = {
+                        "id": sub_qid,
+                        "rules": "japanese" if ruleset == "japanese" else "chinese",
+                        "komi": float(komi),
+                        "boardXSize": board_size,
+                        "boardYSize": board_size,
+                        "initialPlayer": initial_player,
+                        "initialStones": initial_stones_gtp,
+                        "moves": sub_moves,
+                        "analyzeTurns": [len(sub_moves)],
+                        "maxVisits": sub_visits,
+                        "includePolicy": False,
+                        "includeOwnership": False,
+                        "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
+                    }
+                    if local_restricted and outside_gtps:
+                        sub_req["avoidMoves"] = [
+                            {"player": "B", "moves": outside_gtps, "untilDepth": sub_depth},
+                            {"player": "W", "moves": outside_gtps, "untilDepth": sub_depth},
+                        ]
+                        sub_req["overrideSettings"]["ignorePreRootHistory"] = True
+                    self.proc.stdin.write(json.dumps(sub_req) + "\n")
+                    pending_ids[sub_qid] = (kind, cand)
+                self.proc.stdin.flush()
+
+                sub_deadline = time.monotonic() + 45.0
+                while pending_ids:
+                    try:
+                        line = self._readline_with_timeout(sub_deadline)
+                    except TimeoutError:
+                        break
+                    if not line:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    pid = parsed.get("id")
+                    if pid not in pending_ids:
+                        continue
+                    if parsed.get("isDuringSearch"):
+                        continue
+                    pending_ids.pop(pid, None)
+                    if "error" not in parsed and not parsed.get("noResults"):
+                        followup_resps[pid] = parsed
+
+            # Map responses back to candidates using exact recorded sub_qid (thread-safe)
+            for sub_resp_id, kind, cand in sent_specs:
+                sub_resp = followup_resps.get(sub_resp_id)
+                if not sub_resp:
+                    continue
+                sub_infos = sub_resp.get("moveInfos") or []
+                sub_root = sub_resp.get("rootInfo") or {}
+                if kind == "right" and sub_infos:
+                    # Update #1 resistance PV and attach #2 resistance if meaningful
+                    opp1 = sub_infos[0]
+                    opp1_pv = [cand["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")])[:10]
+                    cand["pv"] = [m.upper() for m in opp1_pv if m]
+                    if len(sub_infos) >= 2:
+                        opp2 = sub_infos[1]
+                        opp2_visits = int(opp2.get("visits", 0))
+                        opp1_sc = float(opp1.get("scoreLead", 0.0))
+                        opp2_sc = float(opp2.get("scoreLead", 0.0))
+                        if opp2_visits >= 12 or abs(opp1_sc - opp2_sc) <= 4.0:
+                            opp2_pv = [cand["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")])[:10]
+                            cand["extraPvs"] = [[m.upper() for m in opp2_pv if m]]
+                    tree_expanded = True
+                elif kind == "wrong" and sub_infos:
+                    ref_info = sub_infos[0]
+                    ref_pv = [cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")])[:9]
+                    cand["pv"] = [m.upper() for m in ref_pv if m]
+                    wr_after = _mover_winrate(float(sub_root.get("winrate", 0.5)), to_play)
+                    sc_after = _mover_score_lead(float(sub_root.get("scoreLead", 0.0)), to_play)
+                    cand["winrate"] = round(wr_after * 100.0, 1)
+                    cand["scoreLead"] = round(sc_after, 1)
+                    cand["deepRefuted"] = True
+                    tree_expanded = True
+
+            # Re-sort combined list: keep top right first, then other rights, then refuted wrongs by prior
+            best_moves = right_list + chosen_wrongs
+            best_moves.sort(key=lambda c: (-float(c["winrate"]), -float(c["scoreLead"])))
+        else:
+            best_moves = raw_candidates[:4]
+
         ownership_encoded = encode_ownership_map(resp.get("ownership"), board_size)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         return {
@@ -337,6 +506,7 @@ class KataGoGpuEngine:
             "elapsedMs": elapsed_ms,
             "engine": "gpu",
             "localRestricted": local_restricted,
+            "treeExpanded": tree_expanded,
         }
 
 

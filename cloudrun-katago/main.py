@@ -98,6 +98,8 @@ class PositionCheckRequest(BaseModel):
     maxVisits: int = Field(default=180, ge=24, le=600)
     focusBox: FocusBoxItem | None = None
     localDepth: int = Field(default=12, ge=1, le=20)
+    expandTree: bool = False
+    wrongRefutationCount: int = Field(default=3, ge=0, le=5)
 
 
 def verify_staff_caller(authorization: str | None) -> str:
@@ -280,6 +282,8 @@ def analyze_position_endpoint(
             max_visits=payload.maxVisits,
             focus_box=payload.focusBox.model_dump() if payload.focusBox is not None else None,
             local_depth=payload.localDepth,
+            expand_tree=payload.expandTree,
+            wrong_refutation_count=payload.wrongRefutationCount,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Position check failed: {exc}") from exc

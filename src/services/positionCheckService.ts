@@ -10,7 +10,12 @@ export interface LivePositionBestMove {
   y: number;
   winrate: number;
   scoreLead: number;
+  prior?: number;
   pv: string[];
+  /** Additional opponent defense continuations after this move (from expandTree). */
+  extraPvs?: string[][];
+  /** True when KataGo ran a dedicated follow-up refutation search on this wrong move. */
+  deepRefuted?: boolean;
 }
 
 export interface LivePositionCheckResult {
@@ -24,6 +29,8 @@ export interface LivePositionCheckResult {
   engine: 'cpu' | 'gpu';
   /** True when the Cloud Run backend enforced KataGo `avoidMoves` strictly inside `focusBox`. */
   localRestricted?: boolean;
+  /** True when the backend expanded dual-defense + deep wrong-move refutations. */
+  treeExpanded?: boolean;
 }
 
 function getCpuBaseUrl(): string {
@@ -61,6 +68,10 @@ export async function checkPositionWhatIf(params: {
   focusBox?: FocusBox;
   /** Number of plies both players are kept inside `focusBox` (default 12). */
   localDepth?: number;
+  /** When true, runs Stage-2 follow-up searches for dual opponent defense & deep wrong-move refutations. */
+  expandTree?: boolean;
+  /** Number of tempting wrong moves to deeply refute when `expandTree` is true (default 3). */
+  wrongRefutationCount?: number;
   signal?: AbortSignal;
 }): Promise<LivePositionCheckResult> {
   const isGpu = params.mode === 'gpu';
@@ -83,7 +94,13 @@ export async function checkPositionWhatIf(params: {
   };
 
   const controller = new AbortController();
-  const timeoutMs = isGpu ? 45000 : 22000;
+  const timeoutMs = params.expandTree
+    ? isGpu
+      ? 90000
+      : 55000
+    : isGpu
+      ? 45000
+      : 22000;
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   const onExternalAbort = () => controller.abort();
   if (params.signal) {
@@ -119,6 +136,12 @@ export async function checkPositionWhatIf(params: {
           ? {
               focusBox: params.focusBox,
               localDepth: params.localDepth ?? 12,
+            }
+          : {}),
+        ...(params.expandTree
+          ? {
+              expandTree: true,
+              wrongRefutationCount: params.wrongRefutationCount ?? 3,
             }
           : {}),
       }),

@@ -143,6 +143,8 @@ class PositionCheckRequest(BaseModel):
     maxVisits: int = Field(default=36, ge=12, le=120)
     focusBox: FocusBoxPayload | None = None
     localDepth: int = Field(default=12, ge=1, le=20)
+    expandTree: bool = False
+    wrongRefutationCount: int = Field(default=3, ge=0, le=5)
 
 
 def _validate_coords(
@@ -267,6 +269,8 @@ def analyze_position_cpu(
             max_visits=req.maxVisits,
             focus_box=req.focusBox.model_dump() if req.focusBox is not None else None,
             local_depth=req.localDepth,
+            expand_tree=req.expandTree,
+            wrong_refutation_count=req.wrongRefutationCount,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

@@ -398,8 +398,10 @@ class PersistentKataGoScorer:
         max_visits: int = 36,
         focus_box: dict[str, int] | None = None,
         local_depth: int = 12,
+        expand_tree: bool = False,
+        wrong_refutation_count: int = 3,
     ) -> dict[str, Any]:
-        """Fast (~1-2s, free-tier CPU) single-position check with optional local Tsumego box lock."""
+        """Fast (~1-2s, free-tier CPU) single-position check with optional local Tsumego box lock & tree expansion."""
         visits = max(12, min(int(max_visits), 120))
         query_id = f"pos-{uuid.uuid4().hex[:10]}"
 
@@ -411,7 +413,7 @@ class PersistentKataGoScorer:
             "komi": float(komi),
             "maxVisits": visits,
             "includeOwnership": True,
-            "includePolicy": False,
+            "includePolicy": bool(expand_tree),
             "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
         }
 
@@ -437,11 +439,15 @@ class PersistentKataGoScorer:
             query["moves"] = []
 
         local_restricted = False
+        local_bounds: tuple[int, int, int, int] | None = None
+        outside_gtps: list[str] = []
+        depth = max(1, min(20, int(local_depth)))
         if focus_box is not None:
             min_x = max(0, min(board_size - 1, int(focus_box.get("minX", 0))))
             max_x = max(min_x, min(board_size - 1, int(focus_box.get("maxX", board_size - 1))))
             min_y = max(0, min(board_size - 1, int(focus_box.get("minY", 0))))
             max_y = max(min_y, min(board_size - 1, int(focus_box.get("maxY", board_size - 1))))
+            local_bounds = (min_x, max_x, min_y, max_y)
             outside_gtps = [
                 to_gtp_coord(x, y, board_size)
                 for y in range(board_size)
@@ -449,7 +455,6 @@ class PersistentKataGoScorer:
                 if not (min_x <= x <= max_x and min_y <= y <= max_y)
             ]
             if outside_gtps and len(outside_gtps) < board_size * board_size:
-                depth = max(1, min(20, int(local_depth)))
                 query["avoidMoves"] = [
                     {"player": "B", "moves": outside_gtps, "untilDepth": depth},
                     {"player": "W", "moves": outside_gtps, "untilDepth": depth},
@@ -465,26 +470,139 @@ class PersistentKataGoScorer:
         black_wr = round(float(root_info.get("winrate", 0.5)) * 100.0, 1)
         black_sc = round(float(root_info.get("scoreLead", 0.0)), 1)
 
-        best_moves: list[dict[str, Any]] = []
-        for info in (resp.get("moveInfos") or [])[:4]:
+        raw_candidates: list[dict[str, Any]] = []
+        seen_gtps: set[str] = set()
+        limit_infos = 10 if expand_tree else 4
+        for info in (resp.get("moveInfos") or [])[:limit_infos]:
             gtp = (info.get("move") or "").upper()
             xy = gtp_to_xy(gtp, board_size)
-            if not xy:
+            if not xy or gtp in seen_gtps:
                 continue
+            seen_gtps.add(gtp)
             b_wr = float(info.get("winrate", 0.5))
             b_sc = float(info.get("scoreLead", 0.0))
             wr_m = b_wr if to_play == "B" else (1.0 - b_wr)
             sc_m = b_sc if to_play == "B" else -b_sc
-            best_moves.append(
+            raw_candidates.append(
                 {
                     "gtp": gtp,
                     "x": xy[0],
                     "y": xy[1],
                     "winrate": round(wr_m * 100.0, 1),
                     "scoreLead": round(sc_m, 1),
+                    "prior": round(float(info.get("prior", 0.0)), 4),
                     "pv": list(info.get("pv") or [gtp])[:10],
                 }
             )
+
+        tree_expanded = False
+        if expand_tree and raw_candidates:
+            top = raw_candidates[0]
+            right_list = [top]
+            wrong_pool: list[dict[str, Any]] = []
+            for cand in raw_candidates[1:]:
+                wr_drop = top["winrate"] - cand["winrate"]
+                sc_drop = top["scoreLead"] - cand["scoreLead"]
+                if len(right_list) < 2 and wr_drop <= 3.0 and sc_drop <= 1.5:
+                    right_list.append(cand)
+                else:
+                    wrong_pool.append(cand)
+
+            target_wrong = max(0, min(5, int(wrong_refutation_count)))
+            policy = resp.get("policy")
+            if isinstance(policy, list) and len(policy) >= board_size * board_size and len(wrong_pool) < target_wrong:
+                policy_extras: list[tuple[float, int, int, str]] = []
+                for y in range(board_size):
+                    for x in range(board_size):
+                        if local_bounds is not None:
+                            if not (local_bounds[0] <= x <= local_bounds[1] and local_bounds[2] <= y <= local_bounds[3]):
+                                continue
+                        p_val = float(policy[y * board_size + x])
+                        if p_val <= 0.008:
+                            continue
+                        gtp = to_gtp_coord(x, y, board_size)
+                        if gtp in seen_gtps:
+                            continue
+                        policy_extras.append((p_val, x, y, gtp))
+                policy_extras.sort(key=lambda item: item[0], reverse=True)
+                for p_val, x, y, gtp in policy_extras:
+                    if len(wrong_pool) >= target_wrong:
+                        break
+                    seen_gtps.add(gtp)
+                    wrong_pool.append(
+                        {
+                            "gtp": gtp,
+                            "x": x,
+                            "y": y,
+                            "winrate": round(max(0.1, top["winrate"] - 20.0), 1),
+                            "scoreLead": round(top["scoreLead"] - 8.0, 1),
+                            "prior": round(p_val, 4),
+                            "pv": [gtp],
+                        }
+                    )
+
+            wrong_pool.sort(key=lambda c: float(c.get("prior", 0.0)), reverse=True)
+            chosen_wrongs = wrong_pool[:target_wrong]
+            sub_depth = max(1, depth - 1)
+            base_moves = list(query.get("moves") or [])
+
+            def _run_sub(cand_gtp: str, sub_visits: int) -> dict[str, Any] | None:
+                sub_q: dict[str, Any] = {
+                    "id": f"pos-sub-{uuid.uuid4().hex[:8]}",
+                    "boardXSize": board_size,
+                    "boardYSize": board_size,
+                    "rules": query["rules"],
+                    "komi": query["komi"],
+                    "maxVisits": sub_visits,
+                    "includeOwnership": False,
+                    "includePolicy": False,
+                    "initialStones": query.get("initialStones", []),
+                    "moves": base_moves + [[to_play, cand_gtp]],
+                    "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
+                }
+                if "initialPlayer" in query:
+                    sub_q["initialPlayer"] = query["initialPlayer"]
+                if local_restricted and outside_gtps:
+                    sub_q["avoidMoves"] = [
+                        {"player": "B", "moves": outside_gtps, "untilDepth": sub_depth},
+                        {"player": "W", "moves": outside_gtps, "untilDepth": sub_depth},
+                    ]
+                    sub_q["overrideSettings"]["ignorePreRootHistory"] = True
+                try:
+                    return self._send_query(sub_q, timeout_sec=14.0)
+                except Exception:
+                    return None
+
+            # 1) Dual defense after top right move
+            sub_right = _run_sub(top["gtp"], 48)
+            if sub_right and sub_right.get("moveInfos"):
+                r_infos = sub_right["moveInfos"]
+                opp1 = r_infos[0]
+                top["pv"] = [m.upper() for m in ([top["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")])[:9]) if m]
+                if len(r_infos) >= 2:
+                    opp2 = r_infos[1]
+                    if int(opp2.get("visits", 0)) >= 8 or abs(float(opp1.get("scoreLead", 0.0)) - float(opp2.get("scoreLead", 0.0))) <= 4.0:
+                        top["extraPvs"] = [[m.upper() for m in ([top["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")])[:9]) if m]]
+                tree_expanded = True
+
+            # 2) Deep refutations after tempting wrong moves
+            for w_cand in chosen_wrongs:
+                sub_w = _run_sub(w_cand["gtp"], 40)
+                if sub_w and sub_w.get("moveInfos"):
+                    ref_info = sub_w["moveInfos"][0]
+                    sub_root = sub_w.get("rootInfo") or {}
+                    w_cand["pv"] = [m.upper() for m in ([w_cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")])[:9]) if m]
+                    b_wr = float(sub_root.get("winrate", 0.5))
+                    b_sc = float(sub_root.get("scoreLead", 0.0))
+                    w_cand["winrate"] = round((b_wr if to_play == "B" else (1.0 - b_wr)) * 100.0, 1)
+                    w_cand["scoreLead"] = round((b_sc if to_play == "B" else -b_sc), 1)
+                    w_cand["deepRefuted"] = True
+                    tree_expanded = True
+
+            best_moves = right_list + chosen_wrongs
+            best_moves.sort(key=lambda c: (-float(c["winrate"]), -float(c["scoreLead"])))
+        else:
+            best_moves = raw_candidates[:4]
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return {
@@ -497,4 +615,5 @@ class PersistentKataGoScorer:
             "elapsedMs": elapsed_ms,
             "engine": "cpu",
             "localRestricted": local_restricted,
+            "treeExpanded": tree_expanded,
         }

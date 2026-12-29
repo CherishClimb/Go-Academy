@@ -209,3 +209,73 @@ test('buildCollectionExport and parseCollectionExportJson round-trip non-origina
   });
   assert.equal(solvedOnly.problems.length, 1);
 });
+
+test('extractCandidatesFromKataGo & buildCollectionExport preserve dual-defense extraPvs and deepRefuted wrongs', () => {
+  const sgf = '(;FF[4]GM[1]CA[UTF-8]SZ[19]PL[B]AB[qd][pe][qe]AW[pd][pc][qc])';
+  const item = parseUnansweredSgfItem('001.sgf', sgf);
+  const kataResult: LivePositionCheckResult = {
+    blackWinrate: 88.5,
+    blackScoreLead: 9.2,
+    toPlay: 'B',
+    bestMoves: [
+      {
+        gtp: 'S17',
+        x: 17,
+        y: 2,
+        winrate: 94.0,
+        scoreLead: 12.0,
+        pv: ['S17', 'S18', 'R18'],
+        extraPvs: [['S17', 'R18', 'S18']],
+      },
+      {
+        gtp: 'O17',
+        x: 13,
+        y: 2,
+        winrate: 36.0,
+        scoreLead: -5.5,
+        pv: ['O17', 'S17', 'S18', 'R18'],
+        deepRefuted: true,
+      },
+    ],
+    ownershipMap: null,
+    visits: 450,
+    elapsedMs: 1850,
+    engine: 'gpu',
+    localRestricted: true,
+    treeExpanded: true,
+  };
+
+  const cands = extractCandidatesFromKataGo(19, item.stones, 'B', kataResult.bestMoves);
+  assert.equal(cands[0].extraMoves?.length, 1);
+  assert.equal(cands[1].deepRefuted, true);
+
+  const exported = buildCollectionExport({
+    meta: {
+      id: 'guanzipu',
+      title: '官子谱',
+      author: '过百龄',
+      description: '',
+      licenseScope: 'public_domain_classical',
+    },
+    items: [
+      {
+        parsed: item,
+        title: '官子谱 第1题',
+        objective: '黑先',
+        levels: ['1d-3d'],
+        stage: '中盘',
+        topics: ['手筋'],
+        kataResult,
+        candidates: cands,
+      },
+    ],
+    onlySolved: true,
+  });
+
+  const prob = exported.problems[0];
+  // Root move S17 should have TWO opponent defense children (S18 and R18)!
+  const rootS17 = prob.moves.find((n) => n.x === 17 && n.y === 2);
+  assert.ok(rootS17);
+  assert.equal(rootS17.children.length, 2);
+  assert.match(prob.wrongMoves[0].note ?? '', /反击 S17/);
+});

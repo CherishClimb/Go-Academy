@@ -8,7 +8,10 @@ import {
   type StoneColor,
 } from './goEngine.ts';
 import { parseSgf } from './sgf.ts';
-import { buildUnifiedMoveTree } from './variationTree.ts';
+import {
+  buildUnifiedMoveTree,
+  mergeSequenceIntoTree,
+} from './variationTree.ts';
 import type { AuthorDraftPuzzle } from '../types/curriculum.ts';
 import type {
   FocusBox,
@@ -150,6 +153,11 @@ export interface AutoSolvedCandidate {
   pv: string[];
   /** Validated legal moves (x, y, color) starting from the candidate move. */
   moves: Array<{ x: number; y: number; color: StoneColor }>;
+  /** Additional validated opponent-defense branches (e.g. White's 2nd toughest resistance after Black 1). */
+  extraPvs?: string[][];
+  extraMoves?: Array<Array<{ x: number; y: number; color: StoneColor }>>;
+  /** True when KataGo ran a dedicated follow-up search to deeply refute this wrong move. */
+  deepRefuted?: boolean;
 }
 
 function cleanFileTitle(fileName: string): string {
@@ -366,6 +374,18 @@ export function extractCandidatesFromKataGo(
         ? 'good'
         : 'bad';
 
+    const extraMoves: Array<Array<{ x: number; y: number; color: StoneColor }>> = [];
+    const extraPvs: string[][] = [];
+    if (Array.isArray(m.extraPvs)) {
+      for (const epv of m.extraPvs) {
+        const validated = validatePvMoves(boardSize, stones, toPlay, epv, maxPlies);
+        if (validated.length >= 2) {
+          extraMoves.push(validated);
+          extraPvs.push(validated.map((_, idx) => epv[idx] ?? ''));
+        }
+      }
+    }
+
     out.push({
       id: `cand-${i}-${m.gtp}`,
       gtp: m.gtp,
@@ -379,6 +399,8 @@ export function extractCandidatesFromKataGo(
       annotation,
       pv: moves.map((_, idx) => pvList[idx] ?? ''),
       moves,
+      ...(extraPvs.length > 0 ? { extraPvs, extraMoves } : {}),
+      ...(m.deepRefuted ? { deepRefuted: true } : {}),
     });
   }
 
@@ -441,12 +463,32 @@ export function buildDraftFromSolvedCandidates(params: {
     else wrongMoves.push(ans);
   });
 
-  const moves = buildUnifiedMoveTree({
+  let moves = buildUnifiedMoveTree({
     boardSize: item.boardSize,
     toPlay: item.toPlay,
     rightMoves,
     wrongMoves,
   });
+
+  // Merge any additional opponent resistance branches (from expandTree) into the unified tree
+  for (const c of candidates) {
+    if (!c.extraMoves || c.extraMoves.length === 0) continue;
+    for (const seq of c.extraMoves) {
+      moves = mergeSequenceIntoTree(
+        moves,
+        seq.map((m) => ({ type: 'play' as const, x: m.x, y: m.y, color: m.color })),
+        {
+          outcome: c.outcome,
+          annotation: c.annotation,
+          source: 'ai',
+          comment:
+            c.outcome === 'right'
+              ? `正解变化图（对手另一路抵抗 ${c.gtp}）`
+              : `错解反击变化图`,
+        }
+      );
+    }
+  }
 
   const allExtraPts = candidates.flatMap((c) =>
     c.moves.map((m) => ({ x: m.x, y: m.y }))
@@ -547,12 +589,15 @@ export function buildCollectionExport(params: {
     const wrongMoves: PuzzleAnswer[] = [];
     it.candidates.forEach((c, cIdx) => {
       const label = String.fromCharCode(65 + cIdx);
+      const replyGtp = c.pv[1];
       const note =
         c.outcome === 'right'
           ? cIdx === 0
             ? `正解 ${label}（胜率 ${c.winrate.toFixed(1)}%，目数 ${c.scoreLead >= 0 ? '+' : ''}${c.scoreLead.toFixed(1)}）`
             : `同样可行 ${label}（胜率 ${c.winrate.toFixed(1)}%，仅差 ${c.scoreDrop.toFixed(1)} 目）`
-          : `常见错解 ${label}（胜率 ${c.winrate.toFixed(1)}%，亏 ${c.scoreDrop.toFixed(1)} 目）`;
+          : replyGtp
+            ? `错解 ${label}：下 ${c.gtp} 会遭对手反击 ${replyGtp}（亏 ${c.scoreDrop.toFixed(1)} 目${c.deepRefuted ? '，精算反击图' : ''}）`
+            : `常见错解 ${label}（胜率 ${c.winrate.toFixed(1)}%，亏 ${c.scoreDrop.toFixed(1)} 目）`;
 
       const ans: PuzzleAnswer = {
         x: c.x,
@@ -568,7 +613,7 @@ export function buildCollectionExport(params: {
       else wrongMoves.push(ans);
     });
 
-    const moves = isSolved
+    let moves = isSolved
       ? buildUnifiedMoveTree({
           boardSize: it.parsed.boardSize,
           toPlay: it.parsed.toPlay,
@@ -576,6 +621,32 @@ export function buildCollectionExport(params: {
           wrongMoves,
         })
       : [];
+
+    if (isSolved) {
+      for (const c of it.candidates) {
+        if (!c.extraMoves || c.extraMoves.length === 0) continue;
+        for (const seq of c.extraMoves) {
+          moves = mergeSequenceIntoTree(
+            moves,
+            seq.map((m) => ({
+              type: 'play' as const,
+              x: m.x,
+              y: m.y,
+              color: m.color,
+            })),
+            {
+              outcome: c.outcome,
+              annotation: c.annotation,
+              source: 'ai',
+              comment:
+                c.outcome === 'right'
+                  ? `正解变化图（对手另一路抵抗）`
+                  : `错解反击变化图`,
+            }
+          );
+        }
+      }
+    }
 
     const extraPts = it.candidates.flatMap((c) =>
       c.moves.map((m) => ({ x: m.x, y: m.y }))

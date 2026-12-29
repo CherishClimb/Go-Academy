@@ -55,6 +55,8 @@ interface AutoSolveQueueItem {
   candidates: AutoSolvedCandidate[];
 }
 
+const CHECKPOINT_STORAGE_KEY = 'fwga_autosolve_checkpoint_v1';
+
 function downloadJsonFile(data: unknown, fileName: string) {
   const blob = new Blob([JSON.stringify(data, null, 2)], {
     type: 'application/json;charset=utf-8',
@@ -86,9 +88,13 @@ export function SgfAutoSolveView() {
   // Lock KataGo strictly inside the local tsumego box (prevents tenuki to empty corners on 19x19!)
   const [lockLocal, setLockLocal] = useState(true);
   const [localPadding, setLocalPadding] = useState<2 | 3 | 4>(2);
+  // Stage-2 Deep Tsumego Tree: refutes top 2-4 tempting wrong moves + extracts dual opponent defenses
+  const [expandTree, setExpandTree] = useState(() => gpuReady);
+  const [wrongRefutationCount, setWrongRefutationCount] = useState<2 | 3 | 4>(3);
   const [pickingBox, setPickingBox] = useState(false);
   const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
+  const [autoSavedAt, setAutoSavedAt] = useState<number | null>(null);
 
   // Collection-level metadata (non-original books stay grouped as a collection!)
   const [collectionTitle, setCollectionTitle] = useState('');
@@ -112,9 +118,88 @@ export function SgfAutoSolveView() {
 
   // Active item playback state
   const [activeCandIdx, setActiveCandIdx] = useState<number | null>(null);
+  const [activeVarIdx, setActiveVarIdx] = useState<number>(0);
   const [playStep, setPlayStep] = useState(0);
   const [showFullBoard, setShowFullBoard] = useState(false);
   const [showMoveNums, setShowMoveNums] = useState(true);
+  const checkpointRestoredRef = useRef(false);
+
+  // Auto-restore local browser checkpoint on mount (prevents accidental tab close/refresh data loss)
+  useEffect(() => {
+    if (checkpointRestoredRef.current) return;
+    checkpointRestoredRef.current = true;
+    try {
+      const raw = window.localStorage.getItem(CHECKPOINT_STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as {
+        collectionTitle?: string;
+        collectionId?: string;
+        collectionAuthor?: string;
+        collectionDesc?: string;
+        licenseScope?: CollectionLicenseScope;
+        items?: AutoSolveQueueItem[];
+      };
+      if (!Array.isArray(saved.items) || saved.items.length === 0) return;
+      const restored = saved.items.map((it) => ({
+        ...it,
+        status:
+          it.status === 'solving'
+            ? it.candidates.length > 0
+              ? ('solved' as const)
+              : ('pending' as const)
+            : it.status,
+      }));
+      setCollectionTitle(saved.collectionTitle ?? '');
+      setCollectionId(saved.collectionId ?? '');
+      setCollectionAuthor(saved.collectionAuthor ?? '');
+      setCollectionDesc(saved.collectionDesc ?? '');
+      if (
+        saved.licenseScope === 'public_domain_classical' ||
+        saved.licenseScope === 'external_non_original'
+      ) {
+        setLicenseScope(saved.licenseScope);
+      }
+      setItems(restored);
+      setSelectedId(restored[0]?.parsed.id ?? null);
+      const solvedCnt = restored.filter((x) => x.status === 'solved').length;
+      setFeedback(
+        locale === 'zh'
+          ? `已自动恢复上次暂存的题集「${saved.collectionTitle || '未命名题集'}」（已标注 ${solvedCnt}/${restored.length} 题）。`
+          : `Restored auto-saved collection "${saved.collectionTitle || 'Untitled'}" (${solvedCnt}/${restored.length} solved).`
+      );
+    } catch {
+      // ignore corrupted checkpoint
+    }
+  }, [locale]);
+
+  // Auto-save checkpoint whenever items or collection metadata change
+  useEffect(() => {
+    if (!checkpointRestoredRef.current) return;
+    if (items.length === 0) return;
+    try {
+      window.localStorage.setItem(
+        CHECKPOINT_STORAGE_KEY,
+        JSON.stringify({
+          collectionTitle,
+          collectionId,
+          collectionAuthor,
+          collectionDesc,
+          licenseScope,
+          items,
+        })
+      );
+      setAutoSavedAt(Date.now());
+    } catch {
+      // localStorage quota exceeded on massive books — admin can still use Export Progress JSON
+    }
+  }, [
+    items,
+    collectionTitle,
+    collectionId,
+    collectionAuthor,
+    collectionDesc,
+    licenseScope,
+  ]);
 
   const activeItem = useMemo(
     () => items.find((it) => it.parsed.id === selectedId) ?? items[0] ?? null,
@@ -123,6 +208,7 @@ export function SgfAutoSolveView() {
 
   useEffect(() => {
     setActiveCandIdx(null);
+    setActiveVarIdx(0);
     setPlayStep(0);
     setPickingBox(false);
     setBoxAnchor(null);
@@ -565,6 +651,8 @@ export function SgfAutoSolveView() {
         maxVisits: engineMode === 'gpu' ? gpuVisits : 60,
         focusBox: localBox,
         localDepth: 12,
+        expandTree,
+        wrongRefutationCount,
         signal,
       });
 
@@ -749,6 +837,18 @@ export function SgfAutoSolveView() {
       ? activeItem.candidates[activeCandIdx] ?? null
       : null;
 
+  const activeVariationMoves = useMemo(() => {
+    if (!activeCandidate) return [];
+    if (
+      activeVarIdx > 0 &&
+      activeCandidate.extraMoves &&
+      activeCandidate.extraMoves[activeVarIdx - 1]
+    ) {
+      return activeCandidate.extraMoves[activeVarIdx - 1];
+    }
+    return activeCandidate.moves;
+  }, [activeCandidate, activeVarIdx]);
+
   const playbackSnapshot = useMemo(() => {
     if (!activeItem) return null;
     if (!activeCandidate || playStep <= 0) {
@@ -758,7 +858,7 @@ export function SgfAutoSolveView() {
         moveNumbers: [] as BoardMoveNumber[],
       };
     }
-    const movesToPlay = activeCandidate.moves.slice(0, playStep);
+    const movesToPlay = activeVariationMoves.slice(0, playStep);
     const replayed = replayVariationToStep(
       activeItem.parsed.boardSize,
       activeItem.parsed.stones,
@@ -783,7 +883,7 @@ export function SgfAutoSolveView() {
       lastMove: replayed.lastMove,
       moveNumbers,
     };
-  }, [activeItem, activeCandidate, playStep, showMoveNums]);
+  }, [activeItem, activeCandidate, activeVariationMoves, playStep, showMoveNums]);
 
   const branchMarkers: BoardBranchMarker[] = useMemo(() => {
     if (!activeItem || playStep > 0) return [];
@@ -1065,6 +1165,45 @@ export function SgfAutoSolveView() {
                 </div>
               )}
             </div>
+
+            {/* Stage-2 Deep Tsumego Tree Switch (refutes tempting wrongs + dual opponent defense) */}
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1">
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-bold text-indigo-950">
+                <input
+                  type="checkbox"
+                  checked={expandTree}
+                  disabled={batchRunning}
+                  onChange={(e) => setExpandTree(e.target.checked)}
+                  className="accent-indigo-700"
+                />
+                <span>
+                  {locale === 'de'
+                    ? '🌳 Tiefer Aufgabenbaum (Widerlegungen)'
+                    : locale === 'en'
+                      ? '🌳 Deep Tree (Wrong Refutations + 2x Defense)'
+                      : '🌳 深度题树（错解精算反击 + 双抵抗）'}
+                </span>
+              </label>
+              {expandTree && (
+                <div className="flex items-center gap-1">
+                  {([2, 3, 4] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      disabled={batchRunning}
+                      onClick={() => setWrongRefutationCount(cnt)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                        wrongRefutationCount === cnt
+                          ? 'bg-indigo-700 text-white'
+                          : 'bg-white text-indigo-900 hover:bg-indigo-100'
+                      }`}
+                    >
+                      {locale === 'zh' ? `${cnt}错解` : `${cnt}W`}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1115,6 +1254,12 @@ export function SgfAutoSolveView() {
                   setItems([]);
                   setSelectedId(null);
                   setFeedback(null);
+                  setAutoSavedAt(null);
+                  try {
+                    window.localStorage.removeItem(CHECKPOINT_STORAGE_KEY);
+                  } catch {
+                    // ignore
+                  }
                 }}
                 className="cursor-pointer rounded-lg border border-stone-200 px-2.5 py-1.5 text-xs font-medium text-stone-500 hover:bg-stone-50 hover:text-stone-800"
               >
@@ -1187,6 +1332,11 @@ export function SgfAutoSolveView() {
               <h3 className="text-xs font-bold uppercase tracking-wide text-stone-500">
                 {L.queueTitle} ({solvedCount}/{items.length})
               </h3>
+              {autoSavedAt && (
+                <span className="text-[10px] font-medium text-emerald-700">
+                  {locale === 'zh' ? '✓ 已自动暂存' : '✓ Auto-saved'}
+                </span>
+              )}
             </div>
             <div className="max-h-[680px] space-y-1.5 overflow-y-auto pr-1">
               {items.map((it, idx) => {
@@ -1392,6 +1542,7 @@ export function SgfAutoSolveView() {
                       if (idx >= 0) {
                         playStoneClick();
                         setActiveCandIdx(idx);
+                        setActiveVarIdx(0);
                         setPlayStep(1);
                       }
                     }}
@@ -1400,22 +1551,65 @@ export function SgfAutoSolveView() {
 
                 {activeCandidate && (
                   <div className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50 p-2.5">
-                    <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-bold text-stone-800">
                         {String.fromCharCode(65 + (activeCandIdx ?? 0))} ·{' '}
                         {activeCandidate.gtp} ({playStep}/
-                        {activeCandidate.moves.length})
+                        {activeVariationMoves.length})
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveCandIdx(null);
-                          setPlayStep(0);
-                        }}
-                        className="cursor-pointer rounded bg-stone-200 px-2 py-0.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-300"
-                      >
-                        {L.backToStart}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        {activeCandidate.extraMoves &&
+                          activeCandidate.extraMoves.length > 0 && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActiveVarIdx(0);
+                                  setPlayStep(
+                                    Math.min(playStep, activeCandidate.moves.length)
+                                  );
+                                }}
+                                className={`cursor-pointer rounded px-2 py-0.5 text-[10px] font-bold ${
+                                  activeVarIdx === 0
+                                    ? 'bg-emerald-700 text-white'
+                                    : 'bg-white text-stone-700 hover:bg-stone-200'
+                                }`}
+                              >
+                                {locale === 'zh' ? '变化 1 (主防)' : 'Var 1'}
+                              </button>
+                              {activeCandidate.extraMoves.map((extra, eIdx) => (
+                                <button
+                                  key={eIdx}
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveVarIdx(eIdx + 1);
+                                    setPlayStep(Math.min(Math.max(playStep, 2), extra.length));
+                                  }}
+                                  className={`cursor-pointer rounded px-2 py-0.5 text-[10px] font-bold ${
+                                    activeVarIdx === eIdx + 1
+                                      ? 'bg-indigo-700 text-white'
+                                      : 'bg-white text-stone-700 hover:bg-stone-200'
+                                  }`}
+                                >
+                                  {locale === 'zh'
+                                    ? `变化 ${eIdx + 2} (次防)`
+                                    : `Var ${eIdx + 2}`}
+                                </button>
+                              ))}
+                            </>
+                          )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveCandIdx(null);
+                            setActiveVarIdx(0);
+                            setPlayStep(0);
+                          }}
+                          className="cursor-pointer rounded bg-stone-200 px-2 py-0.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-300"
+                        >
+                          {L.backToStart}
+                        </button>
+                      </div>
                     </div>
                     <div className="flex items-center gap-2">
                       <button
@@ -1429,7 +1623,7 @@ export function SgfAutoSolveView() {
                       <input
                         type="range"
                         min={0}
-                        max={activeCandidate.moves.length}
+                        max={activeVariationMoves.length}
                         value={playStep}
                         onChange={(e) => {
                           playStoneClick();
@@ -1439,11 +1633,11 @@ export function SgfAutoSolveView() {
                       />
                       <button
                         type="button"
-                        disabled={playStep >= activeCandidate.moves.length}
+                        disabled={playStep >= activeVariationMoves.length}
                         onClick={() => {
                           playStoneClick();
                           setPlayStep((s) =>
-                            Math.min(activeCandidate.moves.length, s + 1)
+                            Math.min(activeVariationMoves.length, s + 1)
                           );
                         }}
                         className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-0.5 text-xs font-bold disabled:opacity-40"
@@ -1482,6 +1676,7 @@ export function SgfAutoSolveView() {
                     {activeItem.kataResult && (
                       <span className="text-[11px] font-medium text-stone-500">
                         {activeItem.kataResult.localRestricted ? '🔒 局部 · ' : ''}
+                        {activeItem.kataResult.treeExpanded ? '🌳 深度树 · ' : ''}
                         {activeItem.kataResult.engine.toUpperCase()} ·{' '}
                         {activeItem.kataResult.visits}v ·{' '}
                         {(activeItem.kataResult.elapsedMs / 1000).toFixed(1)}s
@@ -1511,6 +1706,7 @@ export function SgfAutoSolveView() {
                             onClick={() => {
                               playStoneClick();
                               setActiveCandIdx(idx);
+                              setActiveVarIdx(0);
                               setPlayStep(Math.min(1, cand.moves.length));
                             }}
                             className={`flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 transition ${
@@ -1541,6 +1737,18 @@ export function SgfAutoSolveView() {
                                 {idx > 0 && cand.scoreDrop > 0 && (
                                   <span className="text-[11px] text-rose-700">
                                     (-{cand.scoreDrop.toFixed(1)})
+                                  </span>
+                                )}
+                                {cand.deepRefuted && !isRight && (
+                                  <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                                    {locale === 'zh' ? '精算反击' : 'Refuted'}
+                                  </span>
+                                )}
+                                {cand.extraMoves && cand.extraMoves.length > 0 && (
+                                  <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                                    {locale === 'zh'
+                                      ? `含 ${cand.extraMoves.length + 1} 路变化`
+                                      : `${cand.extraMoves.length + 1} vars`}
                                   </span>
                                 )}
                               </div>
