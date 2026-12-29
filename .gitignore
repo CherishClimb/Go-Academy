@@ -27,3 +27,6 @@ __pycache__/
 sgf_library_commercial_safe/
 sgf_1000_batches/
 katago_outputs/
+
+# Independent multi-agent audit workspace (local only)
+audit/
