@@ -76,7 +76,9 @@ function stonesFromBoardNode(
   parsed: ParsedSgf,
   node: BoardNode
 ): { boardSize: number; stones: BoardStone[]; toPlay: StoneColor } {
-  const pos = getNodePosition(parsed.tree, node.id);
+  const pos = getNodePosition(parsed.tree, node.id, {
+    allowResumeAfterPasses: true,
+  });
   const stones: BoardStone[] = [];
   for (let y = 0; y < pos.boardSize; y += 1) {
     for (let x = 0; x < pos.boardSize; x += 1) {

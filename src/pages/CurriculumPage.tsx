@@ -1241,7 +1241,9 @@ function LecturePlayer({
     if (!origSgf || origSgf.mainLine.length === 0) return null;
     const clamped = Math.max(0, Math.min(origSgf.mainLine.length - 1, origStep));
     const node = origSgf.mainLine[clamped];
-    const pos = getNodePosition(origSgf.parsed.tree, node.id);
+    const pos = getNodePosition(origSgf.parsed.tree, node.id, {
+    allowResumeAfterPasses: true,
+  });
     const stones: BoardStone[] = [];
     for (let y = 0; y < pos.boardSize; y += 1) {
       for (let x = 0; x < pos.boardSize; x += 1) {

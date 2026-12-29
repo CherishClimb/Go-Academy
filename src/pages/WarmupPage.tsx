@@ -113,9 +113,11 @@ export function WarmupPage() {
     entry: WarmupResultEntry,
     reason: 'completed' | 'time' | 'lives'
   ) {
-    setFinishedResult(entry);
-    setFinishReason(reason);
-    if (!classId || !warmup) return;
+    if (!classId || !warmup) {
+      setFinishedResult(entry);
+      setFinishReason(reason);
+      return;
+    }
     setSavingResult(true);
     setSaveError(null);
     try {
@@ -124,10 +126,15 @@ export function WarmupPage() {
         sessionId: warmup.sessionId,
         result: entry,
       });
+      // Only switch away from WarmupRunner AFTER persistence is acknowledged (Codex M8)
+      setFinishedResult(entry);
+      setFinishReason(reason);
     } catch (err: unknown) {
       setSaveError(
         err instanceof Error ? err.message : 'Failed to submit result.'
       );
+      // Rethrow so WarmupRunner retains sessionStorage checkpoint & shows Retry Save button
+      throw err;
     } finally {
       setSavingResult(false);
     }

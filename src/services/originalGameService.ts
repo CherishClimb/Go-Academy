@@ -420,6 +420,7 @@ export async function saveOriginalGamesBatch(
     for (const entry of chunk) {
       const legacyKey = toOriginalGameKey(entry.fileName);
       const hashedKey = toOriginalGameKey(entry.fileName, entry.sgf);
+      const normalizedPath = entry.fileName.trim().toLowerCase();
       // Avoid legacy basename collisions when distinct SGF content shares a filename (Codex M4)
       const key =
         entry.gameKey && entry.gameKey !== legacyKey
@@ -429,6 +430,7 @@ export async function saveOriginalGamesBatch(
       const payload: Record<string, unknown> = {
         gameKey: key,
         legacyKey,
+        normalizedPath,
         fileName: entry.fileName,
         sgf: entry.sgf,
         category,
@@ -462,52 +464,107 @@ export async function saveOriginalGamesBatch(
     ensureCacheBelongsToCurrentUser();
     for (const [k, v] of committedCacheEntries) {
       memoryCache.set(k, v);
+      memoryCache.set(`path:${v.fileName.trim().toLowerCase()}`, v);
     }
   }
   return saved;
 }
 
 /**
- * Fetches a single original SGF by its `sourceGame` filename (cached in memory so
+ * Fetches a single original SGF by its `sourceGame` filename/path (cached in memory so
  * viewing multiple puzzles from the same game costs only 1 Firestore read total).
+ * Matches exact normalized path first so `A/Round1.sgf` and `B/round1.SGF` never cross-return (Codex M4).
  */
 export async function fetchOriginalGame(
   sourceGame: string
 ): Promise<OriginalGameDoc | null> {
   ensureCacheBelongsToCurrentUser();
-  const key = toOriginalGameKey(sourceGame);
-  if (memoryCache.has(key)) {
-    return memoryCache.get(key) ?? null;
+  const normalizedPath = sourceGame.trim().toLowerCase();
+  if (!normalizedPath) return null;
+  const pathCacheKey = `path:${normalizedPath}`;
+  if (memoryCache.has(pathCacheKey)) {
+    return memoryCache.get(pathCacheKey) ?? null;
   }
+
   const firestore = requireDb();
-  const snap = await getDoc(doc(firestore, 'originalGames', key));
-  if (snap.exists()) {
+
+  // 1) Exact normalized full-path match (distinguishes A/Round1.sgf vs B/round1.SGF)
+  const pathSnap = await getDocs(
+    query(
+      collection(firestore, 'originalGames'),
+      where('normalizedPath', '==', normalizedPath),
+      limit(1)
+    )
+  );
+  if (!pathSnap.empty) {
+    const d = pathSnap.docs[0];
     const result = mapOriginalGameDoc(
-      snap.id,
-      snap.data() as Record<string, unknown>,
+      d.id,
+      d.data() as Record<string, unknown>,
       sourceGame
     );
-    memoryCache.set(key, result);
+    memoryCache.set(pathCacheKey, result);
     memoryCache.set(result.gameKey, result);
     return result;
   }
-  // Fallback lookup for content-hashed imports that share the same legacy basename (Codex M4)
-  const fallbackSnap = await getDocs(
-    query(collection(firestore, 'originalGames'), where('legacyKey', '==', key), limit(1))
-  );
-  if (fallbackSnap.empty) {
-    memoryCache.set(key, null);
-    return null;
+
+  // 2) Direct doc-ID match:
+  //    - If caller passed an actual Firestore doc ID (e.g., hashed gameKey), try it directly.
+  //    - Otherwise try legacy basename key ONLY when it does not conflict with a different folder path.
+  const trimmed = sourceGame.trim();
+  const hasFolderPath = /[/\\]/.test(normalizedPath);
+  const key = toOriginalGameKey(sourceGame);
+  const candidateIds = !hasFolderPath && trimmed !== key ? [trimmed, key] : [key];
+  for (const docId of candidateIds) {
+    if (!docId || /[/\\]/.test(docId)) continue;
+    const directSnap = await getDoc(doc(firestore, 'originalGames', docId));
+    if (directSnap.exists()) {
+      const data = directSnap.data() as Record<string, unknown>;
+      const storedPath =
+        typeof data.fileName === 'string' ? data.fileName.trim().toLowerCase() : '';
+      // Never return A/Round1.sgf when caller asked for B/round1.SGF (Codex M4)
+      if (hasFolderPath && storedPath && storedPath !== normalizedPath) {
+        continue;
+      }
+      const result = mapOriginalGameDoc(directSnap.id, data, sourceGame);
+      memoryCache.set(pathCacheKey, result);
+      memoryCache.set(result.gameKey, result);
+      return result;
+    }
   }
-  const d = fallbackSnap.docs[0];
-  const result = mapOriginalGameDoc(
-    d.id,
-    d.data() as Record<string, unknown>,
-    sourceGame
+
+  // 3) Legacy basename index lookup:
+  //    - First look for an exact normalized full-path match (covers pre-existing docs saved before `normalizedPath` was added).
+  //    - Only fall back to the first matching basename doc when caller passed a bare filename without folder path.
+  const fallbackSnap = await getDocs(
+    query(
+      collection(firestore, 'originalGames'),
+      where('legacyKey', '==', key),
+      limit(25)
+    )
   );
-  memoryCache.set(key, result);
-  memoryCache.set(result.gameKey, result);
-  return result;
+  if (!fallbackSnap.empty) {
+    const exactMatch = fallbackSnap.docs.find((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const storedPath =
+        typeof data.fileName === 'string' ? data.fileName.trim().toLowerCase() : '';
+      return storedPath === normalizedPath;
+    });
+    const chosen = exactMatch ?? (!hasFolderPath ? fallbackSnap.docs[0] : undefined);
+    if (chosen) {
+      const result = mapOriginalGameDoc(
+        chosen.id,
+        chosen.data() as Record<string, unknown>,
+        sourceGame
+      );
+      memoryCache.set(pathCacheKey, result);
+      memoryCache.set(result.gameKey, result);
+      return result;
+    }
+  }
+
+  memoryCache.set(pathCacheKey, null);
+  return null;
 }
 
 /**
@@ -586,12 +643,18 @@ export async function updateOriginalGameMeta(
   await updateDoc(doc(firestore, 'originalGames', gameKey), payload);
   const cached = memoryCache.get(gameKey);
   if (cached) {
-    memoryCache.set(gameKey, { ...cached, ...patch, updatedBy: actorUid });
+    const updated = { ...cached, ...patch, updatedBy: actorUid };
+    memoryCache.set(gameKey, updated);
+    memoryCache.set(`path:${updated.fileName.trim().toLowerCase()}`, updated);
   }
 }
 
 export async function deleteOriginalGame(gameKey: string): Promise<void> {
   const firestore = requireDb();
   await deleteDoc(doc(firestore, 'originalGames', gameKey));
+  const cached = memoryCache.get(gameKey);
+  if (cached) {
+    memoryCache.delete(`path:${cached.fileName.trim().toLowerCase()}`);
+  }
   memoryCache.delete(gameKey);
 }

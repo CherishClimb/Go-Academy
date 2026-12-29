@@ -713,7 +713,9 @@ export function AuthorPage() {
         Math.min(matchedSgf.mainLine.length - 1, refStep)
       );
       const activeNode = matchedSgf.mainLine[clampedStep];
-      const pos = getNodePosition(matchedSgf.parsed.tree, activeNode.id);
+      const pos = getNodePosition(matchedSgf.parsed.tree, activeNode.id, {
+        allowResumeAfterPasses: true,
+      });
 
       const refStones: BoardStone[] = [];
       for (let y = 0; y < pos.boardSize; y += 1) {
@@ -2079,7 +2081,9 @@ export function AuthorPage() {
     if (!matchedSgf || refStep < 1) return;
     const preNode = matchedSgf.mainLine[refStep - 1];
     const moveNode = matchedSgf.mainLine[refStep];
-    const pos = getNodePosition(matchedSgf.parsed.tree, preNode.id);
+    const pos = getNodePosition(matchedSgf.parsed.tree, preNode.id, {
+      allowResumeAfterPasses: true,
+    });
 
     const copiedStones: BoardStone[] = [];
     for (let y = 0; y < pos.boardSize; y += 1) {
@@ -2139,7 +2143,9 @@ export function AuthorPage() {
     if (!matchedSgf || refStep < 1) return;
     const preNode = matchedSgf.mainLine[refStep - 1];
     const moveNode = matchedSgf.mainLine[refStep];
-    const pos = getNodePosition(matchedSgf.parsed.tree, preNode.id);
+    const pos = getNodePosition(matchedSgf.parsed.tree, preNode.id, {
+      allowResumeAfterPasses: true,
+    });
 
     const copiedStones: BoardStone[] = [];
     for (let y = 0; y < pos.boardSize; y += 1) {

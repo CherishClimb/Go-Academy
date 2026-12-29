@@ -226,7 +226,7 @@ export function replayVariationToStep(
   for (let i = 0; i < clampedStep; i += 1) {
     const move = moves[i];
     try {
-      position = applyMove(position, move);
+      position = applyMove(position, move, { allowResumeAfterPasses: true });
       lastMove = move.type === 'play' ? { x: move.x, y: move.y } : null;
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : 'Illegal move';
