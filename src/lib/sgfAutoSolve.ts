@@ -104,16 +104,21 @@ export function compareSgfFileNames(a: string, b: string): number {
 }
 
 /**
- * Extracts a normalized volume/chapter label from a problem title (e.g. "volume 1, problem 1" -> "volume 1",
- * "Vol. 3 #12" -> "vol 3", "第2卷 第5题" -> "第2卷"). Returns null if no volume prefix is present.
+ * Extracts a normalized volume/chapter label from a problem title or file path
+ * (e.g. "volume 1, problem 1" -> "volume 1", "vol3/012.sgf" -> "volume 3", "第2卷 第5题" -> "第2卷").
+ * Returns null if no volume marker is present.
  */
-export function extractVolumeKey(title: string): string | null {
-  const m = title
-    .trim()
-    .match(/^(?:(volume|vol\.?)\s*(\d+)|第\s*(\d+)\s*(卷|册|章))/i);
-  if (!m) return null;
-  if (m[2]) return `volume ${Number.parseInt(m[2], 10)}`;
-  if (m[3]) return `第${Number.parseInt(m[3], 10)}${m[4]}`;
+export function extractVolumeKey(title: string, fileName = ''): string | null {
+  const sources = [title.trim(), fileName.trim()].filter(Boolean);
+  for (const src of sources) {
+    const m = src.match(
+      /(?:^|[\s/\\_-])(?:(volume|vol\.?|part|chapter|book)\s*0*(\d+)|第\s*0*(\d+)\s*(卷|册|章|部))/i
+    );
+    if (m) {
+      if (m[2]) return `volume ${Number.parseInt(m[2], 10)}`;
+      if (m[3]) return `第${Number.parseInt(m[3], 10)}${m[4]}`;
+    }
+  }
   return null;
 }
 

@@ -102,6 +102,10 @@ export function SgfAutoSolveView() {
   const [wrongRefutationCount, setWrongRefutationCount] = useState<2 | 3 | 4>(3);
   const [autoEstimateLevel, setAutoEstimateLevel] = useState(false);
   const [volumeLevelMap, setVolumeLevelMap] = useState<Record<string, PuzzleLevel>>({});
+  const [showRangeMapper, setShowRangeMapper] = useState(false);
+  const [rangeStart, setRangeStart] = useState(1);
+  const [rangeEnd, setRangeEnd] = useState(100);
+  const [rangeLevel, setRangeLevel] = useState<PuzzleLevel>('15k-9k');
   const [pickingBox, setPickingBox] = useState(false);
   const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
@@ -542,7 +546,7 @@ export function SgfAutoSolveView() {
     if (added.length > 0) {
       const volCounts = new Map<string, number>();
       for (const it of added) {
-        const vk = extractVolumeKey(it.title);
+        const vk = extractVolumeKey(it.title, it.parsed.fileName);
         if (vk) volCounts.set(vk, (volCounts.get(vk) ?? 0) + 1);
       }
       if (volCounts.size >= 2) {
@@ -550,7 +554,7 @@ export function SgfAutoSolveView() {
         setVolumeLevelMap((prev) => ({ ...suggested, ...prev }));
         // Apply progressive volume levels immediately & keep KataGo auto-level OFF so levels stay accurate!
         for (const it of added) {
-          const vk = extractVolumeKey(it.title);
+          const vk = extractVolumeKey(it.title, it.parsed.fileName);
           if (vk && suggested[vk]) {
             it.levels = [suggested[vk]];
           }
@@ -946,7 +950,7 @@ export function SgfAutoSolveView() {
   const detectedVolumes = useMemo(() => {
     const counts = new Map<string, number>();
     for (const it of items) {
-      const vk = extractVolumeKey(it.title);
+      const vk = extractVolumeKey(it.title, it.parsed.fileName);
       if (vk) counts.set(vk, (counts.get(vk) ?? 0) + 1);
     }
     return Array.from(counts.entries())
@@ -978,7 +982,7 @@ export function SgfAutoSolveView() {
     let updated = 0;
     setItems((prev) =>
       prev.map((it) => {
-        const vk = extractVolumeKey(it.title);
+        const vk = extractVolumeKey(it.title, it.parsed.fileName);
         const mapped = vk ? volumeLevelMap[vk] : undefined;
         if (!mapped) return it;
         updated += 1;
@@ -990,6 +994,54 @@ export function SgfAutoSolveView() {
       locale === 'zh'
         ? `已按卷号为全部 ${detectedVolumes.length} 卷（共 ${updated} 题）完成定级，并自动关闭 AI 自动覆盖！`
         : `Applied per-volume levels across ${detectedVolumes.length} volumes (${updated} problems).`
+    );
+  }
+
+  function handleApplyRangeLevel() {
+    const total = items.length;
+    if (total === 0) return;
+    const s = Math.max(1, Math.min(total, Math.floor(rangeStart)));
+    const e = Math.max(s, Math.min(total, Math.floor(rangeEnd)));
+    setItems((prev) =>
+      prev.map((it, idx) => {
+        const num = idx + 1;
+        if (num < s || num > e) return it;
+        return { ...it, levels: [rangeLevel] };
+      })
+    );
+    setAutoEstimateLevel(false);
+    setFeedback(
+      locale === 'zh'
+        ? `已将第 #${s} ～ #${e} 题（共 ${e - s + 1} 题）设为「${t.common.puzzleLevels[rangeLevel]}」！`
+        : `Set #${s}–#${e} (${e - s + 1} problems) to ${t.common.puzzleLevels[rangeLevel]}.`
+    );
+  }
+
+  function handleApplyProgressiveSixBands() {
+    const total = items.length;
+    if (total < 2) return;
+    const bands: PuzzleLevel[] = [
+      '15k-9k',
+      '8k-4k',
+      '8k-4k',
+      '3k-1k',
+      '1d-3d',
+      '4d+',
+    ];
+    setItems((prev) =>
+      prev.map((it, idx) => {
+        const bandIdx = Math.min(
+          bands.length - 1,
+          Math.floor((idx / total) * bands.length)
+        );
+        return { ...it, levels: [bands[bandIdx]] };
+      })
+    );
+    setAutoEstimateLevel(false);
+    setFeedback(
+      locale === 'zh'
+        ? `已按题序将全部 ${total} 题均分成 6 档渐进定级（15k-9k → 8k-4k → 3k-1k → 1d-3d → 4d+）！`
+        : `Applied progressive 6-band levels across all ${total} problems.`
     );
   }
 
@@ -1299,66 +1351,150 @@ export function SgfAutoSolveView() {
           </label>
         </div>
 
-        {/* Per-Volume Batch Level Mapper (auto-appears for multi-volume books like Lee Chang-ho Vol 1..6!) */}
-        {detectedVolumes.length >= 2 && (
-          <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50/60 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
+        {/* Per-Volume OR Range-Based Batch Level Mapper (ALWAYS available whenever >= 2 problems loaded!) */}
+        {items.length >= 2 && (
+          <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50/60 p-3 space-y-2.5">
+            {detectedVolumes.length >= 2 ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-amber-950">
+                      {locale === 'zh'
+                        ? `📚 检测到 ${detectedVolumes.length} 卷题集 · 按卷一键精准定级（推荐，避免 AI 低估段位题）`
+                        : `📚 Detected ${detectedVolumes.length} volumes · Assign levels per volume`}
+                    </p>
+                    <p className="text-[11px] text-amber-900/80">
+                      {locale === 'zh'
+                        ? '已预填渐进级别，你可以自由调整每一卷对应的级别，再点右侧按钮一键写入全部题目。'
+                        : 'Adjust any volume level below and click Apply to tag all problems in one click.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={batchRunning}
+                    onClick={handleApplyVolumeLevels}
+                    className="cursor-pointer rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-40"
+                  >
+                    {locale === 'zh'
+                      ? `✓ 一键套用到全部 ${detectedVolumes.length} 卷`
+                      : `✓ Apply to all ${detectedVolumes.length} volumes`}
+                  </button>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
+                  {detectedVolumes.map((vol) => (
+                    <div
+                      key={vol.key}
+                      className="rounded-lg border border-amber-200 bg-white p-2"
+                    >
+                      <div className="flex items-center justify-between text-[11px] font-bold text-stone-800">
+                        <span className="capitalize">{vol.key}</span>
+                        <span className="text-[10px] font-medium text-stone-500">
+                          {vol.count}
+                          {locale === 'zh' ? '题' : ''}
+                        </span>
+                      </div>
+                      <select
+                        value={volumeLevelMap[vol.key] ?? '1d-3d'}
+                        disabled={batchRunning}
+                        onChange={(e) =>
+                          setVolumeLevelMap((prev) => ({
+                            ...prev,
+                            [vol.key]: e.target.value as PuzzleLevel,
+                          }))
+                        }
+                        className="mt-1 w-full rounded border border-stone-300 bg-stone-50 px-1.5 py-1 text-[11px] font-semibold text-stone-900"
+                      >
+                        {PUZZLE_LEVELS.map((lvl) => (
+                          <option key={lvl} value={lvl}>
+                            {t.common.puzzleLevels[lvl]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs font-bold text-amber-950">
                   {locale === 'zh'
-                    ? `📚 检测到 ${detectedVolumes.length} 卷题集 · 按卷一键精准定级（推荐，避免 AI 低估段位题）`
-                    : `📚 Detected ${detectedVolumes.length} volumes · Assign levels per volume`}
+                    ? `📚 批量按题号定级（当前共 ${items.length} 题 · 支持按顺序均分 6 档或自定义题号区间）`
+                    : `📚 Batch Level Assignment (${items.length} problems)`}
                 </p>
-                <p className="text-[11px] text-amber-900/80">
-                  {locale === 'zh'
-                    ? '已预填渐进级别，你可以自由调整每一卷对应的级别，再点右侧按钮一键写入全部题目。'
-                    : 'Adjust any volume level below and click Apply to tag all problems in one click.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={batchRunning}
-                onClick={handleApplyVolumeLevels}
-                className="cursor-pointer rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-40"
-              >
-                {locale === 'zh'
-                  ? `✓ 一键套用到全部 ${detectedVolumes.length} 卷`
-                  : `✓ Apply to all ${detectedVolumes.length} volumes`}
-              </button>
-            </div>
-            <div className="mt-2.5 grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
-              {detectedVolumes.map((vol) => (
-                <div
-                  key={vol.key}
-                  className="rounded-lg border border-amber-200 bg-white p-2"
-                >
-                  <div className="flex items-center justify-between text-[11px] font-bold text-stone-800">
-                    <span className="capitalize">{vol.key}</span>
-                    <span className="text-[10px] font-medium text-stone-500">
-                      {vol.count}
-                      {locale === 'zh' ? '题' : ''}
-                    </span>
-                  </div>
-                  <select
-                    value={volumeLevelMap[vol.key] ?? '1d-3d'}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
                     disabled={batchRunning}
-                    onChange={(e) =>
-                      setVolumeLevelMap((prev) => ({
-                        ...prev,
-                        [vol.key]: e.target.value as PuzzleLevel,
-                      }))
-                    }
-                    className="mt-1 w-full rounded border border-stone-300 bg-stone-50 px-1.5 py-1 text-[11px] font-semibold text-stone-900"
+                    onClick={handleApplyProgressiveSixBands}
+                    className="cursor-pointer rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-40"
                   >
-                    {PUZZLE_LEVELS.map((lvl) => (
-                      <option key={lvl} value={lvl}>
-                        {t.common.puzzleLevels[lvl]}
-                      </option>
-                    ))}
-                  </select>
+                    {locale === 'zh'
+                      ? '✨ 按题序均分 6 档（15k-9k → 4d+）'
+                      : '✨ Auto 6 Progressive Bands'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowRangeMapper((v) => !v)}
+                    className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    {showRangeMapper
+                      ? locale === 'zh'
+                        ? '收起区间设置'
+                        : 'Hide Range'
+                      : locale === 'zh'
+                        ? '✏️ 自定义题号区间'
+                        : '✏️ Custom Range'}
+                  </button>
                 </div>
-              ))}
-            </div>
+              </div>
+            )}
+
+            {(showRangeMapper || detectedVolumes.length < 2) && (
+              <div className="flex flex-wrap items-center gap-2 border-t border-amber-200/70 pt-2 text-xs">
+                <span className="font-semibold text-amber-950">
+                  {locale === 'zh' ? '按区间设级：第' : 'Range: #'}
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={items.length}
+                  value={rangeStart}
+                  onChange={(e) => setRangeStart(Number(e.target.value))}
+                  className="w-16 rounded border border-amber-300 bg-white px-2 py-1 text-center text-xs font-bold text-stone-900"
+                />
+                <span className="text-amber-900">～</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={items.length}
+                  value={rangeEnd}
+                  onChange={(e) => setRangeEnd(Number(e.target.value))}
+                  className="w-16 rounded border border-amber-300 bg-white px-2 py-1 text-center text-xs font-bold text-stone-900"
+                />
+                <span className="text-amber-900">
+                  {locale === 'zh' ? '题 设为' : '→'}
+                </span>
+                <select
+                  value={rangeLevel}
+                  onChange={(e) => setRangeLevel(e.target.value as PuzzleLevel)}
+                  className="rounded border border-amber-300 bg-white px-2 py-1 text-xs font-semibold text-stone-900"
+                >
+                  {PUZZLE_LEVELS.map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      {t.common.puzzleLevels[lvl]}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={batchRunning}
+                  onClick={handleApplyRangeLevel}
+                  className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40"
+                >
+                  {locale === 'zh' ? '✓ 应用到该区间' : '✓ Apply Range'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
