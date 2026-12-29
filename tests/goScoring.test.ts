@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  detectUnfinishedGame,
   estimateUnfinishedBoard,
+  judgePositionFromEstimate,
   pointKey,
   scoreGoPosition,
 } from '../src/lib/goScoring.ts';
@@ -160,4 +162,83 @@ test('Smart Estimate keeps 1-point dame strictly neutral (0 pts) on finished boa
   assert.equal(res.dameCount, 3);
   assert.equal(res.blackTerritory, 27);
   assert.equal(res.whiteTerritory, 27);
+});
+
+test('detectUnfinishedGame distinguishes open mid-game boards from finished boards', () => {
+  const openBoard = boardFromStrings([
+    '.........',
+    '..B...W..',
+    '.........',
+    '.........',
+    '.........',
+    '.........',
+    '..W...B..',
+    '.........',
+    '.........',
+  ]);
+  const openCheck = detectUnfinishedGame({
+    boardSize: 9,
+    board: openBoard,
+    toPlay: 'B',
+    ruleset: 'chinese',
+    komi: 7.5,
+    moveCount: 4,
+    capturedByBlack: 0,
+    capturedByWhite: 0,
+  });
+  assert.equal(openCheck.isUnfinished, true);
+  assert.ok(openCheck.openBorderCount >= 50);
+
+  const finishedBoard = boardFromStrings([
+    '...B.W...',
+    '...BBW...',
+    '...BWW...',
+    '...BBW...',
+    '...B.W...',
+    '...BBW...',
+    '...BWW...',
+    '...BBW...',
+    '...B.W...',
+  ]);
+  const doneCheck = detectUnfinishedGame({
+    boardSize: 9,
+    board: finishedBoard,
+    toPlay: 'B',
+    ruleset: 'chinese',
+    komi: 7.5,
+    moveCount: 30,
+    capturedByBlack: 0,
+    capturedByWhite: 0,
+  });
+  assert.equal(doneCheck.isUnfinished, false);
+  assert.equal(doneCheck.openBorderCount, 0);
+});
+
+test('judgePositionFromEstimate accurately scores an unfinished board using continuous ownership', () => {
+  const openBoard = boardFromStrings([
+    '.........',
+    '..B...W..',
+    '.........',
+    '.........',
+    '.........',
+    '.........',
+    '..B...W..',
+    '.........',
+    '.........',
+  ]);
+  const ownership = Array.from({ length: 9 }, () =>
+    Array.from({ length: 9 }, (_, x) => (x < 5 ? 1.0 : -1.0))
+  );
+  const verdict = judgePositionFromEstimate({
+    board: openBoard,
+    toPlay: 'B',
+    ruleset: 'chinese',
+    komi: 7.5,
+    capturedByBlack: 0,
+    capturedByWhite: 0,
+    estimate: { ownership, suggestedDeadStones: [], iterations: 28 },
+  });
+  assert.equal(verdict.winner, 'B');
+  assert.equal(verdict.margin, 1.5);
+  assert.equal(verdict.resultText, 'B+1.5');
 });

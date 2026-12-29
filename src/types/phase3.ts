@@ -84,8 +84,18 @@ export interface GameDoc {
   toPlay: StoneColor;
   moves: GameMove[];
   consecutivePasses: number;
-  /** Set when one player requests to end the game early without scoring (saved for teacher verdict). */
+  /** Set when one player requests to end the game early. */
   endRequestedBy?: StoneColor | null;
+  /** True when the player initiated end-game while the board still had unfinished areas. */
+  endRequestUnfinished?: boolean;
+  /** True when the game finished via mutual early-end evaluation based on current position. */
+  endedEarlyUnfinished?: boolean;
+  /** Structured summary of the position-based verdict when ended by mutual confirmation. */
+  judgedSummary?: {
+    winner: 'B' | 'W' | 'Draw';
+    margin: number;
+    source: 'cloud' | 'local';
+  } | null;
   result: string | null;
   sgf: string | null;
   reviewRequested: boolean;

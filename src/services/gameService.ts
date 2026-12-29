@@ -840,7 +840,8 @@ export function resumeGameFromScoring(gameId: string, actorUid: string) {
 export function teacherEnterScoring(gameId: string, actorUid: string) {
   return changeGame(gameId, actorUid, (game, access) => {
     const canScorePending =
-      game.status === 'finished' && game.result === 'Pending';
+      game.status === 'finished' &&
+      (game.result === 'Pending' || Boolean(game.endedEarlyUnfinished));
     if (game.status !== 'active' && !canScorePending) {
       throw new Error('Game must be active or awaiting teacher verdict to enter scoring.');
     }
@@ -919,7 +920,8 @@ export function teacherManualVerdict(
   }
   return changeGame(gameId, actorUid, (game, access) => {
     const canAdjudicatePending =
-      game.status === 'finished' && game.result === 'Pending';
+      game.status === 'finished' &&
+      (game.result === 'Pending' || Boolean(game.endedEarlyUnfinished));
     if (
       game.status !== 'active' &&
       game.status !== 'scoring' &&
@@ -978,14 +980,21 @@ export function claimTimeoutWin(gameId: string, actorUid: string) {
   });
 }
 
-export function requestMutualEndGame(gameId: string, actorUid: string) {
+export function requestMutualEndGame(
+  gameId: string,
+  actorUid: string,
+  isUnfinished = false
+) {
   return changeGame(gameId, actorUid, (game) => {
     if (game.status !== 'active' && game.status !== 'scoring') {
       throw new Error('Game is not active.');
     }
     requireParticipant(game, actorUid);
     const myColor: StoneColor = actorUid === game.blackUid ? 'B' : 'W';
-    return { endRequestedBy: myColor };
+    return {
+      endRequestedBy: myColor,
+      endRequestUnfinished: isUnfinished,
+    };
   });
 }
 
@@ -995,11 +1004,24 @@ export function cancelMutualEndGame(gameId: string, actorUid: string) {
       throw new Error('Game is not active.');
     }
     requireParticipant(game, actorUid);
-    return { endRequestedBy: null };
+    return {
+      endRequestedBy: null,
+      endRequestUnfinished: false,
+    };
   });
 }
 
-export function agreeMutualEndGame(gameId: string, actorUid: string) {
+export function agreeMutualEndGame(
+  gameId: string,
+  actorUid: string,
+  judged?: {
+    result: string;
+    winner: 'B' | 'W' | 'Draw';
+    margin: number;
+    source: 'cloud' | 'local';
+    endedEarlyUnfinished: boolean;
+  }
+) {
   return changeGame(gameId, actorUid, (game) => {
     if (game.status !== 'active' && game.status !== 'scoring') {
       throw new Error('Game is not active.');
@@ -1013,14 +1035,30 @@ export function agreeMutualEndGame(gameId: string, actorUid: string) {
     if (actorUid !== expectedResponder) {
       throw new Error('Waiting for the opponent to agree.');
     }
+    const finalResult = judged?.result ?? 'Pending';
+    const endedEarly =
+      judged?.endedEarlyUnfinished ?? Boolean(game.endRequestUnfinished);
     return {
       status: 'finished',
       endRequestedBy: null,
+      endRequestUnfinished: false,
+      endedEarlyUnfinished: endedEarly,
+      judgedSummary: judged
+        ? {
+            winner: judged.winner,
+            margin: judged.margin,
+            source: judged.source,
+          }
+        : null,
       scoring: null,
       ...(game.clock ? { clock: { ...game.clock, lastMoveAtMs: null } } : {}),
-      result: 'Pending',
+      result: finalResult,
+      // Always flag reviewRequested so the teacher immediately sees the result & SGF
       reviewRequested: true,
-      sgf: exportGameToSgf({ ...game, result: '?' }),
+      sgf: exportGameToSgf({
+        ...game,
+        result: finalResult === 'Pending' ? '?' : finalResult,
+      }),
     };
   });
 }

@@ -604,3 +604,107 @@ export function defaultKomiFor(ruleset: GoRuleset, handicap: number): number {
 export function nextPlayerColor(c: StoneColor): StoneColor {
   return opposite(c);
 }
+
+/**
+ * Checks whether a Go board is clearly still unfinished (significant open borders
+ * or very early in the game) so kids clicking "Finish Game" get a friendly reminder.
+ */
+export function detectUnfinishedGame(params: {
+  boardSize: number;
+  board: readonly (readonly (StoneColor | null)[])[];
+  toPlay: StoneColor;
+  ruleset: GoRuleset;
+  komi: number;
+  moveCount: number;
+  capturedByBlack: number;
+  capturedByWhite: number;
+}): { isUnfinished: boolean; openBorderCount: number } {
+  const exact = scoreGoPosition({
+    board: params.board,
+    toPlay: params.toPlay,
+    ruleset: params.ruleset,
+    komi: params.komi,
+    deadStones: [],
+    capturedByBlack: params.capturedByBlack,
+    capturedByWhite: params.capturedByWhite,
+    useEstimate: false,
+  });
+
+  const minExpectedMoves =
+    params.boardSize <= 9 ? 16 : params.boardSize <= 13 ? 36 : 70;
+  const openThreshold = params.boardSize <= 9 ? 5 : 8;
+
+  const isUnfinished =
+    exact.openBorderCount >= openThreshold ||
+    params.moveCount < minExpectedMoves;
+
+  return {
+    isUnfinished,
+    openBorderCount: exact.openBorderCount,
+  };
+}
+
+/**
+ * Evaluates who is ahead and by how many points on a finished OR unfinished board,
+ * using KataGo CPU ownership (or local Monte Carlo fallback).
+ *
+ * - On nearly finished / finished boards (`openBorderCount < 12`), uses standard
+ *   rule scoring (`scoreGoPosition` with `useEstimate: true`).
+ * - On genuinely unfinished mid-game boards (`openBorderCount >= 12`), uses continuous
+ *   ownership expectation (`sum(ownership) - komi` rounded to 0.5) so moyo and
+ *   unsettled areas match KataGo's true position evaluation accurately.
+ */
+export function judgePositionFromEstimate(params: {
+  board: readonly (readonly (StoneColor | null)[])[];
+  toPlay: StoneColor;
+  ruleset: GoRuleset;
+  komi: number;
+  capturedByBlack: number;
+  capturedByWhite: number;
+  estimate: MonteCarloEstimate;
+}): {
+  winner: 'B' | 'W' | 'Draw';
+  margin: number;
+  resultText: string;
+  score: ScoreResult;
+} {
+  const score = scoreGoPosition({
+    board: params.board,
+    toPlay: params.toPlay,
+    ruleset: params.ruleset,
+    komi: params.komi,
+    deadStones: params.estimate.suggestedDeadStones,
+    capturedByBlack: params.capturedByBlack,
+    capturedByWhite: params.capturedByWhite,
+    useEstimate: true,
+    precomputedEstimate: params.estimate,
+  });
+
+  // For clearly unfinished boards with large open areas, continuous ownership expectation
+  // captures moyo & influence much more accurately than hard-thresholded points alone.
+  if (score.openBorderCount >= 12 && params.estimate.ownership.length === params.board.length) {
+    let ownSum = 0;
+    for (let y = 0; y < params.estimate.ownership.length; y += 1) {
+      const row = params.estimate.ownership[y];
+      for (let x = 0; x < row.length; x += 1) {
+        ownSum += row[x];
+      }
+    }
+    const rawLead = ownSum - params.komi;
+    const roundedLead = Math.round(rawLead * 2) / 2;
+    const { winner, resultText } = formatScoreResultText(roundedLead);
+    return {
+      winner: winner === 'draw' ? 'Draw' : winner,
+      margin: Math.abs(roundedLead),
+      resultText,
+      score,
+    };
+  }
+
+  return {
+    winner: score.winner === 'draw' ? 'Draw' : score.winner,
+    margin: Math.abs(score.margin),
+    resultText: score.resultText,
+    score,
+  };
+}

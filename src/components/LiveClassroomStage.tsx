@@ -71,6 +71,7 @@ import {
 } from '../services/gameService';
 import {
   classifyMomentKind,
+  decodeOwnershipMap,
   getExportableGameSgf,
   getMergedGameAnalysis,
   listMergedGameAnalyses,
@@ -81,6 +82,11 @@ import {
   type GameAnalysisDoc,
   type GameKeyMoment,
 } from '../services/gameAnalysisService';
+import {
+  checkPositionWhatIf,
+  isCpuWhatIfConfigured,
+  type LivePositionCheckResult,
+} from '../services/positionCheckService';
 import {
   fetchOriginalGameByKey,
   listOriginalGames,
@@ -436,6 +442,14 @@ export function LiveClassroomStage({
   const [studentStoneColor, setStudentStoneColor] = useState<StoneColor>('B');
   const [showStarPopup, setShowStarPopup] = useState(false);
   const lastSeenStarIdRef = useRef<string | null>(null);
+
+  // Teacher-only instant CPU 形势判断 (private to teacher screen, 0 Firestore writes!)
+  const [classroomJudge, setClassroomJudge] = useState<{
+    sig: string;
+    result: LivePositionCheckResult;
+  } | null>(null);
+  const [classroomJudgeLoading, setClassroomJudgeLoading] = useState(false);
+  const classroomJudgeAbortRef = useRef<AbortController | null>(null);
 
   // Shared UI status
   const [busy, setBusy] = useState(false);
@@ -1409,6 +1423,71 @@ export function LiveClassroomStage({
     teacherStoneMode === 'cross' ||
     teacherStoneMode === 'letter' ||
     teacherStoneMode === 'number';
+
+  const classroomJudgeSig = useMemo(() => {
+    const bSize = classroom?.boardSize ?? 19;
+    const s = computedLiveBoard.stones
+      .map((st) => `${st.x},${st.y},${st.color}`)
+      .sort()
+      .join(';');
+    return `${bSize}:${effectiveTeacherPlayColor}:${s}`;
+  }, [classroom?.boardSize, effectiveTeacherPlayColor, computedLiveBoard.stones]);
+
+  const activeClassroomJudge =
+    classroomJudge && classroomJudge.sig === classroomJudgeSig
+      ? classroomJudge.result
+      : null;
+
+  const classroomJudgeOwnership = useMemo(() => {
+    if (!activeClassroomJudge?.ownershipMap || !classroom) return null;
+    return decodeOwnershipMap(
+      activeClassroomJudge.ownershipMap,
+      classroom.boardSize
+    );
+  }, [activeClassroomJudge?.ownershipMap, classroom]);
+
+  const handleToggleClassroomJudge = () => {
+    if (!isTeacherView || !classroom) return;
+    if (activeClassroomJudge) {
+      classroomJudgeAbortRef.current?.abort();
+      setClassroomJudge(null);
+      setClassroomJudgeLoading(false);
+      return;
+    }
+    if (
+      classroom.boardSize !== 9 &&
+      classroom.boardSize !== 13 &&
+      classroom.boardSize !== 19
+    ) {
+      return;
+    }
+    classroomJudgeAbortRef.current?.abort();
+    const controller = new AbortController();
+    classroomJudgeAbortRef.current = controller;
+    setClassroomJudgeLoading(true);
+    setError(null);
+    const sig = classroomJudgeSig;
+    void checkPositionWhatIf({
+      boardSize: classroom.boardSize as BoardSize,
+      stones: computedLiveBoard.stones,
+      toPlay: effectiveTeacherPlayColor,
+      ruleset: 'chinese',
+      komi: 7.5,
+      mode: 'cpu',
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setClassroomJudge({ sig, result: res });
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setClassroomJudgeLoading(false);
+      });
+  };
 
   const handleOpenBlankBoard = async (boardSize: 9 | 13 | 19) => {
     setError(null);
@@ -2837,6 +2916,7 @@ export function LiveClassroomStage({
                     stones={computedLiveBoard.stones}
                     lastMove={computedLiveBoard.lastMove}
                     cropBounds={classroom.cropBounds}
+                    ownershipMap={classroomJudgeOwnership}
                     rightMoves={
                       classroom.mode === 'poll' && livePoll?.revealToStudents
                         ? livePoll.rightPoints
@@ -2862,6 +2942,37 @@ export function LiveClassroomStage({
                     ariaLabel={classroom.title || 'Teaching Board'}
                   />
                 </div>
+                {activeClassroomJudge && (
+                  <div className="mx-auto mt-1.5 flex max-w-[min(100%,calc(100vh-190px))] flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/80 px-3 py-1.5 text-xs">
+                    <div className="flex items-center gap-2 font-extrabold text-indigo-950">
+                      <span>📊</span>
+                      <span>
+                        {Math.abs(activeClassroomJudge.blackScoreLead) < 0.5
+                          ? t.games.estimateEven
+                          : activeClassroomJudge.blackScoreLead > 0
+                            ? `● ${fmt(t.games.estimateLeadBlack, {
+                                pts: activeClassroomJudge.blackScoreLead.toFixed(1),
+                              })}`
+                            : `○ ${fmt(t.games.estimateLeadWhite, {
+                                pts: Math.abs(
+                                  activeClassroomJudge.blackScoreLead
+                                ).toFixed(1),
+                              })}`}
+                      </span>
+                      <span className="font-mono text-[11px] font-semibold text-indigo-800">
+                        ● {activeClassroomJudge.blackWinrate.toFixed(1)}% · ○{' '}
+                        {(100 - activeClassroomJudge.blackWinrate).toFixed(1)}%
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleToggleClassroomJudge}
+                      className="cursor-pointer rounded border border-indigo-200 bg-white px-2 py-0.5 text-[11px] font-bold text-indigo-900 hover:bg-indigo-100"
+                    >
+                      ✕ {t.games.hideEstimateBtn}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Right-Side Compact MultiGo Teacher Tools Rail (Stones, B↔W Toggle, Markers, Move Numbers) */}
@@ -3052,6 +3163,31 @@ export function LiveClassroomStage({
                     ))}
                   </div>
                 </div>
+
+                {/* Section 4: Teacher-Only Instant CPU 形势判断 (private overlay, 0 Firestore writes) */}
+                {isCpuWhatIfConfigured() &&
+                  (classroom.boardSize === 9 ||
+                    classroom.boardSize === 13 ||
+                    classroom.boardSize === 19) && (
+                    <div className="border-t border-stone-200 pt-2">
+                      <button
+                        type="button"
+                        disabled={classroomJudgeLoading}
+                        onClick={handleToggleClassroomJudge}
+                        className={`w-full cursor-pointer rounded-md px-2 py-1.5 text-[11px] font-bold transition disabled:opacity-50 ${
+                          activeClassroomJudge
+                            ? 'bg-indigo-600 text-white shadow-2xs'
+                            : 'border border-indigo-300 bg-indigo-50 text-indigo-950 hover:bg-indigo-100'
+                        }`}
+                      >
+                        {classroomJudgeLoading
+                          ? `⏳ ${t.games.estimateLoading}`
+                          : activeClassroomJudge
+                            ? `📊 ${t.games.hideEstimateBtn}`
+                            : t.games.estimateBtn}
+                      </button>
+                    </div>
+                  )}
 
                 {/* Teacher-only toggle for compact variation tree below board (hidden during SGF replay!) */}
                 {!loadedSgf && currentPuzzle && currentVariationRoots.length > 0 && (
