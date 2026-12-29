@@ -58,13 +58,18 @@ export interface AcademyProgressDoc {
 const MAX_RECENT_AWARDS = 30;
 const MAX_AWARDED_SESSIONS = 100;
 
+const STALE_MASTERED_PRUNE_MS = 180 * 24 * 60 * 60 * 1000;
+
 /**
  * Keeps `reviewSchedule` strictly bounded below Firestore's 1 MiB document ceiling over multi-year usage:
- * always retains active vault mistakes first, then keeps the soonest-due entries up to MAX_REVIEW_SCHEDULE_ITEMS.
+ * 1) Always retains active vault mistakes first.
+ * 2) When over MAX_REVIEW_SCHEDULE_ITEMS (500), prioritizes pruning long-mastered entries (>180 days past due or longest interval)
+ *    without touching lifetime stats counters.
  */
 function pruneReviewSchedule(
   schedule: Record<string, ReviewScheduleItem>,
-  vaultSet: ReadonlySet<string>
+  vaultSet: ReadonlySet<string>,
+  nowMs = Date.now()
 ): Record<string, ReviewScheduleItem> {
   const entries = Object.entries(schedule);
   if (entries.length <= SCALE_CONFIG.MAX_REVIEW_SCHEDULE_ITEMS) {
@@ -74,6 +79,9 @@ function pruneReviewSchedule(
     const aVault = vaultSet.has(idA) ? 0 : 1;
     const bVault = vaultSet.has(idB) ? 0 : 1;
     if (aVault !== bVault) return aVault - bVault;
+    const aStale = !vaultSet.has(idA) && nowMs - a.nextDueMs > STALE_MASTERED_PRUNE_MS ? 1 : 0;
+    const bStale = !vaultSet.has(idB) && nowMs - b.nextDueMs > STALE_MASTERED_PRUNE_MS ? 1 : 0;
+    if (aStale !== bStale) return aStale - bStale;
     return a.nextDueMs - b.nextDueMs;
   });
   return Object.fromEntries(
@@ -307,6 +315,7 @@ export async function awardClassRecapSession(params: {
         };
 
         tx.set(ref, {
+          schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
           totalPoints: prev.totalPoints + earned,
           classroomStars: prev.classroomStars,
           badgeCounts: nextBadges,
@@ -320,7 +329,7 @@ export async function awardClassRecapSession(params: {
           ),
           vaultPuzzleIds: Array.from(vaultSet),
           masteredPuzzleIds: Array.from(masteredSet),
-          reviewSchedule: prev.reviewSchedule,
+          reviewSchedule: pruneReviewSchedule(prev.reviewSchedule, vaultSet, nowMs),
           stats: {
             ...prev.stats,
             recapsCompleted: prev.stats.recapsCompleted + 1,
@@ -415,6 +424,7 @@ export async function awardClassroomStar(params: {
     };
 
     tx.set(ref, {
+      schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
       totalPoints: nextPoints,
       classroomStars: nextStars,
       badgeCounts: prev.badgeCounts,
@@ -553,6 +563,7 @@ export async function recordWorkbookRushSession(params: {
     const pointsAdded = Math.max(0, cleanFirstTryCount) * 2;
 
     tx.set(ref, {
+      schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
       totalPoints: prev.totalPoints + pointsAdded,
       classroomStars: prev.classroomStars,
       badgeCounts: prev.badgeCounts,
@@ -560,7 +571,7 @@ export async function recordWorkbookRushSession(params: {
       awardedSessionIds: prev.awardedSessionIds,
       vaultPuzzleIds: Array.from(vaultSet),
       masteredPuzzleIds: Array.from(masteredSet),
-      reviewSchedule: prev.reviewSchedule,
+      reviewSchedule: pruneReviewSchedule(prev.reviewSchedule, vaultSet),
       stats: {
         ...prev.stats,
         practiceSolved: prev.stats.practiceSolved + Math.max(0, solvedCount),
@@ -607,6 +618,7 @@ export async function addPuzzlesToStudyVault(
     }
 
     tx.set(ref, {
+      schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
       totalPoints: prev.totalPoints,
       classroomStars: prev.classroomStars,
       badgeCounts: prev.badgeCounts,
@@ -614,7 +626,7 @@ export async function addPuzzlesToStudyVault(
       awardedSessionIds: prev.awardedSessionIds,
       vaultPuzzleIds: Array.from(vaultSet),
       masteredPuzzleIds: Array.from(masteredSet),
-      reviewSchedule: nextSchedule,
+      reviewSchedule: pruneReviewSchedule(nextSchedule, vaultSet, nowMs),
       stats: prev.stats,
       updatedAt: serverTimestamp(),
     });

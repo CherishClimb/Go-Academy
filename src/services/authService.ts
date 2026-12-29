@@ -66,6 +66,7 @@ export async function ensureUserProfile(
 
   // Official Go rank always starts at 30k and is managed strictly by teachers/admins (Decision #2 & Codex M5)
   const payload: Record<string, unknown> = {
+    schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
     email: user.email ?? '',
     displayName: cleanUsername,
     realName: cleanRealName,

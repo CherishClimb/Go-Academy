@@ -1,13 +1,16 @@
 import {
   collection,
   doc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
   query,
   runTransaction,
   serverTimestamp,
+  startAfter,
   where,
+  type Timestamp,
 } from 'firebase/firestore';
 import { SCALE_CONFIG } from '../config/scaleConfig';
 import {
@@ -291,6 +294,29 @@ export function subscribeToClassGames(
     primaryUnsub();
     if (fallbackUnsub) fallbackUnsub();
   };
+}
+
+/**
+ * On-demand cursor pagination for archived class games older than the live 60-game window.
+ * Uses the deployed `(classId, updatedAt DESC)` composite index.
+ */
+export async function fetchOlderClassGames(
+  classId: string,
+  beforeUpdatedAt: Timestamp,
+  pageSize = SCALE_CONFIG.CLASS_GAMES_LIVE_LIMIT
+): Promise<GameDoc[]> {
+  const snap = await getDocs(
+    query(
+      collection(requireDb(), 'games'),
+      where('classId', '==', classId),
+      orderBy('updatedAt', 'desc'),
+      startAfter(beforeUpdatedAt),
+      limit(pageSize)
+    )
+  );
+  return snap.docs.map((d) =>
+    mapGameDoc(d.id, d.data() as Record<string, unknown>)
+  );
 }
 
 export function subscribeToGame(
