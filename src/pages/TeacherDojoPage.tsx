@@ -355,6 +355,7 @@ export function TeacherDojoPage() {
   );
   const [customBranch, setCustomBranch] = useState<{
     label: string;
+    gtp?: string;
     boardSize: number;
     baseStones: BoardStone[];
     baseToPlay: StoneColor;
@@ -365,6 +366,11 @@ export function TeacherDojoPage() {
   const [showMoveHint, setShowMoveHint] = useState(true);
   const [liveCheckResult, setLiveCheckResult] =
     useState<LivePositionCheckResult | null>(null);
+  const [liveCheckAnchor, setLiveCheckAnchor] = useState<{
+    boardSize: number;
+    stones: BoardStone[];
+    toPlay: StoneColor;
+  } | null>(null);
   const [trialMoves, setTrialMoves] = useState<ClassroomTrialMove[]>([]);
   const [stoneMode, setStoneMode] = useState<'auto' | 'B' | 'W'>('auto');
   const [colorsInverted, setColorsInverted] = useState(false);
@@ -657,6 +663,7 @@ export function TeacherDojoPage() {
     setActiveBranch(null);
     setCustomBranch(null);
     setLiveCheckResult(null);
+    setLiveCheckAnchor(null);
     setTrialMoves([]);
     setStudyMoveIdx(0);
   }, [activeStudyGame?.gameKey]);
@@ -869,14 +876,23 @@ export function TeacherDojoPage() {
   }, [activeBranch, customBranch, activeStudyParsed.moves, studyMoveIdx, trialMoves]);
 
   const studyBranchMarkers = useMemo<BoardBranchMarker[]>(() => {
-    if (activeBranch || customBranch || !currentStudyMoment) return [];
+    if (activeBranch || customBranch) return [];
+    if (liveCheckResult && liveCheckResult.bestMoves.length > 0) {
+      return liveCheckResult.bestMoves.slice(0, 3).map((mv, idx) => ({
+        x: mv.x,
+        y: mv.y,
+        label: String.fromCharCode(65 + idx),
+        outcome: 'right' as const,
+      }));
+    }
+    if (!currentStudyMoment) return [];
     return studyBranches.map((b) => ({
       x: b.x,
       y: b.y,
       label: b.isPlayedMove ? '' : b.label,
       outcome: b.outcome,
     }));
-  }, [activeBranch, customBranch, currentStudyMoment, studyBranches]);
+  }, [activeBranch, customBranch, liveCheckResult, currentStudyMoment, studyBranches]);
 
   const stepStudyMain = (nextIdx: number) => {
     const clamped = Math.max(
@@ -886,8 +902,78 @@ export function TeacherDojoPage() {
     setActiveBranch(null);
     setCustomBranch(null);
     setLiveCheckResult(null);
+    setLiveCheckAnchor(null);
     setTrialMoves([]);
     setStudyMoveIdx(clamped);
+  };
+
+  // Keyboard ← / → stepping across mainline, key-moment branch, and AI live branch
+  useEffect(() => {
+    if (activeTab !== 'study' || !activeStudyGame) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      const delta = e.key === 'ArrowRight' ? 1 : -1;
+      if (customBranch) {
+        setCustomBranch((b) =>
+          b
+            ? { ...b, step: Math.max(0, Math.min(b.moves.length, b.step + delta)) }
+            : null
+        );
+      } else if (activeBranch) {
+        setActiveBranch((b) =>
+          b
+            ? { ...b, step: Math.max(0, Math.min(b.moves.length, b.step + delta)) }
+            : null
+        );
+      } else {
+        setActiveBranch(null);
+        setCustomBranch(null);
+        setLiveCheckResult(null);
+        setLiveCheckAnchor(null);
+        setTrialMoves([]);
+        setStudyMoveIdx((prev) =>
+          Math.max(0, Math.min(activeStudyParsed.moves.length, prev + delta))
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, activeStudyGame, customBranch, activeBranch, activeStudyParsed.moves.length]);
+
+  const enterLiveCheckBranch = (
+    mv: { gtp: string; pv: string[] },
+    label: string
+  ) => {
+    const anchor = liveCheckAnchor ?? {
+      boardSize: studyBaseBoard.boardSize,
+      stones: studyRenderedBoard.stones,
+      toPlay: effectiveStudyColor,
+    };
+    const pvMoves = parsePvToGameMoves(mv.pv, anchor.toPlay, anchor.boardSize);
+    if (pvMoves.length === 0) return;
+    setActiveBranch(null);
+    setTrialMoves([]);
+    setCustomBranch({
+      label: `即时验证 ${label}`,
+      gtp: mv.gtp,
+      boardSize: anchor.boardSize,
+      baseStones: anchor.stones,
+      baseToPlay: anchor.toPlay,
+      moves: pvMoves,
+      step: Math.min(1, pvMoves.length),
+    });
+    playStoneClick();
   };
 
   const enterPass1HintBranch = () => {
@@ -896,6 +982,7 @@ export function TeacherDojoPage() {
     setTrialMoves([]);
     setCustomBranch({
       label: `一选 ${nextMovePass1Pv.gtp}`,
+      gtp: nextMovePass1Pv.gtp,
       boardSize: studyBaseBoard.boardSize,
       baseStones: studyBaseBoard.stones,
       baseToPlay: studyBaseBoard.toPlay,
@@ -913,7 +1000,19 @@ export function TeacherDojoPage() {
     if (button === 'right') {
       setTrialMoves((prev) => prev.slice(0, -1));
       setLiveCheckResult(null);
+      setLiveCheckAnchor(null);
       return;
+    }
+    if (!activeBranch && !customBranch && liveCheckResult && liveCheckResult.bestMoves.length > 0) {
+      const liveIdx = liveCheckResult.bestMoves
+        .slice(0, 3)
+        .findIndex((mv) => mv.x === x && mv.y === y);
+      if (liveIdx >= 0) {
+        const mv = liveCheckResult.bestMoves[liveIdx];
+        const letter = String.fromCharCode(65 + liveIdx);
+        enterLiveCheckBranch(mv, `${letter} (${mv.gtp})`);
+        return;
+      }
     }
     if (!activeBranch && !customBranch && currentStudyMoment) {
       const hit = studyBranches.find(
@@ -922,6 +1021,7 @@ export function TeacherDojoPage() {
       if (hit) {
         setTrialMoves([]);
         setLiveCheckResult(null);
+        setLiveCheckAnchor(null);
         setActiveBranch({
           moment: currentStudyMoment,
           label: hit.label,
@@ -945,6 +1045,7 @@ export function TeacherDojoPage() {
     }
     if (studyRenderedBoard.stones.some((s) => s.x === x && s.y === y)) return;
     setLiveCheckResult(null);
+    setLiveCheckAnchor(null);
     const placedCanonicalColor: StoneColor =
       colorsInverted && (stoneMode === 'B' || stoneMode === 'W')
         ? effectiveStudyColor === 'B'
@@ -1413,13 +1514,71 @@ export function TeacherDojoPage() {
               <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]">
                 {/* LEFT: Clean Full-Visible Study Board */}
                 <div className="flex flex-col gap-2 rounded-2xl border border-stone-200 bg-white p-3 shadow-xs">
-                  {/* Stepper / Variation Bar */}
-                  <div className="rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
+                  {/* Full-Visible Square Study Board */}
+                  <div className="mx-auto w-full max-w-[min(100%,calc(100vh-260px))]">
+                    <AuthorGoBoard
+                      boardSize={studyBaseBoard.boardSize}
+                      stones={
+                        colorsInverted
+                          ? studyRenderedBoard.stones.map((s) => ({
+                              ...s,
+                              color: s.color === 'B' ? 'W' : 'B',
+                            }))
+                          : studyRenderedBoard.stones
+                      }
+                      lastMove={studyRenderedBoard.lastMove}
+                      moveNumbers={studyBoardMoveNumbers}
+                      branchMarkers={studyBranchMarkers}
+                      ownershipMap={
+                        colorsInverted && studyOwnershipGrid
+                          ? studyOwnershipGrid.map((row) => row.map((v) => -v))
+                          : studyOwnershipGrid
+                      }
+                      bestHintPoint={
+                        showMoveHint &&
+                        !currentStudyMoment &&
+                        !(liveCheckResult && liveCheckResult.bestMoves.length > 0)
+                          ? nextMovePass1Pv?.point ?? null
+                          : null
+                      }
+                      interactive
+                      activeTool="play"
+                      playColor={
+                        colorsInverted && stoneMode === 'auto'
+                          ? effectiveStudyColor === 'B'
+                            ? 'W'
+                            : 'B'
+                          : effectiveStudyColor
+                      }
+                      onPointAction={handleStudyBoardAction}
+                      ariaLabel={activeStudyGame.fileName}
+                    />
+                  </div>
+
+                  {/* Stepper / Branch Progress Bar — directly BELOW the board for effortless playback! */}
+                  <div
+                    className={`rounded-lg border px-2.5 py-1.5 ${
+                      customBranch
+                        ? 'border-sky-300 bg-sky-50/70'
+                        : activeBranch
+                          ? 'border-emerald-300 bg-emerald-50/70'
+                          : 'border-stone-200 bg-stone-50'
+                    }`}
+                  >
                     {customBranch ? (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="rounded-full bg-sky-600 px-2 py-0.5 text-[11px] font-extrabold text-white">
                           ★ {customBranch.label}
                         </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCustomBranch((b) => (b ? { ...b, step: 0 } : null))
+                          }
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-xs font-bold"
+                        >
+                          |◀
+                        </button>
                         <button
                           type="button"
                           onClick={() =>
@@ -1459,7 +1618,18 @@ export function TeacherDojoPage() {
                         >
                           ▶
                         </button>
-                        <span className="font-mono text-xs font-semibold text-stone-600">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCustomBranch((b) =>
+                              b ? { ...b, step: b.moves.length } : null
+                            )
+                          }
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-xs font-bold"
+                        >
+                          ▶|
+                        </button>
+                        <span className="font-mono text-xs font-semibold text-stone-700">
                           {customBranch.step}/{customBranch.moves.length}
                         </span>
                         <button
@@ -1603,47 +1773,8 @@ export function TeacherDojoPage() {
                     )}
                   </div>
 
-                  {/* Full-Visible Square Study Board */}
-                  <div className="mx-auto w-full max-w-[min(100%,calc(100vh-260px))]">
-                    <AuthorGoBoard
-                      boardSize={studyBaseBoard.boardSize}
-                      stones={
-                        colorsInverted
-                          ? studyRenderedBoard.stones.map((s) => ({
-                              ...s,
-                              color: s.color === 'B' ? 'W' : 'B',
-                            }))
-                          : studyRenderedBoard.stones
-                      }
-                      lastMove={studyRenderedBoard.lastMove}
-                      moveNumbers={studyBoardMoveNumbers}
-                      branchMarkers={studyBranchMarkers}
-                      ownershipMap={
-                        colorsInverted && studyOwnershipGrid
-                          ? studyOwnershipGrid.map((row) => row.map((v) => -v))
-                          : studyOwnershipGrid
-                      }
-                      bestHintPoint={
-                        showMoveHint && !currentStudyMoment
-                          ? nextMovePass1Pv?.point ?? null
-                          : null
-                      }
-                      interactive
-                      activeTool="play"
-                      playColor={
-                        colorsInverted && stoneMode === 'auto'
-                          ? effectiveStudyColor === 'B'
-                            ? 'W'
-                            : 'B'
-                          : effectiveStudyColor
-                      }
-                      onPointAction={handleStudyBoardAction}
-                      ariaLabel={activeStudyGame.fileName}
-                    />
-                  </div>
-
                   {/* Per-Move Pass-1 Best Move + 8-Move Branch Strip (any move on pro/teacher games!) */}
-                  {!activeBranch && !customBranch && (nextMovePass1Pv || lastMoveScoreLoss !== null) && (
+                  {!activeBranch && !customBranch && (nextMovePass1Pv || lastMoveScoreLoss !== null) ? (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200/80 bg-sky-50/40 px-2.5 py-1.5 text-[11px]">
                       <div className="flex flex-wrap items-center gap-2">
                         {lastMoveScoreLoss !== null && studyMoveIdx > 0 && (
@@ -1694,7 +1825,15 @@ export function TeacherDojoPage() {
                         )}
                       </div>
                     </div>
-                  )}
+                  ) : !activeBranch &&
+                    !customBranch &&
+                    activeStudyAnalysis &&
+                    (!activeStudyAnalysis.moveBestPvs ||
+                      activeStudyAnalysis.moveBestPvs.length === 0) ? (
+                    <div className="rounded-lg border border-amber-200/70 bg-amber-50/50 px-2.5 py-1 text-[11px] text-amber-900">
+                      ℹ️ 本盘为旧版复盘数据，暂不含全盘逐手一选与 8 步分支；在「原谱库」点一次 <strong>重跑覆盖</strong> 即可开启，或直接用下方 <strong>⚡ 快速问 AI（免费 CPU）</strong> 实时查看当前局面。
+                    </div>
+                  ) : null}
 
                   {/* MultiGo Free-play Stone Controls + B↔W Toggle + Move Numbers + Heatmap */}
                   <div className="pt-1">
@@ -1712,11 +1851,13 @@ export function TeacherDojoPage() {
                       onUndo={() => {
                         setTrialMoves((prev) => prev.slice(0, -1));
                         setLiveCheckResult(null);
+                        setLiveCheckAnchor(null);
                       }}
                       canReset={trialMoves.length > 0}
                       onReset={() => {
                         setTrialMoves([]);
                         setLiveCheckResult(null);
+                        setLiveCheckAnchor(null);
                       }}
                       resetTitle={ls.resetBoardBtn}
                       moveNumberMode={moveNumberMode}
@@ -1749,29 +1890,21 @@ export function TeacherDojoPage() {
                     handicap={activeStudyParsed.handicap}
                     moves={studyCheckHistoryMoves}
                     result={liveCheckResult}
+                    activeBranchGtp={customBranch?.gtp ?? null}
                     onResult={(res) => {
                       setLiveCheckResult(res);
-                      if (res?.ownershipMap) setShowHeatmap(true);
+                      if (res) {
+                        setLiveCheckAnchor({
+                          boardSize: studyBaseBoard.boardSize,
+                          stones: studyRenderedBoard.stones,
+                          toPlay: effectiveStudyColor,
+                        });
+                        if (res.ownershipMap) setShowHeatmap(true);
+                      } else {
+                        setLiveCheckAnchor(null);
+                      }
                     }}
-                    onPlayBranch={(mv) => {
-                      const pvMoves = parsePvToGameMoves(
-                        mv.pv,
-                        effectiveStudyColor,
-                        studyBaseBoard.boardSize
-                      );
-                      if (pvMoves.length === 0) return;
-                      setActiveBranch(null);
-                      setCustomBranch({
-                        label: `即时验证 ${mv.gtp}`,
-                        boardSize: studyBaseBoard.boardSize,
-                        baseStones: studyRenderedBoard.stones,
-                        baseToPlay: effectiveStudyColor,
-                        moves: pvMoves,
-                        step: Math.min(1, pvMoves.length),
-                      });
-                      setTrialMoves([]);
-                      playStoneClick();
-                    }}
+                    onPlayBranch={(mv, label) => enterLiveCheckBranch(mv, label)}
                   />
 
                   {/* Interactive Full-Game Winrate & Score Curve (Click any move to jump!) */}

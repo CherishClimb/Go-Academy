@@ -330,6 +330,7 @@ export function SgfReplayEditorModal({
   );
   const [customBranch, setCustomBranch] = useState<{
     label: string;
+    gtp?: string;
     boardSize: number;
     baseStones: BoardStone[];
     baseToPlay: StoneColor;
@@ -340,6 +341,11 @@ export function SgfReplayEditorModal({
   const [showMoveHint, setShowMoveHint] = useState(true);
   const [liveCheckResult, setLiveCheckResult] =
     useState<LivePositionCheckResult | null>(null);
+  const [liveCheckAnchor, setLiveCheckAnchor] = useState<{
+    boardSize: number;
+    stones: BoardStone[];
+    toPlay: StoneColor;
+  } | null>(null);
   const [trialMoves, setTrialMoves] = useState<ClassroomTrialMove[]>([]);
   const [stoneMode, setStoneMode] = useState<'auto' | 'B' | 'W'>('auto');
   const [colorsInverted, setColorsInverted] = useState(false);
@@ -599,7 +605,16 @@ export function SgfReplayEditorModal({
   }, [stoneMode, trialMoves, baseBoard.toPlay]);
 
   const boardBranchMarkers = useMemo<BoardBranchMarker[]>(() => {
-    if (activeBranch || !currentMoment) return [];
+    if (activeBranch || customBranch) return [];
+    if (liveCheckResult && liveCheckResult.bestMoves.length > 0) {
+      return liveCheckResult.bestMoves.slice(0, 3).map((mv, idx) => ({
+        x: mv.x,
+        y: mv.y,
+        label: String.fromCharCode(65 + idx),
+        outcome: 'right' as const,
+      }));
+    }
+    if (!currentMoment) return [];
     const out: BoardBranchMarker[] = [];
     for (const b of currentBranches) {
       out.push({
@@ -610,7 +625,7 @@ export function SgfReplayEditorModal({
       });
     }
     return out;
-  }, [activeBranch, currentMoment, currentBranches]);
+  }, [activeBranch, customBranch, liveCheckResult, currentMoment, currentBranches]);
 
   const nextMovePass1Pv = useMemo(() => {
     if (!isProOrTeacher || activeBranch || customBranch || trialMoves.length > 0) {
@@ -664,12 +679,38 @@ export function SgfReplayEditorModal({
     return [...base, ...extra];
   }, [activeBranch, customBranch, parsedGame.moves, moveIndex, trialMoves]);
 
+  const enterLiveEditorBranch = useCallback(
+    (mv: { gtp: string; pv: string[] }, label: string) => {
+      const anchor = liveCheckAnchor ?? {
+        boardSize: baseBoard.boardSize,
+        stones: renderedBoard.stones,
+        toPlay: effectivePlayColor,
+      };
+      const pvMoves = parsePvToGameMoves(mv.pv, anchor.toPlay, anchor.boardSize);
+      if (pvMoves.length === 0) return;
+      setActiveBranch(null);
+      setTrialMoves([]);
+      setCustomBranch({
+        label: `即时验证 ${label}`,
+        gtp: mv.gtp,
+        boardSize: anchor.boardSize,
+        baseStones: anchor.stones,
+        baseToPlay: anchor.toPlay,
+        moves: pvMoves,
+        step: Math.min(1, pvMoves.length),
+      });
+      playStoneClick();
+    },
+    [liveCheckAnchor, baseBoard.boardSize, renderedBoard.stones, effectivePlayColor]
+  );
+
   const enterEditorPass1Branch = useCallback(() => {
     if (!nextMovePass1Pv) return;
     setActiveBranch(null);
     setTrialMoves([]);
     setCustomBranch({
       label: `一选 ${nextMovePass1Pv.gtp}`,
+      gtp: nextMovePass1Pv.gtp,
       boardSize: baseBoard.boardSize,
       baseStones: baseBoard.stones,
       baseToPlay: baseBoard.toPlay,
@@ -685,6 +726,7 @@ export function SgfReplayEditorModal({
       setActiveBranch(null);
       setCustomBranch(null);
       setLiveCheckResult(null);
+      setLiveCheckAnchor(null);
       setTrialMoves([]);
       setMoveIndex(clamped);
       if (syncRef) {
@@ -693,6 +735,42 @@ export function SgfReplayEditorModal({
     },
     [parsedGame.moves.length]
   );
+
+  // Keyboard ← / → stepping across mainline, key-moment branch, and AI live branch
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      const delta = e.key === 'ArrowRight' ? 1 : -1;
+      if (customBranch) {
+        setCustomBranch((b) =>
+          b
+            ? { ...b, step: Math.max(0, Math.min(b.moves.length, b.step + delta)) }
+            : null
+        );
+      } else if (activeBranch) {
+        setActiveBranch((b) =>
+          b
+            ? { ...b, step: Math.max(0, Math.min(b.moves.length, b.step + delta)) }
+            : null
+        );
+      } else {
+        stepMainLine(moveIndex + delta);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [customBranch, activeBranch, moveIndex, stepMainLine]);
 
   const selectMomentMove = useCallback(
     (moveNum: number) => {
@@ -706,6 +784,7 @@ export function SgfReplayEditorModal({
     (moment: GameKeyMoment, branch: MomentBranchOption) => {
       setCustomBranch(null);
       setLiveCheckResult(null);
+      setLiveCheckAnchor(null);
       setTrialMoves([]);
       setActiveBranch({
         moment,
@@ -722,6 +801,7 @@ export function SgfReplayEditorModal({
   const stepBranch = useCallback((nextStep: number) => {
     setTrialMoves([]);
     setLiveCheckResult(null);
+    setLiveCheckAnchor(null);
     setActiveBranch((prev) => {
       if (!prev) return null;
       const clamped = Math.max(0, Math.min(prev.moves.length, nextStep));
@@ -734,7 +814,19 @@ export function SgfReplayEditorModal({
       if (button === 'right') {
         setTrialMoves((prev) => prev.slice(0, -1));
         setLiveCheckResult(null);
+        setLiveCheckAnchor(null);
         return;
+      }
+      if (!activeBranch && !customBranch && liveCheckResult && liveCheckResult.bestMoves.length > 0) {
+        const liveIdx = liveCheckResult.bestMoves
+          .slice(0, 3)
+          .findIndex((mv) => mv.x === x && mv.y === y);
+        if (liveIdx >= 0) {
+          const mv = liveCheckResult.bestMoves[liveIdx];
+          const letter = String.fromCharCode(65 + liveIdx);
+          enterLiveEditorBranch(mv, `${letter} (${mv.gtp})`);
+          return;
+        }
       }
       if (!activeBranch && !customBranch && currentMoment) {
         const hit = currentBranches.find(
@@ -759,6 +851,7 @@ export function SgfReplayEditorModal({
         return;
       }
       setLiveCheckResult(null);
+      setLiveCheckAnchor(null);
       const placedCanonicalColor: StoneColor =
         colorsInverted && (stoneMode === 'B' || stoneMode === 'W')
           ? effectivePlayColor === 'B'
@@ -780,6 +873,8 @@ export function SgfReplayEditorModal({
     [
       activeBranch,
       customBranch,
+      liveCheckResult,
+      enterLiveEditorBranch,
       currentMoment,
       currentBranches,
       enterBranch,
@@ -1388,13 +1483,74 @@ export function SgfReplayEditorModal({
         >
           {/* COLUMN 1 (LEFT): Key Moment Variations Study Board */}
           <div className="flex min-h-0 flex-col justify-between gap-1.5 rounded-xl border border-stone-200 bg-white p-2.5">
-            {/* Compact Variation / Stepper Bar */}
-            <div className="shrink-0 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
+            {/* Viewport-Fitted BIG Square Board (NEVER clipped!) */}
+            <div className="flex min-h-0 flex-1 items-center justify-center">
+              <div className="mx-auto w-full max-w-[min(100%,calc(96vh-205px))]">
+                <AuthorGoBoard
+                  boardSize={baseBoard.boardSize}
+                  stones={
+                    colorsInverted
+                      ? renderedBoard.stones.map((s) => ({
+                          ...s,
+                          color: s.color === 'B' ? 'W' : 'B',
+                        }))
+                      : renderedBoard.stones
+                  }
+                  lastMove={renderedBoard.lastMove}
+                  moveNumbers={studyBoardMoveNumbers}
+                  cropBounds={activeCropBounds}
+                  branchMarkers={customBranch ? [] : boardBranchMarkers}
+                  ownershipMap={
+                    colorsInverted && editorOwnershipGrid
+                      ? editorOwnershipGrid.map((row) => row.map((v) => -v))
+                      : editorOwnershipGrid
+                  }
+                  bestHintPoint={
+                    showMoveHint &&
+                    !currentMoment &&
+                    !(liveCheckResult && liveCheckResult.bestMoves.length > 0)
+                      ? nextMovePass1Pv?.point ?? null
+                      : null
+                  }
+                  interactive
+                  activeTool="play"
+                  playColor={
+                    colorsInverted && stoneMode === 'auto'
+                      ? effectivePlayColor === 'B'
+                        ? 'W'
+                        : 'B'
+                      : effectivePlayColor
+                  }
+                  onPointAction={handlePointClick}
+                  ariaLabel={title}
+                />
+              </div>
+            </div>
+
+            {/* Compact Variation / Stepper Bar — directly BELOW the board! */}
+            <div
+              className={`shrink-0 rounded-lg border px-2.5 py-1.5 ${
+                customBranch
+                  ? 'border-sky-300 bg-sky-50/70'
+                  : activeBranch
+                    ? 'border-emerald-300 bg-emerald-50/70'
+                    : 'border-stone-200 bg-stone-50'
+              }`}
+            >
               {customBranch ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="rounded-full bg-sky-600 px-2 py-0.5 text-[11px] font-extrabold text-white">
                     ★ {customBranch.label}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomBranch((b) => (b ? { ...b, step: 0 } : null))
+                    }
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                  >
+                    |◀
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
@@ -1434,7 +1590,18 @@ export function SgfReplayEditorModal({
                   >
                     ▶
                   </button>
-                  <span className="font-mono text-[11px] font-semibold text-stone-600">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomBranch((b) =>
+                        b ? { ...b, step: b.moves.length } : null
+                      )
+                    }
+                    className="cursor-pointer rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold hover:bg-stone-100"
+                  >
+                    ▶|
+                  </button>
+                  <span className="font-mono text-[11px] font-semibold text-stone-700">
                     {customBranch.step}/{customBranch.moves.length}
                   </span>
                   <button
@@ -1597,50 +1764,8 @@ export function SgfReplayEditorModal({
               )}
             </div>
 
-            {/* Viewport-Fitted BIG Square Board (NEVER clipped!) */}
-            <div className="flex min-h-0 flex-1 items-center justify-center">
-              <div className="mx-auto w-full max-w-[min(100%,calc(96vh-195px))]">
-                <AuthorGoBoard
-                  boardSize={baseBoard.boardSize}
-                  stones={
-                    colorsInverted
-                      ? renderedBoard.stones.map((s) => ({
-                          ...s,
-                          color: s.color === 'B' ? 'W' : 'B',
-                        }))
-                      : renderedBoard.stones
-                  }
-                  lastMove={renderedBoard.lastMove}
-                  moveNumbers={studyBoardMoveNumbers}
-                  cropBounds={activeCropBounds}
-                  branchMarkers={customBranch ? [] : boardBranchMarkers}
-                  ownershipMap={
-                    colorsInverted && editorOwnershipGrid
-                      ? editorOwnershipGrid.map((row) => row.map((v) => -v))
-                      : editorOwnershipGrid
-                  }
-                  bestHintPoint={
-                    showMoveHint && !currentMoment
-                      ? nextMovePass1Pv?.point ?? null
-                      : null
-                  }
-                  interactive
-                  activeTool="play"
-                  playColor={
-                    colorsInverted && stoneMode === 'auto'
-                      ? effectivePlayColor === 'B'
-                        ? 'W'
-                        : 'B'
-                      : effectivePlayColor
-                  }
-                  onPointAction={handlePointClick}
-                  ariaLabel={title}
-                />
-              </div>
-            </div>
-
             {/* Compact MultiGo Free-Play Toolbar (●○ / ● / ○ / ⇄ / ↩ / ↺ / #手数) */}
-            <div className="shrink-0 pt-1">
+            <div className="shrink-0 pt-0.5">
               <MultiGoToolbar
                 compact
                 activeTool={stoneMode}
@@ -1655,11 +1780,13 @@ export function SgfReplayEditorModal({
                 onUndo={() => {
                   setTrialMoves((prev) => prev.slice(0, -1));
                   setLiveCheckResult(null);
+                  setLiveCheckAnchor(null);
                 }}
                 canReset={trialMoves.length > 0}
                 onReset={() => {
                   setTrialMoves([]);
                   setLiveCheckResult(null);
+                  setLiveCheckAnchor(null);
                 }}
                 resetTitle={ls.resetBoardBtn}
                 moveNumberMode={moveNumberMode}
@@ -1730,7 +1857,28 @@ export function SgfReplayEditorModal({
           {/* COLUMN 2 (CENTER, default ON): Original Real-Game Comparison Board */}
           {showRefBoard && (
             <div className="flex min-h-0 flex-col justify-between gap-1.5 rounded-xl border border-amber-200/80 bg-amber-50/30 p-2.5">
-              {/* Compact Reference Stepper Bar */}
+              {/* Matched-Size BIG Square Reference Board */}
+              <div className="flex min-h-0 flex-1 items-center justify-center">
+                <div className="mx-auto w-full max-w-[min(100%,calc(96vh-205px))]">
+                  <AuthorGoBoard
+                    boardSize={refBoard.boardSize}
+                    stones={
+                      colorsInverted
+                        ? refBoard.stones.map((s) => ({
+                            ...s,
+                            color: s.color === 'B' ? 'W' : 'B',
+                          }))
+                        : refBoard.stones
+                    }
+                    lastMove={refBoard.lastMove}
+                    moveNumbers={refBoardMoveNumbers}
+                    interactive={false}
+                    ariaLabel={`${title} Reference`}
+                  />
+                </div>
+              </div>
+
+              {/* Compact Reference Stepper Bar — directly BELOW reference board! */}
               <div className="flex shrink-0 flex-wrap items-center gap-1.5 rounded-lg border border-amber-200 bg-white px-2.5 py-1.5">
                 <span className="rounded bg-amber-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
                   📖 {ed.refBoardBadge}
@@ -1789,27 +1937,6 @@ export function SgfReplayEditorModal({
                 <span className="font-mono text-[11px] font-semibold text-amber-900">
                   #{refBoard.moveNum}/{parsedGame.moves.length}
                 </span>
-              </div>
-
-              {/* Matched-Size BIG Square Reference Board */}
-              <div className="flex min-h-0 flex-1 items-center justify-center">
-                <div className="mx-auto w-full max-w-[min(100%,calc(96vh-195px))]">
-                  <AuthorGoBoard
-                    boardSize={refBoard.boardSize}
-                    stones={
-                      colorsInverted
-                        ? refBoard.stones.map((s) => ({
-                            ...s,
-                            color: s.color === 'B' ? 'W' : 'B',
-                          }))
-                        : refBoard.stones
-                    }
-                    lastMove={refBoard.lastMove}
-                    moveNumbers={refBoardMoveNumbers}
-                    interactive={false}
-                    ariaLabel={`${title} Reference`}
-                  />
-                </div>
               </div>
 
               {/* Reference Board Context & Capture Action */}
@@ -1876,40 +2003,38 @@ export function SgfReplayEditorModal({
                   </div>
                 )}
                 {isProOrTeacher && (
-                  <LivePositionCheckBar
-                    boardSize={baseBoard.boardSize as BoardSize}
-                    stones={renderedBoard.stones}
-                    toPlay={effectivePlayColor}
-                    ruleset={parsedGame.ruleset}
-                    komi={parsedGame.komi}
-                    handicap={parsedGame.handicap}
-                    moves={editorCheckMoves}
-                    result={liveCheckResult}
-                    onResult={(res) => {
-                      setLiveCheckResult(res);
-                      if (res?.ownershipMap) setShowHeatmap(true);
-                    }}
-                    onPlayBranch={(mv) => {
-                      const pvMoves = parsePvToGameMoves(
-                        mv.pv,
-                        effectivePlayColor,
-                        baseBoard.boardSize
-                      );
-                      if (pvMoves.length === 0) return;
-                      setActiveBranch(null);
-                      setLiveCheckResult(null);
-                      setCustomBranch({
-                        label: `即时验证 ${mv.gtp}`,
-                        boardSize: baseBoard.boardSize,
-                        baseStones: renderedBoard.stones,
-                        baseToPlay: effectivePlayColor,
-                        moves: pvMoves,
-                        step: Math.min(1, pvMoves.length),
-                      });
-                      setTrialMoves([]);
-                      playStoneClick();
-                    }}
-                  />
+                  <>
+                    {(!moveBestPvs || moveBestPvs.length === 0) && moments.length > 0 && (
+                      <p className="rounded-lg border border-amber-200/70 bg-amber-50/50 px-2.5 py-1 text-[10px] text-amber-900">
+                        ℹ️ 旧版复盘暂不含全盘逐手一选，在原谱库点「重跑覆盖」后即可启用。
+                      </p>
+                    )}
+                    <LivePositionCheckBar
+                      boardSize={baseBoard.boardSize as BoardSize}
+                      stones={renderedBoard.stones}
+                      toPlay={effectivePlayColor}
+                      ruleset={parsedGame.ruleset}
+                      komi={parsedGame.komi}
+                      handicap={parsedGame.handicap}
+                      moves={editorCheckMoves}
+                      result={liveCheckResult}
+                      activeBranchGtp={customBranch?.gtp ?? null}
+                      onResult={(res) => {
+                        setLiveCheckResult(res);
+                        if (res) {
+                          setLiveCheckAnchor({
+                            boardSize: baseBoard.boardSize,
+                            stones: renderedBoard.stones,
+                            toPlay: effectivePlayColor,
+                          });
+                          if (res.ownershipMap) setShowHeatmap(true);
+                        } else {
+                          setLiveCheckAnchor(null);
+                        }
+                      }}
+                      onPlayBranch={(mv, label) => enterLiveEditorBranch(mv, label)}
+                    />
+                  </>
                 )}
               </div>
             )}
