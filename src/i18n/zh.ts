@@ -48,6 +48,7 @@ export const zh: TranslationDict = {
     home: '首页',
     goCourse: '围棋课程',
     curriculum: '课程大纲',
+    problemBank: '练习题库',
     author: '出题模式',
     admin: '管理后台',
     signOut: '退出登录',

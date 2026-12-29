@@ -163,7 +163,7 @@ export function QuickPoolTagModal({
     }
   };
 
-  const poolLink = `/curriculum?tab=pool&q=${encodeURIComponent(
+  const poolLink = `/problem-bank?tab=pool&q=${encodeURIComponent(
     sourceFileName || title
   )}`;
 

@@ -1321,7 +1321,7 @@ export function SgfReplayEditorModal({
     return Array.from(map.values());
   }, [showAllUnits, recommendedUnits, currentDraft?.curriculumUnitIds]);
 
-  const poolLink = `/curriculum?tab=pool&q=${encodeURIComponent(
+  const poolLink = `/problem-bank?tab=pool&q=${encodeURIComponent(
     sourceFileName || title
   )}`;
 

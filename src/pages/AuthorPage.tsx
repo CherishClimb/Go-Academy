@@ -241,7 +241,15 @@ function pointsFromAnswers(answers?: readonly PuzzleAnswer[]): BoardPoint[] {
   return pts;
 }
 
-export function AuthorPage() {
+export function AuthorPage({
+  embedded = false,
+  incomingDraft = null,
+  onIncomingDraftConsumed,
+}: {
+  embedded?: boolean;
+  incomingDraft?: AuthorDraftPuzzle | null;
+  onIncomingDraftConsumed?: () => void;
+} = {}) {
   const { profile, isConfigured } = useAuth();
   const { t, locale } = useI18n();
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
@@ -2512,13 +2520,37 @@ export function AuthorPage() {
     t.author.tagging.studio.objectivePresets.joseki,
   ];
 
+  // Accept puzzles sent from Problem Bank Tab 3 ("标注答案" -> "送入出题模式精修")
+  useEffect(() => {
+    if (!incomingDraft) return;
+    setDrafts((prev) => {
+      const existingIdx = prev.findIndex((d) => d.id === incomingDraft.id);
+      const nextList =
+        existingIdx >= 0
+          ? prev.map((d, idx) => (idx === existingIdx ? incomingDraft : d))
+          : [incomingDraft, ...prev];
+      const targetIdx = existingIdx >= 0 ? existingIdx : 0;
+      window.setTimeout(() => loadDraftIntoEditor(targetIdx, nextList), 0);
+      return nextList;
+    });
+    onIncomingDraftConsumed?.();
+  }, [incomingDraft, loadDraftIntoEditor, onIncomingDraftConsumed]);
+
   // Always show the live position (NEVER hide played moves when switching tools!)
   const leftDisplayedStones = playSnapshot.stones;
   const leftShowAnswerHints = playStep === 0 && authorChildBranchMarkers.length === 0;
   const leftActiveToPlay = playSnapshot.toPlay;
 
+  const WrapperTag = embedded ? 'div' : 'main';
+
   return (
-    <main className="mx-auto max-w-[1440px] space-y-3 px-3 py-4 sm:px-5">
+    <WrapperTag
+      className={
+        embedded
+          ? 'space-y-3'
+          : 'mx-auto max-w-[1440px] space-y-3 px-3 py-4 sm:px-5'
+      }
+    >
       {/* Compact Studio Top Bar */}
       <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-stone-200 bg-white px-4 py-3 shadow-xs">
         <div className="flex flex-wrap items-center gap-3">
@@ -4530,7 +4562,7 @@ export function AuthorPage() {
           )}
         </section>
       </div>
-    </main>
+    </WrapperTag>
   );
 }
 

@@ -48,6 +48,7 @@ export const de: TranslationDict = {
     home: 'Startseite',
     goCourse: 'Go-Kurs',
     curriculum: 'Lehrplan',
+    problemBank: 'Aufgabenbank',
     author: 'Autor',
     admin: 'Admin',
     signOut: 'Abmelden',

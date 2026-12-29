@@ -46,6 +46,7 @@ export const en = {
     home: 'Home',
     goCourse: 'Go Course',
     curriculum: 'Curriculum',
+    problemBank: 'Problem Bank',
     author: 'Author',
     admin: 'Admin',
     signOut: 'Sign out',

@@ -53,6 +53,7 @@ export async function checkPositionWhatIf(params: {
   handicap?: number;
   moves?: readonly GameMove[];
   mode: 'cpu' | 'gpu';
+  maxVisits?: number;
   signal?: AbortSignal;
 }): Promise<LivePositionCheckResult> {
   const isGpu = params.mode === 'gpu';
@@ -105,7 +106,8 @@ export async function checkPositionWhatIf(params: {
         komi: params.komi ?? 7.5,
         handicap: params.handicap ?? 0,
         moves: serializedMoves,
-        maxVisits: isGpu ? 180 : 36,
+        maxVisits:
+          params.maxVisits ?? (isGpu ? 180 : 36),
       }),
     });
 

@@ -151,18 +151,29 @@ function isDefaultTopic(tag: string): tag is DefaultPuzzleTopic {
 export function CurriculumPage() {
   const { profile } = useAuth();
   const { t } = useI18n();
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const isStaff = profile?.role === 'teacher' || profile?.role === 'admin';
   const isAdmin = profile?.role === 'admin';
 
+  // Redirect legacy /curriculum?tab=pool links cleanly to the unified Problem Bank
+  useEffect(() => {
+    if (searchParams.get('tab') === 'pool') {
+      const next = new URLSearchParams();
+      next.set('tab', 'pool');
+      const q = searchParams.get('q');
+      if (q) next.set('q', q);
+      navigate(`/problem-bank?${next.toString()}`, { replace: true });
+    }
+  }, [searchParams, navigate]);
+
   const [activeTab, setActiveTab] = useState<MainTab>(() => {
     const param = searchParams.get('tab');
-    if (param === 'pool' || param === 'studies' || param === 'matrix') {
+    if (param === 'studies' || param === 'matrix') {
       return param;
     }
     return 'lectures';
   });
-  const [poolInitialLevel, setPoolInitialLevel] = useState<'all' | PuzzleLevel>('all');
   const [focusLectureId, setFocusLectureId] = useState<string | null>(null);
 
   // Shared lectures & classes lists (loaded on demand — Spark free-tier safe)
@@ -229,39 +240,26 @@ export function CurriculumPage() {
           </button>
 
           {isStaff && (
-            <>
-              <button
-                type="button"
-                onClick={() => setActiveTab('pool')}
-                className={`cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition ${
-                  activeTab === 'pool'
-                    ? 'bg-stone-900 text-white'
-                    : 'text-stone-700 hover:bg-stone-100'
-                }`}
-              >
-                {t.curriculum.tabs.pool}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('studies')}
-                className={`cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition ${
-                  activeTab === 'studies'
-                    ? 'bg-indigo-700 text-white'
-                    : 'text-stone-700 hover:bg-stone-100'
-                }`}
-              >
-                {t.curriculum.tabs.studies}
-              </button>
-            </>
+            <button
+              type="button"
+              onClick={() => setActiveTab('studies')}
+              className={`cursor-pointer rounded-lg px-4 py-2 text-sm font-semibold transition ${
+                activeTab === 'studies'
+                  ? 'bg-indigo-700 text-white'
+                  : 'text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              {t.curriculum.tabs.studies}
+            </button>
           )}
         </div>
 
         {isStaff && (
           <Link
-            to="/author"
+            to="/problem-bank?tab=pool"
             className="rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-700"
           >
-            {t.curriculum.openAuthor}
+            {t.nav.problemBank} →
           </Link>
         )}
       </section>
@@ -279,21 +277,9 @@ export function CurriculumPage() {
           onClearFocusLecture={() => setFocusLectureId(null)}
           onRefresh={() => void loadLecturesList()}
           onJumpToPool={(initialLevel?: PuzzleLevel) => {
-            setPoolInitialLevel(initialLevel ?? 'all');
-            setActiveTab('pool');
+            const q = initialLevel ? `&level=${encodeURIComponent(initialLevel)}` : '';
+            navigate(`/problem-bank?tab=pool${q}`);
           }}
-        />
-      )}
-
-      {activeTab === 'pool' && isStaff && (
-        <ProblemPoolView
-          kind="puzzle"
-          uid={profile?.uid ?? ''}
-          lectures={lectures}
-          classes={classes}
-          initialLevelFilter={poolInitialLevel}
-          initialSearch={searchParams.get('q') ?? ''}
-          onRefreshLectures={() => void loadLecturesList()}
         />
       )}
 
@@ -2495,7 +2481,7 @@ function LecturePlayer({
 /* ============================================================================
  * TAB 2: PROBLEM POOL (Spark-safe on-demand query + 1-click Add to Lecture)
  * ========================================================================== */
-function ProblemPoolView({
+export function ProblemPoolView({
   kind,
   uid,
   lectures,

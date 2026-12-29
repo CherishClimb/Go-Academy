@@ -68,8 +68,8 @@ export function Navbar() {
                   <NavLink to="/curriculum" className={navLinkClass}>
                     {t.nav.curriculum}
                   </NavLink>
-                  <NavLink to="/author" className={navLinkClass}>
-                    {t.nav.author}
+                  <NavLink to="/problem-bank" className={navLinkClass}>
+                    {t.nav.problemBank}
                   </NavLink>
                   <NavLink to="/sgf-library" className={navLinkClass}>
                     {t.sgfLibrary.navLabel}

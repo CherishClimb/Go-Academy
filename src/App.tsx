@@ -143,8 +143,10 @@ const LivePickPage = lazyWithRetry(() =>
 const CurriculumPage = lazyWithRetry(() =>
   import('./pages/CurriculumPage').then((m) => ({ default: m.CurriculumPage }))
 );
-const AuthorPage = lazyWithRetry(() =>
-  import('./pages/AuthorPage').then((m) => ({ default: m.AuthorPage }))
+const ProblemBankPage = lazyWithRetry(() =>
+  import('./pages/ProblemBankPage').then((m) => ({
+    default: m.ProblemBankPage,
+  }))
 );
 const StudentSgfLibraryPage = lazyWithRetry(() =>
   import('./pages/StudentSgfLibraryPage').then((m) => ({
@@ -203,7 +205,11 @@ export function App() {
                     <Route path="/academy/class/:classId/review" element={<ClassReviewPage />} />
                     <Route path="/class/:classId/review" element={<ClassReviewPage />} />
                     <Route path="/curriculum" element={<CurriculumPage />} />
-                    <Route path="/author" element={<AuthorPage />} />
+                    <Route path="/problem-bank" element={<ProblemBankPage />} />
+                    <Route
+                      path="/author"
+                      element={<Navigate to="/problem-bank?tab=author" replace />}
+                    />
                     <Route path="/sgf-library" element={<StudentSgfLibraryPage />} />
                   </Route>
 

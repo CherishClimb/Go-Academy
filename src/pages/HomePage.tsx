@@ -1002,7 +1002,7 @@ export function HomePage() {
                     </p>
                     {isStaff && (
                       <Link
-                        to="/curriculum?tab=pool"
+                        to="/problem-bank?tab=pool"
                         className="mt-4 inline-block rounded-xl bg-stone-900 px-4 py-2 text-xs font-bold text-white hover:bg-stone-800"
                       >
                         {t.home.dailyPuzzle.emptyTeacherBtn}

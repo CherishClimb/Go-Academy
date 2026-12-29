@@ -1085,10 +1085,10 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
                 {t.academy.dashboard.curriculumBtn}
               </Link>
               <Link
-                to="/author"
+                to="/problem-bank"
                 className="rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-stone-800"
               >
-                {t.academy.dashboard.authorBtn}
+                {t.nav.problemBank}
               </Link>
             </>
           )}
