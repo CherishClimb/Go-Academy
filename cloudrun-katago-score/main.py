@@ -15,8 +15,6 @@ from typing import Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-import firebase_admin
-from firebase_admin import auth as fb_auth, firestore
 from pydantic import BaseModel, Field
 
 from scorer import PersistentKataGoScorer
@@ -24,11 +22,19 @@ from scorer import PersistentKataGoScorer
 _db = None
 
 
-def get_db():
-    global _db
+def _ensure_firebase():
+    import firebase_admin
+
     if not firebase_admin._apps:
         firebase_admin.initialize_app()
+
+
+def get_db():
+    global _db
+    _ensure_firebase()
     if _db is None:
+        from firebase_admin import firestore
+
         _db = firestore.client()
     return _db
 
@@ -68,8 +74,9 @@ def verify_academy_caller(
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Missing Firebase ID token.")
     token = authorization.split(" ", 1)[1].strip()
-    if not firebase_admin._apps:
-        firebase_admin.initialize_app()
+    _ensure_firebase()
+    from firebase_admin import auth as fb_auth
+
     try:
         decoded = fb_auth.verify_id_token(token)
     except Exception as exc:

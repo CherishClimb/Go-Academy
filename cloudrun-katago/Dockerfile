@@ -29,8 +29,8 @@ COPY requirements.txt /app/requirements.txt
 RUN pip3 install --no-cache-dir -r /app/requirements.txt
 
 COPY analysis.cfg sgf_core.py analyzer.py main.py /app/
-RUN python3 -c "import main; print('main imported ok')"
+RUN python3 -c "import main, uvicorn; print('main & uvicorn imported ok')"
 
 EXPOSE 8080
 
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080} --workers 1"]
+CMD ["sh", "-c", "echo \"[boot] starting katago-review-gpu on port ${PORT:-8080}\" && exec python3 -u -m uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080} --loop asyncio"]

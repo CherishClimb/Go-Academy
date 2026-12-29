@@ -30,8 +30,8 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY score.cfg scorer.py main.py /app/
-RUN python -c "import main; print('main imported ok')"
+RUN python -c "import main, uvicorn; print('main & uvicorn imported ok')"
 
 EXPOSE 8080
 
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080} --workers 1"]
+CMD ["sh", "-c", "echo \"[boot] starting katago-score-cpu on port ${PORT:-8080}\" && exec python -u -m uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080} --loop asyncio"]

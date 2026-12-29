@@ -15,6 +15,7 @@ gcloud run deploy "${SERVICE_NAME}" \
   --source . \
   --region "${REGION}" \
   --platform managed \
+  --execution-environment gen2 \
   --allow-unauthenticated \
   --cpu 2 \
   --memory 1Gi \
