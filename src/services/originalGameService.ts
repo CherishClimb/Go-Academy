@@ -4,12 +4,15 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
+  query,
   serverTimestamp,
   updateDoc,
+  where,
   writeBatch,
   type Timestamp,
 } from 'firebase/firestore';
-import { db } from '../config/firebase';
+import { auth, db } from '../config/firebase';
 import { parseSgf } from '../lib/sgf';
 
 export type OriginalGameCategory = 'student' | 'pro' | 'teacher';
@@ -37,6 +40,21 @@ export interface OriginalGameDoc extends OriginalGameEntry {
 }
 
 const memoryCache = new Map<string, OriginalGameDoc | null>();
+let cacheOwnerUid: string | null = null;
+
+/** Clears staff-populated SGF memory cache on sign-out / user switch (Codex M6). */
+export function clearOriginalGameCache(): void {
+  memoryCache.clear();
+  cacheOwnerUid = null;
+}
+
+function ensureCacheBelongsToCurrentUser(): void {
+  const currentUid = auth?.currentUser?.uid ?? null;
+  if (currentUid !== cacheOwnerUid) {
+    memoryCache.clear();
+    cacheOwnerUid = currentUid;
+  }
+}
 
 function requireDb() {
   if (!db) {
@@ -195,7 +213,7 @@ export function extractSgfMetadata(
   }
 
   return {
-    gameKey: toOriginalGameKey(fileName),
+    gameKey: toOriginalGameKey(fileName, sgf),
     fileName,
     sgf: sgf.trim(),
     category,
@@ -381,11 +399,17 @@ export async function saveOriginalGamesBatch(
     const batch = writeBatch(firestore);
     const committedCacheEntries: Array<[string, OriginalGameDoc]> = [];
     for (const entry of chunk) {
+      const legacyKey = toOriginalGameKey(entry.fileName);
+      const hashedKey = toOriginalGameKey(entry.fileName, entry.sgf);
+      // Avoid legacy basename collisions when distinct SGF content shares a filename (Codex M4)
       const key =
-        entry.gameKey || toOriginalGameKey(entry.fileName, entry.sgf);
+        entry.gameKey && entry.gameKey !== legacyKey
+          ? entry.gameKey
+          : hashedKey;
       const category = normalizeCategory(entry.category);
       const payload: Record<string, unknown> = {
         gameKey: key,
+        legacyKey,
         fileName: entry.fileName,
         sgf: entry.sgf,
         category,
@@ -416,6 +440,7 @@ export async function saveOriginalGamesBatch(
     }
     await batch.commit();
     // Only populate in-memory cache AFTER Firestore commit succeeds (Codex P1-14)
+    ensureCacheBelongsToCurrentUser();
     for (const [k, v] of committedCacheEntries) {
       memoryCache.set(k, v);
     }
@@ -430,22 +455,39 @@ export async function saveOriginalGamesBatch(
 export async function fetchOriginalGame(
   sourceGame: string
 ): Promise<OriginalGameDoc | null> {
+  ensureCacheBelongsToCurrentUser();
   const key = toOriginalGameKey(sourceGame);
   if (memoryCache.has(key)) {
     return memoryCache.get(key) ?? null;
   }
   const firestore = requireDb();
   const snap = await getDoc(doc(firestore, 'originalGames', key));
-  if (!snap.exists()) {
+  if (snap.exists()) {
+    const result = mapOriginalGameDoc(
+      snap.id,
+      snap.data() as Record<string, unknown>,
+      sourceGame
+    );
+    memoryCache.set(key, result);
+    memoryCache.set(result.gameKey, result);
+    return result;
+  }
+  // Fallback lookup for content-hashed imports that share the same legacy basename (Codex M4)
+  const fallbackSnap = await getDocs(
+    query(collection(firestore, 'originalGames'), where('legacyKey', '==', key), limit(1))
+  );
+  if (fallbackSnap.empty) {
     memoryCache.set(key, null);
     return null;
   }
+  const d = fallbackSnap.docs[0];
   const result = mapOriginalGameDoc(
-    snap.id,
-    snap.data() as Record<string, unknown>,
+    d.id,
+    d.data() as Record<string, unknown>,
     sourceGame
   );
   memoryCache.set(key, result);
+  memoryCache.set(result.gameKey, result);
   return result;
 }
 
@@ -455,6 +497,7 @@ export async function fetchOriginalGame(
 export async function fetchOriginalGameByKey(
   gameKey: string
 ): Promise<OriginalGameDoc | null> {
+  ensureCacheBelongsToCurrentUser();
   const key = gameKey.trim();
   if (!key) return null;
   if (memoryCache.has(key)) {
@@ -478,6 +521,7 @@ export async function fetchOriginalGameByKey(
  * Spark-safe on-demand list of all original games in the academy library (teachers & admins only).
  */
 export async function listOriginalGames(): Promise<OriginalGameDoc[]> {
+  ensureCacheBelongsToCurrentUser();
   const firestore = requireDb();
   const snap = await getDocs(collection(firestore, 'originalGames'));
   const list: OriginalGameDoc[] = [];

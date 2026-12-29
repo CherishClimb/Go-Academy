@@ -34,8 +34,31 @@ export interface RankMatchedPair {
 }
 
 /**
- * Pairs students by closest rank strength (stronger takes White, weaker takes Black)
- * instead of random shuffling that pits 30k beginners against 1d players (Claude P1-5).
+ * Computes pedagogically calibrated handicap stones for a rank gap & board size:
+ * - 9×9: 1 stone per 3 ranks (max 4, requires >= 6 rank gap for 2 stones)
+ * - 13×13: 1 stone per 2 ranks (max 6, requires >= 4 rank gap for 2 stones)
+ * - 19×19: 1 stone per 1 rank (max 9, requires >= 2 rank gap for 2 stones)
+ */
+export function suggestedHandicapForGap(
+  rankGap: number,
+  boardSize: BoardSize
+): number {
+  const gap = Math.max(0, Math.floor(rankGap));
+  if (boardSize === 9) {
+    const stones = Math.floor(gap / 3);
+    return stones >= 2 ? Math.min(4, stones) : 0;
+  }
+  if (boardSize === 13) {
+    const stones = Math.floor(gap / 2);
+    return stones >= 2 ? Math.min(6, stones) : 0;
+  }
+  return gap >= 2 ? Math.min(9, gap) : 0;
+}
+
+/**
+ * Pairs students by closest rank strength (stronger takes White, weaker takes Black).
+ * For odd rosters, selects the bye student whose omission minimizes the sum of squared rank gaps
+ * across all remaining pairs so we never create an extreme mismatch just to drop the strongest student (Codex N1).
  */
 export function pairStudentsByRank(
   students: readonly UserProfile[],
@@ -50,25 +73,52 @@ export function pairStudentsByRank(
     return a.displayName.localeCompare(b.displayName);
   });
 
-  const maxHandicap = boardSize === 9 ? 5 : 9;
+  if (sorted.length < 2) {
+    return { pairs: [], byeStudent: sorted[0] ?? null };
+  }
+
+  let byeIndex = -1;
+  if (sorted.length % 2 === 1) {
+    let bestCost = Number.POSITIVE_INFINITY;
+    for (let skip = 0; skip < sorted.length; skip += 1) {
+      let cost = 0;
+      let prevVal: number | null = null;
+      for (let i = 0; i < sorted.length; i += 1) {
+        if (i === skip) continue;
+        const v = parseGoRankValue(sorted[i].rank);
+        if (prevVal === null) {
+          prevVal = v;
+        } else {
+          const g = v - prevVal;
+          cost += g * g;
+          prevVal = null;
+        }
+      }
+      if (cost < bestCost) {
+        bestCost = cost;
+        byeIndex = skip;
+      }
+    }
+  }
+
+  const byeStudent = byeIndex >= 0 ? sorted[byeIndex] : null;
+  const active =
+    byeIndex >= 0 ? sorted.filter((_, idx) => idx !== byeIndex) : sorted;
+
   const pairs: RankMatchedPair[] = [];
-  for (let i = 0; i + 1 < sorted.length; i += 2) {
-    const weaker = sorted[i];
-    const stronger = sorted[i + 1];
+  for (let i = 0; i + 1 < active.length; i += 2) {
+    const weaker = active[i];
+    const stronger = active[i + 1];
     const gap = Math.max(
       0,
       parseGoRankValue(stronger.rank) - parseGoRankValue(weaker.rank)
     );
-    const suggestedHandicap =
-      gap >= 2 ? Math.min(maxHandicap, gap) : 0;
     pairs.push({
       black: weaker,
       white: stronger,
       rankGap: gap,
-      suggestedHandicap,
+      suggestedHandicap: suggestedHandicapForGap(gap, boardSize),
     });
   }
-  const byeStudent =
-    sorted.length % 2 === 1 ? sorted[sorted.length - 1] : null;
   return { pairs, byeStudent };
 }

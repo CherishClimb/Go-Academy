@@ -212,7 +212,11 @@ export function CleanClassWorkbook({
   }, [lectureFilter, vaultMistakePuzzles, assignedLectures, assignedPuzzles, puzzleById]);
 
   const activeList = tab === 'review' ? dueReviewPuzzles : lectureFilteredPuzzles;
-  const currentPoolPuzzle = activeList[puzzleIndex] ?? null;
+  // Pin the just-solved mistake puzzle so Firestore shrinking vaultPuzzleIds never yanks the board away before the child reads "Super!" (Claude 3b)
+  const [pinnedSolvedPuzzle, setPinnedSolvedPuzzle] =
+    useState<PoolPuzzleDoc | null>(null);
+  const currentPoolPuzzle =
+    pinnedSolvedPuzzle ?? activeList[puzzleIndex] ?? null;
 
   const currentWarmupPuzzle = useMemo(
     () => (currentPoolPuzzle ? fromAcademyPuzzle(currentPoolPuzzle) : null),
@@ -239,16 +243,30 @@ export function CleanClassWorkbook({
   }, []);
 
   useEffect(() => {
+    setPinnedSolvedPuzzle(null);
     setPuzzleIndex(0);
   }, [tab, lectureFilter]);
 
+  const activePuzzleId = currentPoolPuzzle?.id ?? null;
+  const lastResetIdRef = useRef<string | null>(null);
   useEffect(() => {
+    if (pinnedSolvedPuzzle) return;
     if (puzzleIndex >= activeList.length && activeList.length > 0) {
       setPuzzleIndex(0);
       return;
     }
-    resetPuzzlePlay(currentPoolPuzzle);
-  }, [currentPoolPuzzle, activeList.length, puzzleIndex, resetPuzzlePlay]);
+    if (lastResetIdRef.current !== activePuzzleId) {
+      lastResetIdRef.current = activePuzzleId;
+      resetPuzzlePlay(currentPoolPuzzle);
+    }
+  }, [
+    pinnedSolvedPuzzle,
+    activePuzzleId,
+    currentPoolPuzzle,
+    activeList.length,
+    puzzleIndex,
+    resetPuzzlePlay,
+  ]);
 
   // Compute rendered board: either Solution Tree inspection OR live solving play
   const boardRender = useMemo(() => {
@@ -332,7 +350,7 @@ export function CleanClassWorkbook({
           puzzleId: currentPoolPuzzle.id,
           solvedClean: false,
           fromVault: progress.vaultPuzzleIds.includes(currentPoolPuzzle.id),
-        });
+        }).catch(() => {});
       }
       // Show WHY a wrong move fails by auto-playing the opponent's refutation reply (Claude P0-2)!
       if (refutationReply) {
@@ -376,17 +394,30 @@ export function CleanClassWorkbook({
     if (!reply) {
       setPlayState('solved');
       playCorrectChime();
+      const wasInVault = progress.vaultPuzzleIds.includes(currentPoolPuzzle.id);
       const isClean = !hadMistake && !taintedPuzzleIdsRef.current.has(currentPoolPuzzle.id);
+      if (lectureFilter === 'mistakes' && wasInVault && isClean) {
+        setPinnedSolvedPuzzle(currentPoolPuzzle);
+      }
+      const sameVisitHint =
+        wasInVault && !isClean
+          ? locale === 'de'
+            ? 'Richtig! Morgen zählt es.'
+            : locale === 'zh'
+              ? '答对了！先记住这一手，明天一次做对就算攻克。'
+              : 'Correct! Remember it for tomorrow to clear it.'
+          : null;
       setFeedback(
-        matched.comment ? sanitizeStudentText(matched.comment, locale) : cw.solvedCleanMsg
+        sameVisitHint ??
+          (matched.comment ? sanitizeStudentText(matched.comment, locale) : cw.solvedCleanMsg)
       );
       if (!isTeacherView) {
         void recordWorkbookPuzzleOutcome({
           uid: profile.uid,
           puzzleId: currentPoolPuzzle.id,
           solvedClean: isClean,
-          fromVault: progress.vaultPuzzleIds.includes(currentPoolPuzzle.id),
-        });
+          fromVault: wasInVault,
+        }).catch(() => {});
       }
       return;
     }
@@ -407,17 +438,30 @@ export function CleanClassWorkbook({
       if (reply.children.length === 0) {
         setPlayState('solved');
         playCorrectChime();
+        const wasInVault = progress.vaultPuzzleIds.includes(currentPoolPuzzle.id);
         const isClean = !hadMistake && !taintedPuzzleIdsRef.current.has(currentPoolPuzzle.id);
+        if (lectureFilter === 'mistakes' && wasInVault && isClean) {
+          setPinnedSolvedPuzzle(currentPoolPuzzle);
+        }
+        const sameVisitHint =
+          wasInVault && !isClean
+            ? locale === 'de'
+              ? 'Richtig! Morgen zählt es.'
+              : locale === 'zh'
+                ? '答对了！先记住这一手，明天一次做对就算攻克。'
+                : 'Correct! Remember it for tomorrow to clear it.'
+            : null;
         setFeedback(
-          reply.comment ? sanitizeStudentText(reply.comment, locale) : cw.solvedCleanMsg
+          sameVisitHint ??
+            (reply.comment ? sanitizeStudentText(reply.comment, locale) : cw.solvedCleanMsg)
         );
         if (!isTeacherView) {
           void recordWorkbookPuzzleOutcome({
             uid: profile.uid,
             puzzleId: currentPoolPuzzle.id,
             solvedClean: isClean,
-            fromVault: progress.vaultPuzzleIds.includes(currentPoolPuzzle.id),
-          });
+            fromVault: wasInVault,
+          }).catch(() => {});
         }
       } else {
         setBranchCursor(reply.children);
@@ -507,8 +551,8 @@ export function CleanClassWorkbook({
               {locale === 'zh'
                 ? '课后作业：班级对弈 + IGS 刷题'
                 : locale === 'de'
-                  ? 'Hausaufgaben: Klassen-Partien + Internet Go School (IGS)'
-                  : 'Homework: Class Games + Internet Go School (IGS)'}
+                  ? 'Hausaufgaben: Partien und Internet Go School'
+                  : 'Homework: Games & Internet Go School'}
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-stone-600">
               {classDoc.igsHomeworkNote.trim() || cw.igsDefaultSubtitle}
@@ -620,17 +664,19 @@ export function CleanClassWorkbook({
                     : `Class Mistakes (${vaultMistakePuzzles.length})`}
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setLectureFilter('all')}
-              className={`cursor-pointer rounded-full px-3 py-1 text-xs font-bold transition ${
-                lectureFilter === 'all'
-                  ? 'bg-stone-900 text-white'
-                  : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
-              }`}
-            >
-              {cw.allAssignedLectures} ({assignedPuzzles.length})
-            </button>
+            {assignedLectures.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setLectureFilter('all')}
+                className={`cursor-pointer rounded-full px-3 py-1 text-xs font-bold transition ${
+                  lectureFilter === 'all'
+                    ? 'bg-stone-900 text-white'
+                    : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+                }`}
+              >
+                {cw.allAssignedLectures} ({assignedPuzzles.length})
+              </button>
+            )}
             {assignedLectures.map((l) => (
               <button
                 key={l.id}
@@ -652,10 +698,10 @@ export function CleanClassWorkbook({
             <p className="font-bold text-amber-950">
               📝{' '}
               {locale === 'zh'
-                ? '课堂要点与教案总结'
+                ? '课堂要点'
                 : locale === 'de'
                   ? 'Merksätze der Stunde'
-                  : 'Lesson Summary & Key Takeaways'}{' '}
+                  : 'Lesson Key Takeaways'}{' '}
               · {selectedLessonDoc.title}
             </p>
             <p className="mt-1 whitespace-pre-line leading-relaxed">
@@ -671,15 +717,35 @@ export function CleanClassWorkbook({
           {t.common.loading}
         </div>
       ) : !currentPoolPuzzle ? (
-        <div className="rounded-2xl border border-dashed border-stone-300 bg-white px-6 py-14 text-center shadow-xs">
-          <p className="text-2xl">📘</p>
-          <p className="mt-2 text-base font-bold text-stone-900">
-            {cw.emptyWorkbook}
-          </p>
-          <p className="mt-1 text-xs text-stone-500">
-            {cw.emptyWorkbookHint}
-          </p>
-        </div>
+        lectureFilter === 'mistakes' ? (
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-6 py-12 text-center shadow-xs">
+            <p className="text-3xl">🎉</p>
+            <p className="mt-2 text-base font-extrabold text-emerald-950">
+              {locale === 'de'
+                ? 'Alle Fehler geschafft!'
+                : locale === 'zh'
+                  ? '全部课堂错题都攻克啦！'
+                  : 'All class mistakes cleared!'}
+            </p>
+            <p className="mt-1 text-xs text-emerald-800">
+              {locale === 'de'
+                ? 'Stark gemacht! Du kannst jetzt entspannt weiterüben.'
+                : locale === 'zh'
+                  ? '太棒了！你也可以切换到课堂要点继续复习。'
+                  : 'Great work! Feel free to review your lesson notes anytime.'}
+            </p>
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-dashed border-stone-300 bg-white px-6 py-14 text-center shadow-xs">
+            <p className="text-2xl">📘</p>
+            <p className="mt-2 text-base font-bold text-stone-900">
+              {cw.emptyWorkbook}
+            </p>
+            <p className="mt-1 text-xs text-stone-500">
+              {cw.emptyWorkbookHint}
+            </p>
+          </div>
+        )
       ) : (
         /* Ultra-Clean Focused Puzzle Board + Clean Solution/Variation Toggle */
         <div className="mx-auto max-w-3xl space-y-4 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs sm:p-5">
@@ -688,9 +754,10 @@ export function CleanClassWorkbook({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-xs font-bold text-stone-700">
-                  {puzzleIndex + 1} / {activeList.length}
+                  {Math.min(puzzleIndex + 1, Math.max(1, activeList.length))} /{' '}
+                  {Math.max(1, activeList.length)}
                 </span>
-                {currentPoolPuzzle.sourceCategory && (
+                {isTeacherView && currentPoolPuzzle.sourceCategory && (
                   <span
                     className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
                       currentPoolPuzzle.sourceCategory === 'teacher'
@@ -731,31 +798,15 @@ export function CleanClassWorkbook({
             </div>
 
             <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setZoomLocal((z) => !z)}
-                className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-semibold text-stone-600 hover:bg-stone-50"
-              >
-                {zoomLocal ? cw.fullBoardBtn : cw.localZoomBtn}
-              </button>
-              <button
-                type="button"
-                disabled={puzzleIndex <= 0}
-                onClick={() => setPuzzleIndex((i) => Math.max(0, i - 1))}
-                className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-              >
-                ◀
-              </button>
-              <button
-                type="button"
-                disabled={puzzleIndex >= activeList.length - 1}
-                onClick={() =>
-                  setPuzzleIndex((i) => Math.min(activeList.length - 1, i + 1))
-                }
-                className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-              >
-                ▶
-              </button>
+              {currentPoolPuzzle.boardSize > 9 && (
+                <button
+                  type="button"
+                  onClick={() => setZoomLocal((z) => !z)}
+                  className="cursor-pointer rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-semibold text-stone-600 hover:bg-stone-50"
+                >
+                  {zoomLocal ? cw.fullBoardBtn : cw.localZoomBtn}
+                </button>
+              )}
             </div>
           </div>
 
@@ -822,15 +873,42 @@ export function CleanClassWorkbook({
               )}
             </div>
 
-            {puzzleIndex < activeList.length - 1 && (
-              <button
-                type="button"
-                onClick={() => setPuzzleIndex((i) => i + 1)}
-                className="rounded-lg bg-stone-900 px-4 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
-              >
-                {cw.nextPuzzleBtn} →
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {!pinnedSolvedPuzzle && puzzleIndex > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setPuzzleIndex((i) => Math.max(0, i - 1))}
+                  className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-700 hover:bg-stone-50"
+                >
+                  ←
+                </button>
+              )}
+              {(pinnedSolvedPuzzle || puzzleIndex < activeList.length - 1) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (pinnedSolvedPuzzle) {
+                      setPinnedSolvedPuzzle(null);
+                      lastResetIdRef.current = null;
+                      setPuzzleIndex((i) =>
+                        activeList.length > 0
+                          ? Math.min(i, activeList.length - 1)
+                          : 0
+                      );
+                    } else {
+                      setPuzzleIndex((i) => i + 1);
+                    }
+                  }}
+                  className={`cursor-pointer rounded-lg px-4 py-1.5 text-xs font-bold text-white transition ${
+                    playState === 'solved'
+                      ? 'bg-emerald-600 shadow-sm ring-2 ring-emerald-300 hover:bg-emerald-700'
+                      : 'bg-stone-900 hover:bg-stone-800'
+                  }`}
+                >
+                  {cw.nextPuzzleBtn} →
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Clean Solution & Variation Tree Panel (ONLY shown when toggled on) */}
@@ -838,12 +916,12 @@ export function CleanClassWorkbook({
             <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50/70 p-3">
               {currentPoolPuzzle.explanation && (
                 <p className="text-xs text-stone-700">
-                  {currentPoolPuzzle.explanation}
+                  {sanitizeStudentText(currentPoolPuzzle.explanation, locale)}
                 </p>
               )}
               {activeSolutionNode?.comment && (
                 <p className="rounded-lg bg-white px-3 py-1.5 text-xs text-stone-700">
-                  {activeSolutionNode.comment}
+                  {sanitizeStudentText(activeSolutionNode.comment, locale)}
                 </p>
               )}
               <VariationTreeGraph

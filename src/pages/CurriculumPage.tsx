@@ -1420,7 +1420,7 @@ function LecturePlayer({
         } else {
           const parsed = parseSgf(text);
           const baseEntry: OriginalGameEntry = {
-            gameKey: toOriginalGameKey(file.name),
+            gameKey: toOriginalGameKey(file.name, text),
             fileName: file.name,
             sgf: text,
             boardSize: parsed.metadata.boardSize,

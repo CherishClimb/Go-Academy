@@ -2296,7 +2296,7 @@ export function AuthorPage() {
             mainLine: extractMainLine(parsed),
           });
           toSyncCloud.push({
-            gameKey: toOriginalGameKey(file.name),
+            gameKey: toOriginalGameKey(file.name, text),
             fileName: file.name,
             sgf: text,
             category: batchCategory,

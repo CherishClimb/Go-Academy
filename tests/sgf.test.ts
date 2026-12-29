@@ -54,6 +54,30 @@ test('exports a finished game with pass entries, ruleset, and names', () => {
   assert.equal(parsed.metadata.result, 'Finished (mutual pass)');
 });
 
+test('exports and reimports a game resumed after two consecutive passes (Codex M1)', () => {
+  const sgf = exportGameToSgf({
+    boardSize: 9,
+    handicap: 0,
+    komi: 6.5,
+    ruleset: 'chinese',
+    blackName: 'Fox',
+    whiteName: 'Bear',
+    result: 'B+R',
+    moves: [
+      { type: 'pass', color: 'B' },
+      { type: 'pass', color: 'W' },
+      { type: 'play', color: 'B', x: 0, y: 0 },
+    ],
+  });
+  assert.match(sgf, /;B\[\];W\[\];B\[aa\]/);
+  const parsed = parseSgf(sgf);
+  const pos = getNodePosition(parsed.tree, 'sgf3', {
+    allowResumeAfterPasses: true,
+  });
+  assert.equal(pos.board[0][0], 'B');
+  assert.equal(pos.finished, false);
+});
+
 test('accepts whitespace, rectangular point lists, legacy pass and soft line breaks', () => {
   const parsed = parseSgf(' ( ; SZ[9] AB[aa:bb] C[one\\\r\ntwo\r\nthree\tfour] ; B[tt] ) ');
   assert.equal(parsed.tree.nodes.sgf0.setup?.AB?.length, 4);

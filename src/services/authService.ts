@@ -22,6 +22,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db, googleProvider } from '../config/firebase';
+import { clearOriginalGameCache } from './originalGameService';
 import type { AccountStatus, UserProfile, UserRole } from '../types/models';
 
 function requireFirebase() {
@@ -37,11 +38,10 @@ export const CURRENT_PRIVACY_VERSION = '2026-12-29';
 
 export async function ensureUserProfile(
   user: User,
-  overrides?: {
-    displayName?: string;
-    realName?: string;
-    rank?: string;
-    privacyAccepted?: boolean;
+  overrides: {
+    displayName: string;
+    realName: string;
+    privacyAccepted: boolean;
   }
 ): Promise<void> {
   const { db } = requireFirebase();
@@ -49,28 +49,31 @@ export async function ensureUserProfile(
   const snap = await getDoc(ref);
   if (snap.exists()) return;
 
-  // Never expose raw email address as a student's public display name (Decision #4)
-  const fallbackName =
-    overrides?.displayName?.trim() ||
-    user.displayName?.trim() ||
-    'Go Player';
+  const cleanUsername = overrides.displayName.trim();
+  const cleanRealName = overrides.realName.trim();
+  if (cleanUsername.length < 2 || cleanUsername.includes('@')) {
+    throw new Error('Username must be at least 2 characters and cannot contain "@".');
+  }
+  if (cleanRealName.length < 2) {
+    throw new Error('Real name is required (visible only to teachers).');
+  }
+  if (!overrides.privacyAccepted) {
+    throw new Error('Privacy consent is required to register.');
+  }
 
+  // Official Go rank always starts at 30k and is managed strictly by teachers/admins (Decision #2 & Codex M5)
   const payload: Record<string, unknown> = {
     email: user.email ?? '',
-    displayName: fallbackName,
+    displayName: cleanUsername,
+    realName: cleanRealName,
     role: 'student' satisfies UserRole,
     status: 'pending' satisfies AccountStatus,
-    rank: overrides?.rank?.trim() || '30k',
+    rank: '30k',
+    privacyAcceptedAt: serverTimestamp(),
+    privacyVersion: CURRENT_PRIVACY_VERSION,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
-  if (overrides?.realName?.trim()) {
-    payload.realName = overrides.realName.trim();
-  }
-  if (overrides?.privacyAccepted) {
-    payload.privacyAcceptedAt = serverTimestamp();
-    payload.privacyVersion = CURRENT_PRIVACY_VERSION;
-  }
 
   await setDoc(ref, payload);
 }
@@ -81,25 +84,34 @@ export async function registerWithEmail(params: {
   displayName: string;
   realName: string;
   privacyAccepted: boolean;
-  rank?: string;
 }): Promise<User> {
   const { auth } = requireFirebase();
+  const cleanUsername = params.displayName.trim();
+  const cleanRealName = params.realName.trim();
+  if (cleanUsername.length < 2 || cleanUsername.includes('@')) {
+    throw new Error('Username must be at least 2 characters and cannot contain "@".');
+  }
+  if (cleanRealName.length < 2) {
+    throw new Error('Real name is required (visible only to teachers).');
+  }
+  if (!params.privacyAccepted) {
+    throw new Error('Privacy consent is required to register.');
+  }
+
   const cred = await createUserWithEmailAndPassword(
     auth,
     params.email.trim(),
     params.password
   );
 
-  const cleanUsername = params.displayName.trim();
   if (cleanUsername) {
     await updateProfile(cred.user, { displayName: cleanUsername });
   }
 
   await ensureUserProfile(cred.user, {
     displayName: cleanUsername,
-    realName: params.realName.trim(),
+    realName: cleanRealName,
     privacyAccepted: params.privacyAccepted,
-    rank: params.rank,
   });
 
   return cred.user;
@@ -111,7 +123,7 @@ export async function signInWithEmail(
 ): Promise<User> {
   const { auth } = requireFirebase();
   const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-  await ensureUserProfile(cred.user);
+  // Do not auto-create incomplete profiles on sign-in; AcademyPage guides new/incomplete accounts through consent onboarding.
   return cred.user;
 }
 
@@ -128,7 +140,7 @@ export async function signInWithGoogle(): Promise<User | null> {
   const { auth } = requireFirebase();
   try {
     const cred = await signInWithPopup(auth, googleProvider);
-    await ensureUserProfile(cred.user);
+    // Do NOT auto-create a profile here: brand-new Google users must complete username + real name + DSGVO consent (Decision 1B).
     return cred.user;
   } catch (err: unknown) {
     const code =
@@ -158,13 +170,11 @@ export async function signInWithGoogle(): Promise<User | null> {
 
 export async function completeGoogleRedirectIfNeeded(): Promise<void> {
   if (!auth || !db) return;
-  const cred = await getRedirectResult(auth);
-  if (cred?.user) {
-    await ensureUserProfile(cred.user);
-  }
+  await getRedirectResult(auth);
 }
 
 export async function signOutUser(): Promise<void> {
+  clearOriginalGameCache();
   try {
     sessionStorage.clear();
   } catch {
@@ -187,7 +197,11 @@ export async function updateOwnProfile(
     updatedAt: serverTimestamp(),
   };
   if (updates.displayName !== undefined) {
-    payload.displayName = updates.displayName.trim();
+    const clean = updates.displayName.trim();
+    if (clean.length < 2 || clean.includes('@')) {
+      throw new Error('Username must be at least 2 characters and cannot contain "@".');
+    }
+    payload.displayName = clean;
   }
   await updateDoc(doc(db, 'users', uid), payload);
 }
@@ -268,6 +282,28 @@ function mapUserDoc(uid: string, data: Record<string, unknown>): UserProfile {
     createdAt: (data.createdAt as UserProfile['createdAt']) ?? null,
     updatedAt: (data.updatedAt as UserProfile['updatedAt']) ?? null,
   };
+}
+
+export function subscribeToPendingStudents(
+  onData: (users: UserProfile[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const { db } = requireFirebase();
+  const q = query(
+    collection(db, 'users'),
+    where('role', '==', 'student'),
+    where('status', '==', 'pending')
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapUserDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => (b.createdAt?.toMillis() ?? 0) - (a.createdAt?.toMillis() ?? 0));
+      onData(list);
+    },
+    (error) => onError(error)
+  );
 }
 
 export function subscribeToUsers(

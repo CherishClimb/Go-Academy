@@ -37,6 +37,8 @@ export interface HomeHubConfigDoc {
   /** Optional pinned puzzleId from dailyPuzzleIds to display today regardless of calendar rotation. */
   pinnedPuzzleId: string | null;
   dailyPuzzleEnabled: boolean;
+  /** Admin-controlled: whether handicap pairing/selection is enabled across the academy (default OFF). */
+  handicapEnabled: boolean;
   miniGameEnabled: boolean;
   miniGameModes: MiniGameModeId[];
   miniGameDifficulty: MiniGameDifficulty;
@@ -50,6 +52,7 @@ export const DEFAULT_HOME_HUB_CONFIG: HomeHubConfigDoc = {
   dailyPuzzleIds: [],
   pinnedPuzzleId: null,
   dailyPuzzleEnabled: false,
+  handicapEnabled: false,
   miniGameEnabled: true,
   miniGameModes: ['liberties', 'capture'],
   miniGameDifficulty: 'easy',
@@ -86,7 +89,9 @@ function mapConfig(data?: Record<string, unknown>): HomeHubConfigDoc {
     dailyPuzzleEnabled:
       typeof data.dailyPuzzleEnabled === 'boolean'
         ? data.dailyPuzzleEnabled
-        : true,
+        : false,
+    handicapEnabled:
+      typeof data.handicapEnabled === 'boolean' ? data.handicapEnabled : false,
     miniGameEnabled:
       typeof data.miniGameEnabled === 'boolean' ? data.miniGameEnabled : true,
     miniGameModes: modesRaw.length > 0 ? modesRaw : ['liberties', 'capture'],

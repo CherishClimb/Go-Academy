@@ -10,6 +10,7 @@ import { VariationTreeGraph } from '../components/VariationTreeGraph';
 import { WarmupRunner } from '../components/WarmupRunner';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
+import { sanitizeStudentText } from '../lib/localizePuzzleText';
 import { replayVariationToStep } from '../lib/authorPlayback';
 import type { GameMove } from '../lib/goEngine';
 import {
@@ -587,7 +588,7 @@ function InteractiveWorkbookPlayer({
   uid: string;
   isVaultMode: boolean;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [selectedId, setSelectedId] = useState<string>(puzzles[0]?.id ?? '');
   const [zoomLocal, setZoomLocal] = useState(true);
   const [showFullPv, setShowFullPv] = useState(false);
@@ -1172,7 +1173,10 @@ function InteractiveWorkbookPlayer({
                     {t.author.tagging.studio.explanationLabel}
                   </p>
                   <p className="mt-1 whitespace-pre-wrap leading-relaxed">
-                    {currentPuzzle.explanation || currentPuzzle.aiSummary}
+                    {sanitizeStudentText(
+                      currentPuzzle.explanation || currentPuzzle.aiSummary || '',
+                      locale
+                    )}
                   </p>
                 </div>
               )}

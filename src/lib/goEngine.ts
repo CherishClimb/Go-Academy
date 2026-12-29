@@ -169,7 +169,11 @@ export function createRoot(boardSize: BoardSize, handicap = 0): GameTreeState {
   return { boardSize, handicap, rootNodeId: root.id, activeNodeId: root.id, nodes: { [root.id]: root } };
 }
 
-export function getNodePosition(tree: GameTreeState, nodeId = tree.activeNodeId): BoardPosition {
+export function getNodePosition(
+  tree: GameTreeState,
+  nodeId = tree.activeNodeId,
+  options?: { allowResumeAfterPasses?: boolean }
+): BoardPosition {
   assertBoardSize(tree.boardSize);
   const path: BoardNode[] = [];
   const visited = new Set<string>();
@@ -183,10 +187,14 @@ export function getNodePosition(tree: GameTreeState, nodeId = tree.activeNodeId)
     id = node.parentId;
   }
   if (path[0]?.id !== tree.rootNodeId) throw new Error('Node is not anchored to root.');
-  return path.reduce((position, node) => applyNode(position, node), createPosition(tree.boardSize));
+  return path.reduce((position, node) => applyNode(position, node, options), createPosition(tree.boardSize));
 }
 
-function applyNode(position: BoardPosition, node: BoardNode): BoardPosition {
+function applyNode(
+  position: BoardPosition,
+  node: BoardNode,
+  options?: { allowResumeAfterPasses?: boolean }
+): BoardPosition {
   if (node.move && (node.setup || node.toPlay)) throw new Error('Move and setup cannot share a node.');
   if (node.setup) {
     const board = position.board.map(row => [...row]);
@@ -203,7 +211,7 @@ function applyNode(position: BoardPosition, node: BoardNode): BoardPosition {
     position = { ...position, board, previousBoardKey: null, consecutivePasses: 0, finished: false };
   }
   if (node.toPlay) position = { ...position, toPlay: opposite(opposite(node.toPlay)) };
-  if (node.move) position = applyMove(position, node.move);
+  if (node.move) position = applyMove(position, node.move, options);
   const marked = new Set<string>();
   for (const marker of node.markers) {
     assertPoint(marker, position.boardSize);
@@ -224,7 +232,10 @@ export function navigateToNode(tree: GameTreeState, nodeId: string): GameTreeSta
 }
 
 /** Rebuild child links from parent links; useful for merging student overlays. */
-export function normalizeTree(tree: GameTreeState): GameTreeState {
+export function normalizeTree(
+  tree: GameTreeState,
+  options?: { allowResumeAfterPasses?: boolean }
+): GameTreeState {
   if (Object.keys(tree.nodes).length > 2000) throw new Error('Tree limit is 2000 nodes.');
   const nodes: Record<string, BoardNode> = Object.create(null);
   for (const [id, node] of Object.entries(tree.nodes)) {
@@ -244,7 +255,7 @@ export function normalizeTree(tree: GameTreeState): GameTreeState {
   for (let index = 0; index < queue.length; index++) {
     const node = nodes[queue[index]];
     const parent = node.parentId === null ? createPosition(tree.boardSize) : positions.get(node.parentId)!;
-    positions.set(node.id, applyNode(parent, node));
+    positions.set(node.id, applyNode(parent, node, options));
     queue.push(...node.children);
   }
   if (positions.size !== Object.keys(nodes).length) throw new Error('Cycle or disconnected nodes in variation tree.');

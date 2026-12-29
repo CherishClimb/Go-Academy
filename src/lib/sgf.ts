@@ -19,8 +19,12 @@ const simpleText = (text: string) => text.replace(/\s/g, ' ');
 const property = (name: string, value: string) => `${name}[${escape(value)}]`;
 const pointText = (p: Point) => String.fromCharCode(97 + p.x, 97 + p.y);
 
-export function exportTreeToSgf(tree: GameTreeState, info: Partial<SgfMetadata> = {}): string {
-  const normalized = normalizeTree(tree);
+export function exportTreeToSgf(
+  tree: GameTreeState,
+  info: Partial<SgfMetadata> = {},
+  options?: { allowResumeAfterPasses?: boolean }
+): string {
+  const normalized = normalizeTree(tree, options);
   const metadata = { boardSize: tree.boardSize, handicap: tree.handicap,
     komi: tree.handicap >= 2 ? 0.5 : 6.5, blackName: '', whiteName: '', result: '', ...info };
   if (metadata.boardSize !== tree.boardSize || metadata.handicap !== tree.handicap) {
@@ -89,13 +93,17 @@ export function exportGameToSgf(game: {
     tree.nodes[id] = { id, parentId: tree.activeNodeId, children: [], markers: [], move };
     tree.activeNodeId = id;
   }
-  return exportTreeToSgf(tree, {
-    komi: game.komi,
-    ...(game.ruleset ? { ruleset: game.ruleset } : {}),
-    blackName: game.blackName,
-    whiteName: game.whiteName ?? '',
-    result: game.result ?? '',
-  });
+  return exportTreeToSgf(
+    tree,
+    {
+      komi: game.komi,
+      ...(game.ruleset ? { ruleset: game.ruleset } : {}),
+      blackName: game.blackName,
+      whiteName: game.whiteName ?? '',
+      result: game.result ?? '',
+    },
+    { allowResumeAfterPasses: true }
+  );
 }
 
 const MANAGED = new Set(['FF', 'GM', 'CA', 'SZ', 'HA', 'KM', 'PB', 'PW', 'RE',

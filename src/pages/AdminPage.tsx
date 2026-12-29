@@ -17,6 +17,12 @@ import {
   transferStudentBetweenClasses,
   updateClass,
 } from '../services/classService';
+import {
+  DEFAULT_HOME_HUB_CONFIG,
+  saveHomeHubConfig,
+  subscribeToHomeHubConfig,
+  type HomeHubConfigDoc,
+} from '../services/homeHubService';
 import type {
   ClassDoc,
   CurriculumTier,
@@ -38,11 +44,14 @@ const TIER_OPTIONS: CurriculumTier[] = [
 
 export function AdminPage() {
   const { profile } = useAuth();
-  const { t, tierLabel, roleLabel, statusLabel } = useI18n();
+  const { locale, t, tierLabel, roleLabel, statusLabel } = useI18n();
 
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [classes, setClasses] = useState<ClassDoc[]>([]);
+  const [hubConfig, setHubConfig] = useState<HomeHubConfigDoc>(
+    DEFAULT_HOME_HUB_CONFIG
+  );
   const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [feedbackIsError, setFeedbackIsError] = useState(false);
@@ -88,10 +97,12 @@ export function AdminPage() {
       (list) => setClasses(list),
       (err) => setLoadError(`Classes query error: ${err.message}`)
     );
+    const unsubHub = subscribeToHomeHubConfig((cfg) => setHubConfig(cfg));
 
     return () => {
       unsubUsers();
       unsubClasses();
+      unsubHub();
     };
   }, [profile]);
 
@@ -163,6 +174,7 @@ export function AdminPage() {
       if (!q) return true;
       return (
         u.displayName.toLowerCase().includes(q) ||
+        (u.realName?.toLowerCase().includes(q) ?? false) ||
         u.email.toLowerCase().includes(q) ||
         u.rank.toLowerCase().includes(q)
       );
@@ -522,6 +534,73 @@ export function AdminPage() {
             {kpis.activeClasses}
           </p>
         </div>
+      </section>
+
+      <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-stone-200 bg-white px-5 py-3.5 shadow-xs">
+        <div>
+          <p className="text-xs font-bold text-stone-900">
+            {locale === 'de'
+              ? 'Akademie-Einstellung: Handicap-Partien'
+              : locale === 'zh'
+                ? '学院设置：让子对局功能'
+                : 'Academy Setting: Handicap Games'}
+          </p>
+          <p className="text-[11px] text-stone-500">
+            {locale === 'de'
+              ? 'Standardmäßig ausgeschaltet. Wenn aus, spielen alle Partien ohne Vorgabesteine und die Auswahl bleibt ausgeblendet.'
+              : locale === 'zh'
+                ? '默认关闭。关闭时，所有对局与自动配对均为分先（不让子），且页面不显示让子选项。'
+                : 'Off by default. When off, all games and auto-pairings are even (no handicap) and handicap controls stay hidden.'}
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              const next = !hubConfig.handicapEnabled;
+              await saveHomeHubConfig({ handicapEnabled: next }, profile.uid);
+              notify(
+                next
+                  ? locale === 'de'
+                    ? 'Handicap-Funktion aktiviert.'
+                    : locale === 'zh'
+                      ? '已开启让子对局功能。'
+                      : 'Handicap games enabled.'
+                  : locale === 'de'
+                    ? 'Handicap-Funktion deaktiviert (Standard).'
+                    : locale === 'zh'
+                      ? '已关闭让子对局功能（默认）。'
+                      : 'Handicap games disabled (default).'
+              );
+            } catch (err: unknown) {
+              notify(
+                `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to save setting.'}`,
+                true
+              );
+            } finally {
+              setBusy(false);
+            }
+          }}
+          className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-bold transition disabled:opacity-50 ${
+            hubConfig.handicapEnabled
+              ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+              : 'border border-stone-300 bg-stone-100 text-stone-700 hover:bg-stone-200'
+          }`}
+        >
+          {hubConfig.handicapEnabled
+            ? locale === 'de'
+              ? '✓ Aktiviert'
+              : locale === 'zh'
+                ? '✓ 已开启'
+                : '✓ Enabled'
+            : locale === 'de'
+              ? 'Aus (Standard)'
+              : locale === 'zh'
+                ? '已关闭（默认）'
+                : 'Off (Default)'}
+        </button>
       </section>
 
       {loadError && (

@@ -55,6 +55,6 @@ export function formatStudentPuzzleTitle(
  */
 export function sanitizeStudentText(raw: string, locale: SupportedLocale): string {
   let out = raw.replace(/\bkatago\b/gi, '');
-  out = out.replace(/\bAI\b/g, locale === 'zh' ? '参考' : locale === 'de' ? 'Tipp' : 'Hint');
+  out = out.replace(/\bai\b/gi, locale === 'zh' ? '参考' : locale === 'de' ? 'Tipp' : 'Hint');
   return out.replace(/\s{2,}/g, ' ').trim();
 }

@@ -210,20 +210,33 @@ export function GameRoomPage() {
       ? cpuEstimate.estimate
       : undefined;
 
+  const latestGameRef = useRef(game);
+  const latestReplayedRef = useRef(replayed);
+  latestGameRef.current = game;
+  latestReplayedRef.current = replayed;
+
+  const gameStatusVal = game?.status;
+  const gamePrecisionAppliedVal = Boolean(game?.scoring?.precisionApplied);
+  const isParticipantVal = Boolean(
+    profile?.uid &&
+      game &&
+      (profile.uid === game.blackUid || profile.uid === game.whiteUid)
+  );
+
   // Automatically upgrade scoring/live estimate with lightweight CPU KataGo when configured;
-  // seamlessly falls back to local browser goScoring.ts whenever unconfigured or offline.
+  // keyed strictly to position signature + mode so metadata updates never cancel an in-flight score request (Codex Hot Spot #4).
   useEffect(() => {
-    if (!game || !replayed || !profile?.uid || !scoringPosKey) return;
+    const g = latestGameRef.current;
+    const rep = latestReplayedRef.current;
+    if (!g || !rep || !profile?.uid || !scoringPosKey) return;
     if (!isCpuScoringConfigured()) return;
 
-    const isParticipantNow =
-      profile.uid === game.blackUid || profile.uid === game.whiteUid;
     const canEditNow =
-      game.status === 'scoring' && (isParticipantNow || canManage);
+      gameStatusVal === 'scoring' && (isParticipantVal || canManage);
     const shouldFetchForScoring =
-      canEditNow && game.scoring && !game.scoring.precisionApplied;
+      canEditNow && Boolean(g.scoring) && !gamePrecisionAppliedVal;
     const shouldFetchForLiveEst =
-      game.status === 'active' && showLiveEstimate;
+      gameStatusVal === 'active' && showLiveEstimate;
 
     if (!shouldFetchForScoring && !shouldFetchForLiveEst) return;
     if (cpuRequestedKeyRef.current === scoringPosKey) return;
@@ -233,16 +246,20 @@ export function GameRoomPage() {
     setScoringRefining(true);
 
     void requestCpuScore({
-      boardSize: game.boardSize,
-      board: replayed.board,
-      toPlay: replayed.toPlay,
-      ruleset: game.ruleset ?? 'chinese',
-      komi: game.komi,
-      handicap: game.handicap,
-      moves: game.moves,
+      boardSize: g.boardSize,
+      board: rep.board,
+      toPlay: rep.toPlay,
+      ruleset: g.ruleset ?? 'chinese',
+      komi: g.komi,
+      handicap: g.handicap,
+      moves: g.moves,
     })
       .then(async (res) => {
-        if (cancelled || !res) return;
+        if (cancelled) return;
+        if (!res) {
+          cpuRequestedKeyRef.current = null;
+          return;
+        }
         const estimate: MonteCarloEstimate = {
           ownership: res.ownership,
           suggestedDeadStones: res.deadStones,
@@ -252,7 +269,7 @@ export function GameRoomPage() {
         if (shouldFetchForScoring) {
           try {
             await applyScoringPrecisionEstimate(
-              game.id,
+              g.id,
               profile.uid,
               res.deadStones,
               estimate
@@ -262,14 +279,25 @@ export function GameRoomPage() {
           }
         }
       })
+      .catch(() => {
+        if (!cancelled) cpuRequestedKeyRef.current = null;
+      })
       .finally(() => {
-        if (!cancelled) setScoringRefining(false);
+        setScoringRefining(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [game, replayed, profile?.uid, canManage, showLiveEstimate, scoringPosKey]);
+  }, [
+    scoringPosKey,
+    gameStatusVal,
+    gamePrecisionAppliedVal,
+    isParticipantVal,
+    profile?.uid,
+    canManage,
+    showLiveEstimate,
+  ]);
 
   // Teacher-only instant 形势判断 via lightweight CPU KataGo (/analyze_position, ~1s, 0 Firestore writes!)
   useEffect(() => {
@@ -438,7 +466,14 @@ export function GameRoomPage() {
     return (
       <main className="mx-auto max-w-2xl px-4 py-12">
         <div className="space-y-3 rounded-xl border border-red-200 bg-red-50 p-6 text-xs text-red-900">
-          <p>{error || 'Game not found.'}</p>
+          <p>
+            {error ||
+              (locale === 'de'
+                ? 'Partie wurde nicht gefunden.'
+                : locale === 'zh'
+                  ? '未找到该对局。'
+                  : 'Game not found.')}
+          </p>
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -969,11 +1004,11 @@ export function GameRoomPage() {
                       : '防误触关'
                     : locale === 'de'
                       ? confirmMoveOn
-                        ? '2× Tippen an'
-                        : '2× Tippen aus'
+                        ? 'Doppelt tippen: an'
+                        : 'Doppelt tippen: aus'
                       : confirmMoveOn
-                        ? '2-Tap Confirm On'
-                        : '2-Tap Confirm Off'}
+                        ? '2-Tap: On'
+                        : '2-Tap: Off'}
                 </button>
               )}
             </div>

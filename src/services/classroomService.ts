@@ -379,6 +379,22 @@ export async function setClassroomMode(
   });
 }
 
+/**
+ * Narrow view-only crop patch (Local Zoom <-> Full Board) that NEVER wipes
+ * active trial stones, board markers, or student trial permission (Codex M7).
+ */
+export async function updateClassroomCropBounds(
+  classId: string,
+  actorUid: string,
+  cropBounds: ViewportBounds | null
+): Promise<void> {
+  await updateDoc(liveClassroomRef(classId), {
+    cropBounds: cropBounds ?? null,
+    updatedBy: actorUid,
+    updatedAt: serverTimestamp(),
+  });
+}
+
 export async function setClassroomMoveNumberMode(
   classId: string,
   actorUid: string,

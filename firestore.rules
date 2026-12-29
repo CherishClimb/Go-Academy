@@ -45,13 +45,22 @@ service cloud.firestore {
       // Active teachers and admins can read user profiles for approval & rosters.
       allow read: if (isSignedIn() && request.auth.uid == uid) || isTeacherOrAdmin();
 
-      // Self-registration MUST create role == 'student' and status == 'pending'.
-      // No client can self-assign teacher/admin or self-activate.
+      // Self-registration MUST create role == 'student', status == 'pending', default rank == '30k',
+      // non-email public username, realName (teacher-only), and explicit DSGVO privacy consent.
       allow create: if (
         isSignedIn()
         && request.auth.uid == uid
         && request.resource.data.role == 'student'
         && request.resource.data.status == 'pending'
+        && request.resource.data.rank == '30k'
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 2
+        && !request.resource.data.displayName.matches('.*@.*')
+        && request.resource.data.realName is string
+        && request.resource.data.realName.size() >= 2
+        && request.resource.data.privacyVersion is string
+        && request.resource.data.privacyVersion.size() > 0
+        && request.resource.data.privacyAcceptedAt == request.time
         && request.resource.data.keys().hasOnly([
           'email',
           'displayName',
@@ -71,7 +80,7 @@ service cloud.firestore {
       );
 
       // Update permissions:
-      // 1) Self: can only edit displayName (public username) and updatedAt (NEVER rank, role, status, or realName).
+      // 1) Self: can only edit displayName (public username, never email) and updatedAt (NEVER rank, role, status, or realName).
       // 2) Teacher: can flip a student's status ('pending' <-> 'active'), rank, or realName (NEVER role).
       // 3) Admin: can manage role ('student' | 'teacher' | 'admin'), status, rank, realName.
       allow update: if (
@@ -79,6 +88,9 @@ service cloud.firestore {
         && request.auth.uid == uid
         && request.resource.data.role == resource.data.role
         && request.resource.data.status == resource.data.status
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 2
+        && !request.resource.data.displayName.matches('.*@.*')
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'displayName',
           'updatedAt'
@@ -463,9 +475,9 @@ service cloud.firestore {
     }
 
     match /games/{gameId} {
-      // Allow all active approved academy members to read/query class games
-      // (avoids Firestore's query-time rejection of dynamic get(.../$(resource.data.classId)) on list queries).
-      allow read: if isActive();
+      // Staff can read all academy games; students can only read games they participate in or belong to their enrolled classes (Codex M6).
+      allow read: if isTeacherOrAdmin()
+        || (isActive() && (gameParticipant(resource.data) || isEnrolledStudent(resource.data.classId)));
       allow create: if validGame(request.resource.data, gameId)
         && request.resource.data.version == 1
         && request.resource.data.moves.size() == 0 && request.resource.data.consecutivePasses == 0

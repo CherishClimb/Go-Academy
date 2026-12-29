@@ -85,7 +85,6 @@ export function HomePage() {
   const [showTeacherSettings, setShowTeacherSettings] = useState(false);
   const [configBusy, setConfigBusy] = useState(false);
   const [configNotice, setConfigNotice] = useState<string | null>(null);
-  const [dailyPoolMeta, setDailyPoolMeta] = useState<PoolPuzzleDoc[]>([]);
   const [newStoryTitle, setNewStoryTitle] = useState('');
   const [newStoryEra, setNewStoryEra] = useState('');
   const [newStoryBody, setNewStoryBody] = useState('');
@@ -162,7 +161,7 @@ export function HomePage() {
       return;
     }
     let cancelled = false;
-    const ids = classes.map((c) => c.id).slice(0, 30);
+    const ids = classes.map((c) => c.id).slice(0, 8);
     getDocs(query(collection(db, 'games'), where('classId', 'in', ids)))
       .then((snap) => {
         if (cancelled) return;
@@ -227,23 +226,7 @@ export function HomePage() {
     };
   }, [activeDailyId]);
 
-  // Load metadata for all teacher-selected Daily Puzzles only when Teacher Settings drawer is open
-  const dailyIdsKey = homeConfig.dailyPuzzleIds.join(',');
-  useEffect(() => {
-    if (!isStaff || !showTeacherSettings || homeConfig.dailyPuzzleIds.length === 0) {
-      setDailyPoolMeta([]);
-      return;
-    }
-    let cancelled = false;
-    fetchPuzzlesByIds(homeConfig.dailyPuzzleIds)
-      .then((docs) => {
-        if (!cancelled) setDailyPoolMeta(docs);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [isStaff, showTeacherSettings, dailyIdsKey]);
+  // Daily puzzle pool metadata fetch removed while Daily Puzzle is disabled (Decision #3)
 
   const dailyVariationRoots = useMemo(
     () => (activeDailyPuzzle ? buildUnifiedMoveTree(activeDailyPuzzle) : []),
@@ -428,15 +411,6 @@ export function HomePage() {
   const activeTerm = allTerms[(dayIdx + termOffset) % allTerms.length];
   const activeStory = allStories[(dayIdx + storyOffset) % allStories.length];
 
-  const totalBadges = useMemo(
-    () =>
-      Object.values(progress.badgeCounts).reduce(
-        (sum, n) => sum + (typeof n === 'number' ? n : 0),
-        0
-      ),
-    [progress.badgeCounts]
-  );
-
   const ladder = useMemo(
     () =>
       computeGrowthLadder({
@@ -558,59 +532,38 @@ export function HomePage() {
                 {isStaff ? t.home.teacherSubtitle : t.home.welcomeSubtitle}
               </p>
 
-              {/* Effort & Mastery summary pills (no childish titles — Decision #2) */}
-              {!isStaff && (
-                <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-bold">
-                  <span className="rounded-full bg-amber-100 px-3 py-1 text-amber-950">
-                    ⚡{' '}
-                    {locale === 'zh'
-                      ? `努力值 ${ladder.growthScore}`
-                      : locale === 'de'
-                        ? `Fleiß ${ladder.growthScore}`
-                        : `Effort ${ladder.growthScore}`}
-                  </span>
-                  <span className="rounded-full bg-emerald-100 px-3 py-1 text-emerald-950">
-                    ✅{' '}
-                    {locale === 'zh'
-                      ? `已掌握 ${progress.masteredPuzzleIds.length} 题`
-                      : locale === 'de'
-                        ? `${progress.masteredPuzzleIds.length} Aufgaben gemeistert`
-                        : `${progress.masteredPuzzleIds.length} mastered`}
-                  </span>
-                </div>
-              )}
+              {/* Effort & Mastery summary pills — hide zero counters for brand-new beginners (Claude Section 3a & 4) */}
+              {!isStaff &&
+                (ladder.growthScore > 0 ||
+                  progress.masteredPuzzleIds.length > 0) && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-bold">
+                    {ladder.growthScore > 0 && (
+                      <span className="rounded-full bg-amber-100 px-3 py-1 text-amber-950">
+                        ⚡{' '}
+                        {locale === 'zh'
+                          ? `努力值 ${ladder.growthScore}`
+                          : locale === 'de'
+                            ? `Fleiß ${ladder.growthScore}`
+                            : `Effort ${ladder.growthScore}`}
+                      </span>
+                    )}
+                    {progress.masteredPuzzleIds.length > 0 && (
+                      <span className="rounded-full bg-emerald-100 px-3 py-1 text-emerald-950">
+                        ✅{' '}
+                        {locale === 'zh'
+                          ? `已掌握 ${progress.masteredPuzzleIds.length} 题`
+                          : locale === 'de'
+                            ? `${progress.masteredPuzzleIds.length} Aufgaben gemeistert`
+                            : `${progress.masteredPuzzleIds.length} mastered`}
+                      </span>
+                    )}
+                  </div>
+                )}
             </div>
           </div>
 
-          {/* Student Stats OR Staff Quick Controls */}
-          {!isStaff ? (
-            <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
-              <div className="rounded-2xl border border-amber-200 bg-white/90 px-4 py-3 text-center shadow-xs">
-                <p className="text-xl font-extrabold text-amber-600">
-                  ⭐ {progress.classroomStars}
-                </p>
-                <p className="mt-0.5 text-[11px] font-bold text-stone-600">
-                  {t.home.starsCountLabel}
-                </p>
-              </div>
-              <div className="rounded-2xl border border-emerald-200 bg-white/90 px-4 py-3 text-center shadow-xs">
-                <p className="text-xl font-extrabold text-emerald-700">
-                  ⚔️ {gamesCompleted}
-                </p>
-                <p className="mt-0.5 text-[11px] font-bold text-stone-600">
-                  {t.home.gamesDoneLabel}
-                </p>
-              </div>
-              <div className="rounded-2xl border border-indigo-200 bg-white/90 px-4 py-3 text-center shadow-xs">
-                <p className="text-xl font-extrabold text-indigo-700">
-                  🏅 {totalBadges}
-                </p>
-                <p className="mt-0.5 text-[11px] font-bold text-stone-600">
-                  {t.home.badgesCountLabel}
-                </p>
-              </div>
-            </div>
-          ) : (
+          {/* Staff Quick Controls (Stars/Games/Badges stay cleanly in My Progress so Home stays calm) */}
+          {isStaff && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -658,91 +611,8 @@ export function HomePage() {
             )}
           </div>
 
-          <div className="grid gap-4 md:grid-cols-2">
-            {/* Daily Puzzle Settings */}
-            <div className="space-y-2.5 rounded-xl border border-stone-200 bg-stone-50/60 p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <label className="flex cursor-pointer items-center gap-2 font-bold text-stone-900">
-                  <input
-                    type="checkbox"
-                    checked={homeConfig.dailyPuzzleEnabled}
-                    disabled={configBusy}
-                    onChange={(e) =>
-                      void updateConfig({
-                        dailyPuzzleEnabled: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 accent-stone-900"
-                  />
-                  🎯 {tc.enableDailyPuzzle}
-                </label>
-                <Link
-                  to="/curriculum?tab=pool"
-                  className="rounded-lg bg-stone-900 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-stone-800"
-                >
-                  {tc.goPoolPickBtn}
-                </Link>
-              </div>
-              <p className="text-[11px] text-stone-600">
-                {fmt(tc.dailyCountLabel, {
-                  count: homeConfig.dailyPuzzleIds.length,
-                })}
-              </p>
-              {homeConfig.dailyPuzzleIds.length > 0 && (
-                <ul className="max-h-40 space-y-1.5 overflow-y-auto">
-                  {homeConfig.dailyPuzzleIds.map((pid) => {
-                    const meta = dailyPoolMeta.find((p) => p.id === pid);
-                    const isPinned = homeConfig.pinnedPuzzleId === pid;
-                    return (
-                      <li
-                        key={pid}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5"
-                      >
-                        <span className="truncate font-medium text-stone-800">
-                          {meta?.title || pid}
-                        </span>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={configBusy}
-                            onClick={() =>
-                              void updateConfig({
-                                pinnedPuzzleId: isPinned ? null : pid,
-                              })
-                            }
-                            className={`cursor-pointer rounded px-2 py-0.5 text-[10px] font-bold ${
-                              isPinned
-                                ? 'bg-amber-500 text-white'
-                                : 'border border-stone-200 text-stone-600 hover:bg-stone-100'
-                            }`}
-                          >
-                            {isPinned ? tc.pinnedBadge : tc.pinBtn}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={configBusy}
-                            onClick={() =>
-                              void updateConfig({
-                                dailyPuzzleIds:
-                                  homeConfig.dailyPuzzleIds.filter(
-                                    (id) => id !== pid
-                                  ),
-                                ...(isPinned ? { pinnedPuzzleId: null } : {}),
-                              })
-                            }
-                            className="cursor-pointer rounded border border-rose-200 px-1.5 py-0.5 text-[10px] font-bold text-rose-600 hover:bg-rose-50"
-                          >
-                            ✕
-                          </button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
-
-            {/* Mini Playground Settings */}
+          <div className="grid gap-4">
+            {/* Mini Playground Settings (Daily Puzzle setting hidden while Daily Puzzle is disabled — Decision #3 & Claude Section 4) */}
             <div className="space-y-3 rounded-xl border border-stone-200 bg-stone-50/60 p-3.5">
               <label className="flex cursor-pointer items-center gap-2 font-bold text-stone-900">
                 <input

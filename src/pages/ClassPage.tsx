@@ -332,6 +332,13 @@ export function ClassPage() {
     setFeedbackIsError(isErr);
   }
 
+  // Auto-dismiss non-error green feedback banners after 4s so they never push the live board down (Claude Section 4)
+  useEffect(() => {
+    if (!feedback || feedbackIsError) return;
+    const timer = window.setTimeout(() => setFeedback(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [feedback, feedbackIsError]);
+
   if (!classId) {
     return (
       <main className="mx-auto max-w-5xl px-4 py-12 text-sm text-stone-600">
@@ -419,10 +426,10 @@ export function ClassPage() {
     if (
       !window.confirm(
         locale === 'zh'
-          ? '确认结束本次在线课堂吗？进行中的小测与举手互动将同步关闭。'
+          ? '确认结束本次在线课堂吗？尚未提交的小测进度与投票将同步关闭。'
           : locale === 'de'
-            ? 'Unterricht wirklich beenden? Laufende Quizze und Abstimmungen werden geschlossen.'
-            : 'End this live class now? Active quizzes and polls will be closed.'
+            ? 'Unterricht wirklich beenden? Noch nicht abgegebene Quizze und Abstimmungen werden geschlossen.'
+            : 'End this live class now? Unsubmitted quizzes and active polls will be closed.'
       )
     ) {
       return;
@@ -431,13 +438,24 @@ export function ClassPage() {
     setFeedback(null);
     try {
       // Gracefully end any active poll, recap, or trial before disconnecting realtime listeners
-      await Promise.allSettled([
+      const cleanupResults = await Promise.allSettled([
         closeLivePoll(classDoc.id),
         stopClassWarmup(classDoc.id),
         revokeStudentTrial(classDoc.id, profile.uid, true),
       ]);
+      const hadCleanupError = cleanupResults.some((r) => r.status === 'rejected');
       await updateClass(classDoc.id, { isLive: false });
-      notify(t.classPage.session.endedNotice);
+      notify(
+        hadCleanupError
+          ? `${t.classPage.session.endedNotice} (${
+              locale === 'de'
+                ? 'Hinweis: Einzelne Aufräumschritte waren bereits geschlossen.'
+                : locale === 'zh'
+                  ? '提示：部分已关闭的课堂组件未重复清理。'
+                  : 'Note: Some sub-activities were already closed.'
+            })`
+          : t.classPage.session.endedNotice
+      );
     } catch (err: unknown) {
       notify(
         `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to end class.'}`,
@@ -585,7 +603,7 @@ export function ClassPage() {
               {locale === 'zh'
                 ? '在线课堂正在进行中！点击回到大棋盘同步参与'
                 : locale === 'de'
-                  ? 'Der Live-Unterricht läuft gerade! Komm rüber aufs Brett!'
+                  ? 'Der Live-Unterricht läuft gerade! Komm ans Brett!'
                   : 'Live class is running right now! Jump back to the board!'}
             </span>
           </div>
@@ -625,9 +643,11 @@ export function ClassPage() {
                   {classDoc.name}
                 </span>
               )}
-              <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[11px] font-semibold text-stone-700">
-                {tierLabel(classDoc.tier)}
-              </span>
+              {canManage && (
+                <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[11px] font-semibold text-stone-700">
+                  {tierLabel(classDoc.tier)}
+                </span>
+              )}
               {classDoc.isLive ? (
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
@@ -672,7 +692,7 @@ export function ClassPage() {
                   🟢 {t.classPage.session.startClassBtn}
                 </button>
               ))}
-            {classDoc.zoomLink && (
+            {classDoc.zoomLink && (canManage || !compactLiveMode) && (
               <a
                 href={classDoc.zoomLink}
                 target="_blank"
@@ -682,12 +702,14 @@ export function ClassPage() {
                 {t.classPage.openZoom}
               </a>
             )}
-            <span className="rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-xs font-semibold text-stone-600">
-              {classDoc.studentIds.length}{' '}
-              {classDoc.studentIds.length === 1
-                ? t.classPage.enrolledSingular
-                : t.classPage.enrolledPlural}
-            </span>
+            {canManage && (
+              <span className="rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-xs font-semibold text-stone-600">
+                {classDoc.studentIds.length}{' '}
+                {classDoc.studentIds.length === 1
+                  ? t.classPage.enrolledSingular
+                  : t.classPage.enrolledPlural}
+              </span>
+            )}
           </div>
         </div>
 

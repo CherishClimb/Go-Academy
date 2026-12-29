@@ -61,9 +61,11 @@ import {
   toggleClassroomMarker,
   toggleHandRaise,
   undoTrialMove,
+  updateClassroomCropBounds,
   type LiveClassroomDoc,
   type MoveNumberMode,
 } from '../services/classroomService';
+import { subscribeToHomeHubConfig } from '../services/homeHubService';
 import {
   assignLectureToClass,
   removePreparedGameFromClass,
@@ -446,10 +448,16 @@ export function LiveClassroomStage({
     'fast'
   );
 
-  // Student local controls
-  const [studentStoneColor, setStudentStoneColor] = useState<StoneColor>('B');
+  // Student local controls (override is null by default so color strictly derives from accepted trialMoves)
+  const [studentColorOverride, setStudentColorOverride] =
+    useState<StoneColor | null>(null);
+  const trialPlacingRef = useRef(false);
   const [showStarPopup, setShowStarPopup] = useState(false);
   const lastSeenStarIdRef = useRef<string | null>(null);
+
+  // Admin-controlled academy setting: Handicap games (default OFF per Decision #5)
+  const [handicapEnabled, setHandicapEnabled] = useState(false);
+  const [showOpenBoardMenu, setShowOpenBoardMenu] = useState(false);
 
   // Teacher-only instant CPU 形势判断 (private to teacher screen, 0 Firestore writes!)
   const [classroomJudge, setClassroomJudge] = useState<{
@@ -460,11 +468,24 @@ export function LiveClassroomStage({
   const classroomJudgeAbortRef = useRef<AbortController | null>(null);
 
   // Shared UI status
-  const [previewOnly, setPreviewOnly] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const sgfFileRef = useRef<HTMLInputElement | null>(null);
+
+  // Auto-dismiss green notice banner after 4s so it never permanently pushes the board down (Claude Section 4)
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    return subscribeToHomeHubConfig((cfg) => {
+      setHandicapEnabled(cfg.handicapEnabled);
+      if (!cfg.handicapEnabled) setPlayHandicap(0);
+    });
+  }, []);
 
   // Subscribe to classroom/live, livePolls/active, and warmups/active
   useEffect(() => {
@@ -692,9 +713,8 @@ export function LiveClassroomStage({
       overrideStones?: BoardStone[],
       overrideLastMove?: BoardPoint | null,
       overrideToPlay?: StoneColor,
-      forceBroadcast = false
+      forceMode = false
     ) => {
-      if (previewOnly && !forceBroadcast) return;
       setError(null);
       try {
         const crop = zoomLocal ? computePuzzleCrop(puzzle) : null;
@@ -702,6 +722,7 @@ export function LiveClassroomStage({
           classId: classDoc.id,
           actorUid: profile.uid,
           mode: 'lecture',
+          forceMode,
           lectureId,
           puzzleId: puzzle.id,
           puzzleIndex: index,
@@ -723,7 +744,6 @@ export function LiveClassroomStage({
     [
       classDoc.id,
       profile.uid,
-      previewOnly,
       zoomLocal,
       computePuzzleCrop,
       classroom?.handRaises,
@@ -736,9 +756,8 @@ export function LiveClassroomStage({
     async (
       sgfState: LoadedSgfState,
       moveIndex: number,
-      forceBroadcast = false
+      forceMode = false
     ) => {
-      if (previewOnly && !forceBroadcast) return;
       const snap = sgfBoardAtMove(sgfState, moveIndex);
       setError(null);
       try {
@@ -746,6 +765,7 @@ export function LiveClassroomStage({
           classId: classDoc.id,
           actorUid: profile.uid,
           mode: 'lecture',
+          forceMode,
           lectureId: null,
           puzzleId: null,
           puzzleIndex: moveIndex,
@@ -769,7 +789,6 @@ export function LiveClassroomStage({
     [
       classDoc.id,
       profile.uid,
-      previewOnly,
       classroom?.moveNumberMode,
       classroom?.handRaises,
       classroom?.lastStarAward,
@@ -1392,42 +1411,52 @@ export function LiveClassroomStage({
     }
   };
 
-  // Compute live rendered board (baseStones + trialMoves)
+  // Compute live rendered board (depends only on board fields so hand raises / stars don't redraw — Codex Hot Spot #1)
+  const boardSizeVal = classroom?.boardSize;
+  const baseStonesVal = classroom?.baseStones;
+  const trialMovesVal = classroom?.trialMoves;
+  const baseLastMoveVal = classroom?.baseLastMove;
   const computedLiveBoard = useMemo(() => {
-    if (!classroom) {
+    if (!boardSizeVal || !baseStonesVal || !trialMovesVal) {
       return {
         stones: [] as BoardStone[],
         lastMove: null as BoardPoint | null,
       };
     }
     const res = computeBoardWithTrialMoves(
-      classroom.boardSize,
-      classroom.baseStones,
-      classroom.trialMoves
+      boardSizeVal,
+      baseStonesVal,
+      trialMovesVal
     );
     return {
       stones: res.stones,
-      lastMove: res.lastMove ?? classroom.baseLastMove,
+      lastMove: res.lastMove ?? baseLastMoveVal ?? null,
     };
-  }, [classroom]);
+  }, [boardSizeVal, baseStonesVal, trialMovesVal, baseLastMoveVal]);
 
+  const baseMoveNumbersVal = classroom?.baseMoveNumbers;
+  const moveNumberModeVal = classroom?.moveNumberMode;
   const visibleMoveNumbers = useMemo<BoardMoveNumber[]>(() => {
-    if (!classroom) return [];
+    if (!baseMoveNumbersVal || !trialMovesVal || !moveNumberModeVal) return [];
     return computeVisibleMoveNumbers(
       computedLiveBoard.stones,
-      classroom.baseMoveNumbers,
-      classroom.trialMoves,
-      classroom.moveNumberMode
+      baseMoveNumbersVal,
+      trialMovesVal,
+      moveNumberModeVal
     );
-  }, [classroom, computedLiveBoard.stones]);
+  }, [baseMoveNumbersVal, trialMovesVal, moveNumberModeVal, computedLiveBoard.stones]);
 
-  // Next auto-alternating color for teacher trial moves
+  // Next auto-alternating color derived directly from accepted trialMoves (fixes undo & rapid-tap desync — Claude & Codex)
+  const toPlayVal = classroom?.toPlay;
   const nextAutoColor: StoneColor = useMemo(() => {
-    if (!classroom) return 'B';
-    if (classroom.trialMoves.length === 0) return classroom.toPlay;
-    const last = classroom.trialMoves[classroom.trialMoves.length - 1];
+    if (!toPlayVal || !trialMovesVal) return 'B';
+    if (trialMovesVal.length === 0) return toPlayVal;
+    const last = trialMovesVal[trialMovesVal.length - 1];
     return last.color === 'B' ? 'W' : 'B';
-  }, [classroom]);
+  }, [toPlayVal, trialMovesVal]);
+
+  const effectiveStudentTrialColor: StoneColor =
+    studentColorOverride ?? nextAutoColor;
 
   const effectiveTeacherPlayColor: StoneColor =
     teacherStoneMode === 'B' || teacherStoneMode === 'W'
@@ -1523,6 +1552,7 @@ export function LiveClassroomStage({
         classId: classDoc.id,
         actorUid: profile.uid,
         mode: 'lecture',
+        forceMode: true,
         lectureId: null,
         puzzleId: null,
         puzzleIndex: 0,
@@ -1574,12 +1604,10 @@ export function LiveClassroomStage({
       classroom.trialAllowedUid === profile.uid
   );
 
-  // When teacher grants this student trial permission, default their stone color to the board's side-to-play
+  // Clear student manual color override whenever trial permission or board resets so auto-alternation stays exact
   useEffect(() => {
-    if (isMyTrialTurn && classroom) {
-      setStudentStoneColor(classroom.toPlay);
-    }
-  }, [isMyTrialTurn, classroom?.puzzleId, classroom?.toPlay]);
+    setStudentColorOverride(null);
+  }, [isMyTrialTurn, classroom?.puzzleId, classroom?.trialMoves.length]);
 
   const handleBoardPointAction = async (
     x: number,
@@ -1609,10 +1637,12 @@ export function LiveClassroomStage({
     }
 
     // 1) Student placing B or W stone while teacher granted trial sandbox permission
-    // Automatically alternates Black <-> White after each move (Claude P2-6)
+    // Derives color from accepted trialMoves and guards rapid double-taps (Claude & Codex Section 3)
     if (isMyTrialTurn) {
+      if (trialPlacingRef.current) return;
       if (computedLiveBoard.stones.some((s) => s.x === x && s.y === y)) return;
-      const moveColor = studentStoneColor;
+      const moveColor = effectiveStudentTrialColor;
+      trialPlacingRef.current = true;
       try {
         playStoneClick();
         await appendTrialMove(classDoc.id, profile.uid, profile.displayName, {
@@ -1620,9 +1650,11 @@ export function LiveClassroomStage({
           y,
           color: moveColor,
         });
-        setStudentStoneColor(moveColor === 'B' ? 'W' : 'B');
+        setStudentColorOverride(null);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        trialPlacingRef.current = false;
       }
       return;
     }
@@ -2077,6 +2109,7 @@ export function LiveClassroomStage({
 
   const handleStudentRecapComplete = async (result: WarmupResultEntry) => {
     if (!activeWarmup) return;
+    setError(null);
     try {
       await submitWarmupResult({
         classId: classDoc.id,
@@ -2085,6 +2118,7 @@ export function LiveClassroomStage({
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      throw err;
     }
   };
 
@@ -2162,8 +2196,8 @@ export function LiveClassroomStage({
         whiteName: white.displayName,
         boardSize: playBoardSize,
         ruleset: playRuleset,
-        handicap: playHandicap,
-        komi: defaultKomiFor(playRuleset, playHandicap),
+        handicap: handicapEnabled ? playHandicap : 0,
+        komi: defaultKomiFor(playRuleset, handicapEnabled ? playHandicap : 0),
         timeControl: IN_CLASS_CLOCKS[playClock],
       });
       await ensurePlayModeActive();
@@ -2192,11 +2226,17 @@ export function LiveClassroomStage({
     setNotice(null);
     try {
       await archivePreviousInClassGamesFor(enrolledStudents.map((s) => s.uid));
-      const { pairs } = pairStudentsByRank(enrolledStudents, playBoardSize);
+      const { pairs, byeStudent } = pairStudentsByRank(
+        enrolledStudents,
+        playBoardSize
+      );
       let count = 0;
       for (const pair of pairs) {
-        const pairHandicap =
-          playHandicap > 0 ? playHandicap : pair.suggestedHandicap;
+        const pairHandicap = handicapEnabled
+          ? playHandicap > 0
+            ? playHandicap
+            : pair.suggestedHandicap
+          : 0;
         await createInClassGame({
           classId: classDoc.id,
           actorUid: profile.uid,
@@ -2213,7 +2253,18 @@ export function LiveClassroomStage({
         count += 1;
       }
       await ensurePlayModeActive();
-      setNotice(fmt(ls.inClassPlay.autoStartedNotice, { count }));
+      const baseMsg = fmt(ls.inClassPlay.autoStartedNotice, { count });
+      setNotice(
+        byeStudent
+          ? `${baseMsg} (${
+              locale === 'de'
+                ? `Spielfrei: ${byeStudent.displayName}`
+                : locale === 'zh'
+                  ? `本轮轮空：${byeStudent.displayName}`
+                  : `Bye: ${byeStudent.displayName}`
+            })`
+          : baseMsg
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2235,6 +2286,16 @@ export function LiveClassroomStage({
   };
 
   const handleReviewInClassGameOnBigBoard = async (game: GameDoc) => {
+    if (classroom?.mode === 'play') {
+      const ok = window.confirm(
+        locale === 'de'
+          ? 'Live-Partien beenden und diese Partie aufs große Brett holen?'
+          : locale === 'zh'
+            ? '是否结束当前课堂对局展示，将这盘棋投到大棋盘给全班讲解？'
+            : 'Leave live games and open this game on the big board for the whole class?'
+      );
+      if (!ok) return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -2255,7 +2316,8 @@ export function LiveClassroomStage({
       setActiveReplayBranch(null);
       setPushedPuzzle(null);
       setActiveTreePath([]);
-      await broadcastSgfState(nextSgf, 0);
+      // Explicit deliberate exit from play mode (fixes Claude R2 & Codex M7)
+      await broadcastSgfState(nextSgf, 0, true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2357,6 +2419,7 @@ export function LiveClassroomStage({
                 durationSec={activeWarmup.durationSec}
                 sessionKind={activeWarmup.sessionKind}
                 currentUid={profile.uid}
+                studentSafeMode
               />
             </div>
           ) : loadingWarmupPuzzles ? (
@@ -2375,6 +2438,7 @@ export function LiveClassroomStage({
               </div>
               <WarmupRunner
                 key={activeWarmup.sessionId}
+                sessionId={activeWarmup.sessionId}
                 title={activeWarmup.title}
                 puzzles={warmupPuzzles}
                 mode={activeWarmup.mode}
@@ -2383,7 +2447,7 @@ export function LiveClassroomStage({
                 autoStart
                 studentUid={profile.uid}
                 displayName={profile.displayName}
-                onComplete={(res) => void handleStudentRecapComplete(res)}
+                onComplete={handleStudentRecapComplete}
               />
             </div>
           ) : null}
@@ -2426,35 +2490,22 @@ export function LiveClassroomStage({
           </div>
         ) : (
           <div className="rounded-2xl border border-stone-200 bg-white p-3 shadow-xs sm:p-4">
-            {/* Minimal top status bar (Students never see raw SGF filenames — only clean source tag + turn + objective) */}
+            {/* Minimal top status bar (Clean student header: turn + objective + active action badge only) */}
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {classroom.sourceCategory && (
-                    <span
-                      className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${
-                        classroom.sourceCategory === 'teacher'
-                          ? 'bg-teal-100 text-teal-900'
-                          : classroom.sourceCategory === 'pro'
-                            ? 'bg-purple-100 text-purple-900'
-                            : 'bg-sky-100 text-sky-900'
-                      }`}
-                    >
-                      {t.author.tagging.sourceCategories[classroom.sourceCategory]}
-                    </span>
-                  )}
                   <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2.5 py-0.5 text-xs font-semibold text-stone-700">
                     {classroom.toPlay === 'B' ? '●' : '○'}{' '}
                     {classroom.toPlay === 'B'
                       ? ls.blackToPlay
                       : ls.whiteToPlay}
                   </span>
+                  {classroom.objective && (
+                    <span className="truncate text-xs text-stone-500">
+                      {formatStudentObjective(classroom.objective, locale)}
+                    </span>
+                  )}
                 </div>
-                {classroom.objective && (
-                  <p className="mt-1 text-xs text-stone-500">
-                    {formatStudentObjective(classroom.objective, locale)}
-                  </p>
-                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {isPollActive ? (
@@ -2472,11 +2523,7 @@ export function LiveClassroomStage({
                       name: classroom.trialAllowedName,
                     })}
                   </span>
-                ) : (
-                  <span className="rounded-full bg-stone-100 px-2.5 py-1 text-xs font-medium text-stone-600">
-                    📺 {ls.studentWatchingBadge}
-                  </span>
-                )}
+                ) : null}
               </div>
             </div>
 
@@ -2489,9 +2536,9 @@ export function LiveClassroomStage({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setStudentStoneColor('B')}
+                    onClick={() => setStudentColorOverride('B')}
                     className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                      studentStoneColor === 'B'
+                      effectiveStudentTrialColor === 'B'
                         ? 'bg-stone-900 text-white shadow-xs'
                         : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
                     }`}
@@ -2500,9 +2547,9 @@ export function LiveClassroomStage({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setStudentStoneColor('W')}
+                    onClick={() => setStudentColorOverride('W')}
                     className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                      studentStoneColor === 'W'
+                      effectiveStudentTrialColor === 'W'
                         ? 'bg-stone-900 text-white shadow-xs'
                         : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
                     }`}
@@ -2552,7 +2599,11 @@ export function LiveClassroomStage({
                   <span>
                     ✓{' '}
                     {fmt(ls.studentPickedAt, {
-                      coord: `(${myPollPick.x + 1}, ${myPollPick.y + 1})`,
+                      coord: toGtpCoord(
+                        myPollPick.x,
+                        myPollPick.y,
+                        classroom.boardSize
+                      ),
                     })}
                   </span>
                 ) : (
@@ -2562,7 +2613,7 @@ export function LiveClassroomStage({
             )}
 
             {/* Clean Large Board (viewport-height fitted so full board + Raise Hand fit on iPad landscape — Claude P1-1) */}
-            <div className="mx-auto w-full max-w-[min(100%,calc(100vh-250px))]">
+            <div className="mx-auto w-full max-w-[min(100%,calc(100vh-225px))]">
               <AuthorGoBoard
                 boardSize={classroom.boardSize}
                 stones={computedLiveBoard.stones}
@@ -2580,7 +2631,7 @@ export function LiveClassroomStage({
                 interactive={isPollActive || isMyTrialTurn}
                 activeTool="play"
                 playColor={
-                  isMyTrialTurn ? studentStoneColor : classroom.toPlay
+                  isMyTrialTurn ? effectiveStudentTrialColor : classroom.toPlay
                 }
                 onPointAction={(x, y) => void handleBoardPointAction(x, y)}
                 ariaLabel={classroom.title || 'Live Go Board'}
@@ -2614,9 +2665,10 @@ export function LiveClassroomStage({
   // TEACHER VIEW — Big Synced Board + Collapsible Bottom Tree + Action Console
   // =========================================================================
   return (
-    <div className="space-y-4">
-      {/* Top Compact Lecture & SGF Loader Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-stone-200 bg-white px-4 py-3 shadow-xs">
+    <div className="space-y-3">
+      {/* Top Compact Lecture & Board Open Bar (hidden while live in-class games are running for calm focus) */}
+      {classroom?.mode !== 'play' && (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200 bg-white px-3.5 py-2.5 shadow-xs">
         <div className="flex flex-wrap items-center gap-2">
           <label className="text-xs font-semibold text-stone-600">
             {ls.lecturePickerLabel}
@@ -2671,25 +2723,19 @@ export function LiveClassroomStage({
             </div>
           )}
 
-          {selectedLectureId && (
+          {selectedLectureId && !isLectureAssigned && (
             <button
               type="button"
-              disabled={busy || isLectureAssigned}
+              disabled={busy}
               onClick={() => void handleAssignLectureToWorkbook()}
-              className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                isLectureAssigned
-                  ? 'border border-emerald-200 bg-emerald-50 text-emerald-700'
-                  : 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-              }`}
+              className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100"
             >
-              {isLectureAssigned
-                ? `✓ ${ls.inWorkbookLabel}`
-                : `+ ${ls.addToWorkbookBtn}`}
+              + {ls.addToWorkbookBtn}
             </button>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="relative flex items-center gap-2">
           <input
             ref={sgfFileRef}
             type="file"
@@ -2701,35 +2747,65 @@ export function LiveClassroomStage({
               e.target.value = '';
             }}
           />
-          <div className="inline-flex items-center overflow-hidden rounded-lg border border-stone-300 bg-white text-xs font-bold text-stone-800">
-            <span className="border-r border-stone-200 bg-stone-50 px-2 py-1.5 text-[11px] text-stone-600">
-              ⬜ {ls.blankBoardShort}
-            </span>
-            {([19, 13, 9] as const).map((sz) => (
-              <button
-                key={sz}
-                type="button"
-                onClick={() => void handleOpenBlankBoard(sz)}
-                className="cursor-pointer border-r border-stone-200 px-2 py-1.5 text-xs font-bold last:border-r-0 hover:bg-amber-50 hover:text-amber-900"
-              >
-                {sz}
-              </button>
-            ))}
-          </div>
           <button
             type="button"
-            onClick={() => void handleOpenLibraryPicker()}
-            className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100"
+            onClick={() => setShowOpenBoardMenu((v) => !v)}
+            className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-800 hover:bg-stone-50"
           >
-            📚 {ls.openSgfLibraryBtn}
+            📂{' '}
+            {locale === 'de'
+              ? 'Öffnen'
+              : locale === 'zh'
+                ? '打开棋盘 / 棋谱'
+                : 'Open'}
+            {' ▾'}
           </button>
-          <button
-            type="button"
-            onClick={() => sgfFileRef.current?.click()}
-            className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
-          >
-            📂 {ls.loadSgfBtn}
-          </button>
+          {showOpenBoardMenu && (
+            <div className="absolute right-0 top-full z-40 mt-1.5 w-60 space-y-2 rounded-xl border border-stone-200 bg-white p-2.5 shadow-lg">
+              <div className="space-y-1">
+                <p className="px-1 text-[10px] font-bold uppercase tracking-wide text-stone-400">
+                  {ls.blankBoardShort}
+                </p>
+                <div className="grid grid-cols-3 gap-1">
+                  {([19, 13, 9] as const).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => {
+                        setShowOpenBoardMenu(false);
+                        void handleOpenBlankBoard(sz);
+                      }}
+                      className="cursor-pointer rounded-lg border border-stone-200 bg-stone-50 py-1.5 text-xs font-bold text-stone-800 hover:bg-amber-50 hover:text-amber-900"
+                    >
+                      {sz}×{sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="border-t border-stone-100 pt-1.5 space-y-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowOpenBoardMenu(false);
+                    void handleOpenLibraryPicker();
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-semibold text-amber-900 hover:bg-amber-50"
+                >
+                  📚 {ls.openSgfLibraryBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowOpenBoardMenu(false);
+                    sgfFileRef.current?.click();
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                >
+                  📂 {ls.loadSgfBtn}
+                </button>
+              </div>
+            </div>
+          )}
           {currentPuzzle && (
             <button
               type="button"
@@ -2737,39 +2813,29 @@ export function LiveClassroomStage({
                 const nextZoom = !zoomLocal;
                 setZoomLocal(nextZoom);
                 if (classroom) {
-                  void publishClassroomBoard({
-                    classId: classDoc.id,
-                    actorUid: profile.uid,
-                    mode: classroom.mode,
-                    lectureId: classroom.lectureId,
-                    puzzleId: classroom.puzzleId,
-                    puzzleIndex: classroom.puzzleIndex,
-                    title: classroom.title,
-                    objective: classroom.objective,
-                    sourceCategory: classroom.sourceCategory,
-                    boardSize: classroom.boardSize,
-                    toPlay: classroom.toPlay,
-                    baseStones: classroom.baseStones,
-                    baseLastMove: classroom.baseLastMove,
-                    cropBounds: nextZoom
-                      ? computePuzzleCrop(currentPuzzle)
-                      : null,
-                    preserveHandRaises: classroom.handRaises,
-                    preserveLastStar: classroom.lastStarAward,
-                  });
+                  // Narrow view-only crop patch — never wipes trials, markers, or student control (Codex M7)
+                  void updateClassroomCropBounds(
+                    classDoc.id,
+                    profile.uid,
+                    nextZoom ? computePuzzleCrop(currentPuzzle) : null
+                  ).catch((err) =>
+                    setError(err instanceof Error ? err.message : String(err))
+                  );
                 }
               }}
-              className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
             >
               {zoomLocal ? ls.fullBoardBtn : ls.localZoomBtn}
             </button>
           )}
         </div>
       </div>
+      )}
 
-      {/* Compact Prepared Class Games & Lecture Featured Games Strip (0 SGF reads until clicked!) */}
-      {((selectedLecture?.featuredGames.length ?? 0) > 0 ||
-        classDoc.preparedGames.length > 0) && (
+      {/* Compact Prepared Class Games & Lecture Featured Games Strip (0 SGF reads until clicked! Hidden during play mode) */}
+      {classroom?.mode !== 'play' &&
+        ((selectedLecture?.featuredGames.length ?? 0) > 0 ||
+          classDoc.preparedGames.length > 0) && (
         <div className="space-y-2 rounded-2xl border border-stone-200 bg-stone-50/80 px-4 py-2.5 text-xs">
           {selectedLecture && selectedLecture.featuredGames.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -2911,57 +2977,6 @@ export function LiveClassroomStage({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {/* Preview-vs-Broadcast Toggle (Claude P1-6) */}
-              <button
-                type="button"
-                onClick={() => setPreviewOnly((v) => !v)}
-                className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
-                  previewOnly
-                    ? 'bg-amber-500 text-white shadow-2xs'
-                    : 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                }`}
-              >
-                {previewOnly
-                  ? locale === 'zh'
-                    ? '🔒 仅预览（暂不广播）'
-                    : locale === 'de'
-                      ? '🔒 Vorschau (privat)'
-                      : '🔒 Preview Only'
-                  : locale === 'zh'
-                    ? '📡 实时同步全班'
-                    : locale === 'de'
-                      ? '📡 Live an alle'
-                      : '📡 Live Sync On'}
-              </button>
-              {previewOnly && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPreviewOnly(false);
-                    if (loadedSgf) {
-                      void broadcastSgfState(loadedSgf, loadedSgf.moveIndex, true);
-                    } else if (lecturePuzzles[puzzleIdx]) {
-                      void broadcastPuzzle(
-                        lecturePuzzles[puzzleIdx],
-                        puzzleIdx,
-                        selectedLectureId || null,
-                        undefined,
-                        undefined,
-                        undefined,
-                        true
-                      );
-                    }
-                  }}
-                  className="cursor-pointer rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white shadow-2xs hover:bg-emerald-700"
-                >
-                  📡{' '}
-                  {locale === 'zh'
-                    ? '推送当前盘面'
-                    : locale === 'de'
-                      ? 'An alle senden'
-                      : 'Send to Class'}
-                </button>
-              )}
               {classroom && (
                 <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-xs font-semibold text-stone-700">
                   {classroom.toPlay === 'B'
@@ -3094,7 +3109,9 @@ export function LiveClassroomStage({
                       {ls.teacherStoneToolLabel}
                     </p>
                     <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-bold text-stone-700 border border-stone-200">
-                      {effectiveTeacherPlayColor === 'B' ? '● 黑' : '○ 白'}
+                      {effectiveTeacherPlayColor === 'B'
+                        ? `● ${ls.playBlack}`
+                        : `○ ${ls.playWhite}`}
                     </span>
                   </div>
                   <div className="grid grid-cols-5 gap-1">
@@ -3136,7 +3153,13 @@ export function LiveClassroomStage({
                     </button>
                     <button
                       type="button"
-                      title="黑白互换：整盘黑白棋子与先手一键翻转 / Invert Black ↔ White"
+                      title={
+                        locale === 'de'
+                          ? 'Schwarz und Weiß tauschen'
+                          : locale === 'zh'
+                            ? '黑白互换：整盘黑白棋子与先手一键翻转'
+                            : 'Swap Black and White stones'
+                      }
                       onClick={() => {
                         void invertClassroomBoardColors(
                           classDoc.id,
@@ -4179,21 +4202,23 @@ export function LiveClassroomStage({
                     </select>
                   </div>
 
-                  <select
-                    value={playHandicap}
-                    onChange={(e) => setPlayHandicap(Number(e.target.value))}
-                    className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-[11px]"
-                  >
-                    {[0, 2, 3, 4, 5, 6, 7, 8, 9]
-                      .filter((h) => h <= (playBoardSize === 9 ? 5 : 9))
-                      .map((h) => (
-                        <option key={h} value={h}>
-                          {h === 0
-                            ? t.games.handicapEven
-                            : fmt(t.games.handicapN, { n: h })}
-                        </option>
-                      ))}
-                  </select>
+                  {handicapEnabled && (
+                    <select
+                      value={playHandicap}
+                      onChange={(e) => setPlayHandicap(Number(e.target.value))}
+                      className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-[11px]"
+                    >
+                      {[0, 2, 3, 4, 5, 6, 7, 8, 9]
+                        .filter((h) => h <= (playBoardSize === 9 ? 4 : playBoardSize === 13 ? 6 : 9))
+                        .map((h) => (
+                          <option key={h} value={h}>
+                            {h === 0
+                              ? t.games.handicapEven
+                              : fmt(t.games.handicapN, { n: h })}
+                          </option>
+                        ))}
+                    </select>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2">
                     <select

@@ -123,9 +123,6 @@ export function StudentGrowthCard({
 
   const masteredCount = progress.masteredPuzzleIds.length;
   const vaultMistakesCount = progress.vaultPuzzleIds.length;
-  const masteryDenom = masteredCount + vaultMistakesCount;
-  const masteryPct =
-    masteryDenom > 0 ? Math.round((masteredCount / masteryDenom) * 100) : 0;
 
   return (
     <section className="rounded-2xl border border-amber-200/80 bg-gradient-to-br from-amber-50/70 via-white to-emerald-50/40 p-6 shadow-xs">
@@ -138,43 +135,28 @@ export function StudentGrowthCard({
             {t.growth.encouragingFooter}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-950">
-            ⚡{' '}
-            {locale === 'zh'
-              ? `努力值 ${effortScore}`
-              : locale === 'de'
-                ? `Fleiß ${effortScore}`
-                : `Effort ${effortScore}`}
-          </span>
-          <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-950">
-            ✅{' '}
-            {locale === 'zh'
-              ? `掌握度 ${masteryPct}%`
-              : locale === 'de'
-                ? `Beherrschung ${masteryPct}%`
-                : `Mastery ${masteryPct}%`}
-          </span>
-        </div>
       </div>
 
-      {/* Two Honest Tracks: Effort + Mastery (No childish titles — Decision #2) */}
+      {/* Two Honest, Encouraging Tracks: Effort + Mastered Count (no dropping %, no duplicate pills — Claude Section 3b & 4) */}
       <div className="mt-4 grid gap-3 sm:grid-cols-2">
         <div className="rounded-xl border border-amber-200/70 bg-white/90 px-4 py-3">
           <div className="flex items-center justify-between text-xs font-bold text-amber-950">
             <span>
               ⚡{' '}
               {locale === 'zh'
-                ? '努力值（课堂星星 · 对局 · 复盘）'
+                ? '努力值'
                 : locale === 'de'
-                  ? 'Fleiß (Sterne · Partien · Rückblicke)'
-                  : 'Effort (Stars · Games · Recaps)'}
+                  ? 'Fleiß'
+                  : 'Effort'}
             </span>
-            <span className="font-mono">{effortScore}</span>
+            <span className="font-mono text-sm">{effortScore}</span>
           </div>
           <p className="mt-1 text-[11px] text-stone-500">
-            ⭐ {progress.classroomStars} · ⚔️ {gamesPlayed} · 🏆{' '}
-            {progress.stats.recapsCompleted}
+            {locale === 'zh'
+              ? '来自课堂星星、对局和课后复盘'
+              : locale === 'de'
+                ? 'Durch Sterne, Partien und Rückblicke'
+                : 'From class stars, games, and recaps'}
           </p>
         </div>
 
@@ -183,31 +165,35 @@ export function StudentGrowthCard({
             <span>
               ✅{' '}
               {locale === 'zh'
-                ? '知识点掌握度'
+                ? '已掌握题目'
                 : locale === 'de'
-                  ? 'Beherrschung der Aufgaben'
-                  : 'Concept Mastery'}
+                  ? 'Gemeisterte Aufgaben'
+                  : 'Mastered Puzzles'}
             </span>
-            <span className="font-mono">
-              {masteryDenom > 0
-                ? `${masteredCount}/${masteryDenom} (${masteryPct}%)`
-                : '—'}
+            <span className="font-mono text-sm">
+              {locale === 'zh'
+                ? `${masteredCount} 题`
+                : locale === 'de'
+                  ? `${masteredCount} gemeistert`
+                  : `${masteredCount} mastered`}
             </span>
           </div>
-          <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-emerald-100">
-            <div
-              className="h-full rounded-full bg-emerald-500 transition-all duration-500"
-              style={{ width: `${masteryDenom > 0 ? Math.max(6, masteryPct) : 0}%` }}
-            />
-          </div>
-          {vaultMistakesCount > 0 && (
+          {vaultMistakesCount > 0 ? (
             <p className="mt-1 text-[11px] text-rose-700">
               🔁{' '}
               {locale === 'zh'
                 ? `${vaultMistakesCount} 道课堂错题待复习`
                 : locale === 'de'
-                  ? `${vaultMistakesCount} Fehler zum Wiederholen`
+                  ? `${vaultMistakesCount} Aufgaben zum Wiederholen`
                   : `${vaultMistakesCount} class mistakes to review`}
+            </p>
+          ) : (
+            <p className="mt-1 text-[11px] text-stone-500">
+              {locale === 'zh'
+                ? '每攻克一道题都会稳步累积'
+                : locale === 'de'
+                  ? 'Jede gelöste Aufgabe bleibt dir erhalten'
+                  : 'Every solved puzzle adds up over time'}
             </p>
           )}
         </div>

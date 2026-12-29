@@ -214,9 +214,19 @@ export const AuthorGoBoard = memo(function AuthorGoBoard({
   const [hoverPoint, setHoverPoint] = useState<BoardPoint | null>(null);
   const [pendingPoint, setPendingPoint] = useState<BoardPoint | null>(null);
 
+  // Key pending-tap reset to actual board position signature (not array identity) so unrelated game snapshots never wipe a child's first tap (Codex Hot Spot #3).
+  const stonesPositionSig = useMemo(
+    () =>
+      stones
+        .map((s) => `${s.x},${s.y},${s.color}`)
+        .sort()
+        .join(';'),
+    [stones]
+  );
+
   useEffect(() => {
     setPendingPoint(null);
-  }, [stones, playColor, confirmBeforePlace, interactive]);
+  }, [stonesPositionSig, playColor, confirmBeforePlace, interactive]);
 
   const bounds = useMemo<ViewportBounds>(() => {
     if (!cropBounds) {
@@ -912,7 +922,9 @@ export const AuthorGoBoard = memo(function AuthorGoBoard({
               {!stoneColor && studentPick && (
                 <g>
                   <title>
-                    {studentPick.names.join(', ')}
+                    {showPickNames
+                      ? studentPick.names.join(', ')
+                      : `${studentPick.count}`}
                     {studentPick.isCorrect === true
                       ? ' ✓'
                       : studentPick.isCorrect === false

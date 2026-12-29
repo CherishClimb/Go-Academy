@@ -1,18 +1,18 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { collection, getDocs, query, where } from 'firebase/firestore';
-import { db } from '../config/firebase';
-import type { GameDoc } from '../types/phase3';
+import type { User } from 'firebase/auth';
 import { FirebaseSetupBanner } from '../components/FirebaseSetupBanner';
-import { StudentGrowthCard } from '../components/StudentGrowthCard';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
 import {
+  ensureUserProfile,
   registerWithEmail,
   sendPasswordReset,
+  setStudentStatus,
   signInWithEmail,
   signInWithGoogle,
   signOutUser,
+  subscribeToPendingStudents,
   updateOwnProfile,
 } from '../services/authService';
 import {
@@ -35,7 +35,7 @@ const TIER_OPTIONS: CurriculumTier[] = [
 
 export function AcademyPage() {
   const { firebaseUser, profile, loading, error, isConfigured } = useAuth();
-  const { t, roleLabel, statusLabel } = useI18n();
+  const { locale, t } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -81,8 +81,12 @@ export function AcademyPage() {
     );
   }
 
-  if (!firebaseUser || !profile) {
+  if (!firebaseUser) {
     return <AcademyAuthView />;
+  }
+
+  if (!profile) {
+    return <CompleteRegistrationView firebaseUser={firebaseUser} />;
   }
 
   if (profile.status !== 'active') {
@@ -102,27 +106,20 @@ export function AcademyPage() {
               className="h-10 w-auto object-contain"
             />
           </div>
-          <span className="inline-block rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-amber-800">
+          <span className="inline-block rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">
             {t.academy.pendingBadge}
           </span>
           <h1 className="mt-4 text-2xl font-bold text-stone-900">
             {fmt(t.academy.pendingHeading, { name: profile.displayName })}
           </h1>
           <p className="mt-2 text-sm leading-relaxed text-stone-600">
-            {t.academy.pendingBodyBefore}
-            <strong>{profile.email}</strong>
-            {t.academy.pendingBodyMid}{' '}
-            <code className="rounded bg-stone-100 px-1.5 py-0.5 text-xs">
-              {statusLabel(profile.status)}
-            </code>
-            {t.academy.pendingBodyAfter}
+            {locale === 'de'
+              ? `Deine Anmeldung (${profile.email}) ist eingegangen. Sobald deine Lehrkraft dein Konto freigeschaltet hat, kannst du sofort loslegen.`
+              : locale === 'zh'
+                ? `你的账号（${profile.email}）已提交注册，老师核对报名信息并激活后即可立即开始上课和练习。`
+                : `Your registration (${profile.email}) is received. Once your teacher activates your account, you can jump right in.`}
           </p>
-          <div className="mt-6 flex items-center justify-between border-t border-stone-100 pt-4 text-xs text-stone-500">
-            <span>
-              {t.protected.roleLabel}{' '}
-              <strong className="uppercase">{roleLabel(profile.role)}</strong> ·{' '}
-              {t.academy.rankLabel} <strong>{profile.rank}</strong>
-            </span>
+          <div className="mt-6 flex justify-end border-t border-stone-100 pt-4 text-xs text-stone-500">
             <button
               type="button"
               onClick={() => void signOutUser()}
@@ -137,6 +134,235 @@ export function AcademyPage() {
   }
 
   return <AcademyDashboard profile={profile} />;
+}
+
+/**
+ * Mandatory post-Google (or legacy incomplete-auth) onboarding card (Decision 1B & Codex M5):
+ * collects a non-email public username, teacher-only real name, and explicit DSGVO consent
+ * before creating the Firestore `users/{uid}` document.
+ */
+function CompleteRegistrationView({ firebaseUser }: { firebaseUser: User }) {
+  const { locale, t } = useI18n();
+  const [displayName, setDisplayName] = useState('');
+  const [realName, setRealName] = useState(() => {
+    const raw = firebaseUser.displayName?.trim() ?? '';
+    return raw && !raw.includes('@') ? raw : '';
+  });
+  const [privacyAccepted, setPrivacyAccepted] = useState(false);
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  async function handleComplete(e: FormEvent) {
+    e.preventDefault();
+    setFormError(null);
+    const cleanUser = displayName.trim();
+    const cleanReal = realName.trim();
+    if (cleanUser.length < 2 || cleanUser.includes('@')) {
+      setFormError(
+        locale === 'de'
+          ? 'Bitte wähle einen Benutzernamen (mind. 2 Zeichen, keine E-Mail-Adresse).'
+          : locale === 'zh'
+            ? '请输入至少 2 个字符的公开用户名（不能包含 @ 邮箱地址）。'
+            : 'Please choose a username (at least 2 characters, no email address).'
+      );
+      return;
+    }
+    if (cleanReal.length < 2) {
+      setFormError(
+        locale === 'de'
+          ? 'Bitte gib den echten Namen für deine Lehrkraft an.'
+          : locale === 'zh'
+            ? '请填写真实姓名（仅老师可见）。'
+            : 'Please enter the student real name (visible only to teachers).'
+      );
+      return;
+    }
+    if (!privacyAccepted) {
+      setFormError(
+        locale === 'de'
+          ? 'Bitte stimme den Datenschutzhinweisen zu, um fortzufahren.'
+          : locale === 'zh'
+            ? '请先勾选同意隐私条款。'
+            : 'Please accept the privacy policy to continue.'
+      );
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await ensureUserProfile(firebaseUser, {
+        displayName: cleanUser,
+        realName: cleanReal,
+        privacyAccepted: true,
+      });
+    } catch (err: unknown) {
+      setFormError(formatAuthError(err, locale, t.academy.auth.authFailed));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <main className="mx-auto max-w-md px-4 py-10">
+      <div className="rounded-2xl border border-stone-200 bg-white p-7 shadow-sm">
+        <div className="mb-4 flex flex-col items-center gap-1.5 text-center">
+          <img src="/logo.png" alt="" aria-hidden="true" className="h-12 w-auto object-contain" />
+          <img src="/wordmark.png" alt={t.nav.brand} className="h-9 w-auto object-contain" />
+          <h1 className="mt-2 text-lg font-bold text-stone-900">
+            {locale === 'de'
+              ? 'Anmeldung abschließen'
+              : locale === 'zh'
+                ? '完善学员注册信息'
+                : 'Complete your registration'}
+          </h1>
+          <p className="text-xs text-stone-600">
+            {locale === 'de'
+              ? `Angemeldet als ${firebaseUser.email ?? ''}. Bitte wähle noch deinen Benutzernamen und bestätige den Datenschutz.`
+              : locale === 'zh'
+                ? `已通过 ${firebaseUser.email ?? ''} 登录，请填写公开用户名、真实姓名并同意隐私条款。`
+                : `Signed in as ${firebaseUser.email ?? ''}. Please choose a public username, enter your real name for your teacher, and accept the privacy notice.`}
+          </p>
+        </div>
+
+        <form onSubmit={handleComplete} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-stone-700">
+              {locale === 'de'
+                ? 'Benutzername (für Klasse & Partien sichtbar)'
+                : locale === 'zh'
+                  ? '用户名 / 昵称（课堂与棋谱公开显示）'
+                  : 'Username (shown in class & games)'}
+            </label>
+            <input
+              type="text"
+              required
+              minLength={2}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder={locale === 'de' ? 'z. B. GoFuchs2026' : locale === 'zh' ? '例如：小棋手Leo（不要填邮箱）' : 'e.g. GoFox2026'}
+              className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm focus:border-stone-900 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-stone-700">
+              {locale === 'de'
+                ? 'Echter Name (nur für Lehrkräfte sichtbar)'
+                : locale === 'zh'
+                  ? '真实姓名（仅老师审核激活可见，不公开）'
+                  : 'Real name (visible only to teachers)'}
+            </label>
+            <input
+              type="text"
+              required
+              minLength={2}
+              value={realName}
+              onChange={(e) => setRealName(e.target.value)}
+              placeholder={locale === 'de' ? 'Vor- und Nachname' : locale === 'zh' ? '填写真实姓名以便老师核对' : 'First and last name'}
+              className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm focus:border-stone-900 focus:outline-none"
+            />
+          </div>
+
+          <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-stone-200 bg-stone-50 p-3 text-xs leading-relaxed text-stone-700">
+            <input
+              type="checkbox"
+              checked={privacyAccepted}
+              onChange={(e) => setPrivacyAccepted(e.target.checked)}
+              className="mt-0.5 h-4 w-4 shrink-0 accent-emerald-600"
+            />
+            <span>
+              {locale === 'de'
+                ? 'Ich stimme den Datenschutzhinweisen (DSGVO) zu.'
+                : locale === 'zh'
+                  ? '我已阅读并同意隐私条款（DSGVO 欧盟数据保护）。'
+                  : 'I agree to the Privacy Policy (GDPR).'}
+              {' '}
+              <button
+                type="button"
+                onClick={() => setShowPrivacyModal(true)}
+                className="cursor-pointer font-semibold text-emerald-700 underline hover:text-emerald-900"
+              >
+                {locale === 'de' ? 'Datenschutz lesen' : locale === 'zh' ? '查看隐私条款' : 'Read policy'}
+              </button>
+            </span>
+          </label>
+
+          {formError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+              {formError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full cursor-pointer rounded-lg bg-stone-900 py-2.5 text-sm font-semibold text-white hover:bg-stone-800 disabled:opacity-50"
+          >
+            {submitting
+              ? t.common.loading
+              : locale === 'de'
+                ? 'Konto fertigstellen'
+                : locale === 'zh'
+                  ? '完成注册并等待激活'
+                  : 'Complete registration'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void signOutUser()}
+            className="w-full cursor-pointer py-1 text-center text-xs font-medium text-stone-500 hover:text-stone-800"
+          >
+            {t.nav.signOut}
+          </button>
+        </form>
+
+        {showPrivacyModal && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4"
+            onClick={() => setShowPrivacyModal(false)}
+          >
+            <div
+              className="max-h-[85vh] w-full max-w-lg space-y-3 overflow-y-auto rounded-2xl border border-stone-200 bg-white p-6 text-xs leading-relaxed text-stone-700 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-stone-100 pb-2">
+                <h2 className="text-sm font-extrabold text-stone-900">
+                  {locale === 'de'
+                    ? 'Datenschutzhinweise (DSGVO) — Fun with Go Academy'
+                    : locale === 'zh'
+                      ? '隐私条款（DSGVO）— Fun with Go Academy'
+                      : 'Privacy Notice (GDPR) — Fun with Go Academy'}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowPrivacyModal(false)}
+                  className="cursor-pointer rounded px-2 py-0.5 text-stone-500 hover:bg-stone-100"
+                >
+                  ✕
+                </button>
+              </div>
+              <p>
+                {locale === 'de'
+                  ? 'Fun with Go Academy ist eine geschlossene Lernplattform für angemeldete Kursteilnehmerinnen und -teilnehmer. Daten werden in Europa (Firebase Firestore EU) gespeichert; andere Schüler sehen ausschließlich deinen Benutzernamen, echte Namen sind nur für Lehrkräfte sichtbar.'
+                  : locale === 'zh'
+                    ? 'Fun with Go Academy 是面向已报名学员的封闭教学平台，数据存储于欧洲区域（Firebase Firestore EU）；其他同学只看到你的公开用户名，真实姓名仅限老师核对与点名使用。'
+                    : 'Fun with Go Academy is a closed learning platform hosted in Europe (Firebase Firestore EU). Classmates only see your public username; real names are visible only to teachers.'}
+              </p>
+              <div className="flex justify-end pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPrivacyModal(false)}
+                  className="cursor-pointer rounded-lg bg-stone-900 px-4 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
+                >
+                  {t.common.close}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </main>
+  );
 }
 
 function formatAuthError(err: unknown, locale: 'en' | 'de' | 'zh', fallback: string): string {
@@ -279,28 +505,22 @@ function AcademyAuthView() {
   }
 
   return (
-    <main className="mx-auto max-w-md px-4 py-12">
-      <div className="rounded-2xl border border-stone-200 bg-white p-8 shadow-sm">
+    <main className="mx-auto max-w-md px-4 py-8">
+      <div className="rounded-2xl border border-stone-200 bg-white p-7 shadow-sm">
         <div className="text-center">
-          <div className="mb-3 flex flex-col items-center gap-1.5">
+          <div className="mb-2 flex flex-col items-center gap-1">
             <img
               src="/logo.png"
               alt=""
               aria-hidden="true"
-              className="h-14 w-auto object-contain"
+              className="h-12 w-auto object-contain"
             />
             <img
               src="/wordmark.png"
               alt={t.nav.brand}
-              className="h-11 w-auto object-contain"
+              className="h-10 w-auto object-contain"
             />
           </div>
-          <span className="inline-block rounded-full bg-stone-100 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-stone-700">
-            {t.academy.auth.badge}
-          </span>
-          <h1 className="mt-3 text-2xl font-bold text-stone-900">
-            {t.academy.auth.title}
-          </h1>
           <p className="mt-1 text-sm text-stone-600">
             {t.academy.auth.subtitle}
           </p>
@@ -642,12 +862,13 @@ function AcademyAuthView() {
 }
 
 function AcademyDashboard({ profile }: { profile: UserProfile }) {
-  const { t, tierLabel, roleLabel, statusLabel } = useI18n();
+  const { locale, t, tierLabel, roleLabel, statusLabel } = useI18n();
   const isStaff = profile.role === 'teacher' || profile.role === 'admin';
   const isAdmin = profile.role === 'admin';
 
   const [classes, setClasses] = useState<ClassDoc[]>([]);
   const [classesError, setClassesError] = useState<string | null>(null);
+  const [pendingStudents, setPendingStudents] = useState<UserProfile[]>([]);
 
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [className, setClassName] = useState('');
@@ -668,11 +889,6 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
     setEditRank(profile.rank);
   }, [profile.displayName, profile.rank]);
 
-  const [studentGameStats, setStudentGameStats] = useState({
-    played: 0,
-    won: 0,
-  });
-
   useEffect(() => {
     setClassesError(null);
     return subscribeToClassesForUser(
@@ -682,57 +898,43 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
     );
   }, [profile]);
 
-  const activeClassIdsKey = useMemo(
-    () =>
-      classes
-        .filter((c) => !c.archived)
-        .map((c) => c.id)
-        .sort()
-        .join(','),
-    [classes]
-  );
-
+  // Decision 2A: teachers & admins can see pending student registrations (including private realName) and activate them directly.
   useEffect(() => {
-    if (isStaff || !db) return;
-    const ids = classes
-      .filter((c) => !c.archived)
-      .map((c) => c.id)
-      .slice(0, 30);
-    if (ids.length === 0) {
-      setStudentGameStats({ played: 0, won: 0 });
+    if (!isStaff) {
+      setPendingStudents([]);
       return;
     }
-    let cancelled = false;
-    getDocs(query(collection(db, 'games'), where('classId', 'in', ids)))
-      .then((snap) => {
-        if (cancelled) return;
-        let played = 0;
-        let won = 0;
-        for (const d of snap.docs) {
-          const g = d.data() as GameDoc;
-          if (g.status !== 'finished') continue;
-          const isB = g.blackUid === profile.uid;
-          const isW = g.whiteUid === profile.uid;
-          if (!isB && !isW) continue;
-          played += 1;
-          if (
-            (isB && g.result?.startsWith('B+')) ||
-            (isW && g.result?.startsWith('W+'))
-          ) {
-            won += 1;
-          }
-        }
-        setStudentGameStats({ played, won });
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [isStaff, profile.uid, activeClassIdsKey]);
+    return subscribeToPendingStudents(
+      (list) => setPendingStudents(list),
+      () => {}
+    );
+  }, [isStaff]);
 
   function notify(msg: string, isErr = false) {
     setActionMessage(msg);
     setActionIsError(isErr);
+  }
+
+  async function handleApprovePendingStudent(student: UserProfile) {
+    setActionBusy(true);
+    setActionMessage(null);
+    try {
+      await setStudentStatus(student.uid, 'active');
+      notify(
+        locale === 'de'
+          ? `${student.displayName} wurde freigeschaltet.`
+          : locale === 'zh'
+            ? `已激活学员 ${student.displayName}。`
+            : `Activated ${student.displayName}.`
+      );
+    } catch (err: unknown) {
+      notify(
+        `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to activate student.'}`,
+        true
+      );
+    } finally {
+      setActionBusy(false);
+    }
   }
 
   async function handleCreateClass(e: FormEvent) {
@@ -767,11 +969,23 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
 
   async function handleSaveProfile(e: FormEvent) {
     e.preventDefault();
+    const clean = editName.trim();
+    if (clean.length < 2 || clean.includes('@')) {
+      notify(
+        locale === 'de'
+          ? 'Bitte wähle einen Benutzernamen (mind. 2 Zeichen, keine E-Mail-Adresse).'
+          : locale === 'zh'
+            ? '用户名需至少 2 个字符，且不能填写邮箱地址（含 @）。'
+            : 'Please choose a username (at least 2 characters, no email address).',
+        true
+      );
+      return;
+    }
     setActionBusy(true);
     setActionMessage(null);
     try {
       await updateOwnProfile(profile.uid, {
-        displayName: editName,
+        displayName: clean,
       });
       setEditingProfile(false);
       notify(t.academy.dashboard.profileUpdated);
@@ -789,18 +1003,21 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
   const archivedClasses = classes.filter((c) => c.archived);
 
   return (
-    <main className="mx-auto max-w-6xl space-y-8 px-4 py-10 sm:px-6">
+    <main className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6">
       <section className="flex flex-wrap items-start justify-between gap-4 rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
         <div>
-          <span className="inline-block rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wide text-emerald-800">
-            {roleLabel(profile.role)} · {statusLabel(profile.status)}
-          </span>
-          <h1 className="mt-2 text-2xl font-bold text-stone-900">
+          {isStaff && (
+            <span className="inline-block rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wide text-emerald-800">
+              {roleLabel(profile.role)} · {statusLabel(profile.status)}
+            </span>
+          )}
+          <h1 className="mt-1 text-2xl font-bold text-stone-900">
             Fun with Go Academy
           </h1>
           <p className="mt-1 text-sm text-stone-600">
             {t.academy.dashboard.signedInAs}{' '}
-            <strong>{profile.displayName}</strong> ({profile.email}) ·{' '}
+            <strong>{profile.displayName}</strong>
+            {isStaff && <> ({profile.email})</>} ·{' '}
             {t.academy.rankLabel} <strong>{profile.rank}</strong>
           </p>
         </div>
@@ -904,15 +1121,63 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
         </form>
       )}
 
-      {!isStaff && (
-        <StudentGrowthCard
-          uid={profile.uid}
-          gamesPlayed={studentGameStats.played}
-          gamesWon={studentGameStats.won}
-          lessonsCount={
-            new Set(activeClasses.flatMap((c) => c.assignedLectureIds)).size
-          }
-        />
+      {isStaff && pendingStudents.length > 0 && (
+        <section className="rounded-2xl border border-amber-200 bg-amber-50/70 p-5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-amber-950">
+              {locale === 'de'
+                ? `Neue Anmeldungen zur Freischaltung (${pendingStudents.length})`
+                : locale === 'zh'
+                  ? `待老师核对并激活的新学员（${pendingStudents.length}）`
+                  : `Pending Student Approvals (${pendingStudents.length})`}
+            </h2>
+            <span className="text-[11px] text-amber-800">
+              {locale === 'de'
+                ? 'Echte Namen sind nur für Lehrkräfte sichtbar'
+                : locale === 'zh'
+                  ? '真实姓名仅老师可见'
+                  : 'Real names visible to staff only'}
+            </span>
+          </div>
+          <div className="mt-3 divide-y divide-amber-200/70 rounded-xl border border-amber-200 bg-white">
+            {pendingStudents.map((stu) => (
+              <div
+                key={stu.uid}
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
+              >
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-stone-900">
+                      {stu.displayName}
+                    </span>
+                    {stu.realName && (
+                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                        {locale === 'de'
+                          ? `Echter Name: ${stu.realName}`
+                          : locale === 'zh'
+                            ? `真名：${stu.realName}`
+                            : `Real name: ${stu.realName}`}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-stone-500">{stu.email}</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() => void handleApprovePendingStudent(stu)}
+                  className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {locale === 'de'
+                    ? '✓ Freischalten'
+                    : locale === 'zh'
+                      ? '✓ 一键激活'
+                      : '✓ Activate'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       {/* Classes section */}

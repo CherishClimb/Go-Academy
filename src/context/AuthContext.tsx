@@ -9,10 +9,8 @@ import {
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db, isFirebaseConfigured } from '../config/firebase';
-import {
-  completeGoogleRedirectIfNeeded,
-  ensureUserProfile,
-} from '../services/authService';
+import { completeGoogleRedirectIfNeeded } from '../services/authService';
+import { clearOriginalGameCache } from '../services/originalGameService';
 import type { UserProfile } from '../types/models';
 
 interface AuthContextValue {
@@ -51,6 +49,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         unsubscribeProfile = null;
       }
 
+      clearOriginalGameCache();
       setFirebaseUser(user);
       setError(null);
 
@@ -67,12 +66,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         userRef,
         (snap) => {
           if (!snap.exists()) {
-            void ensureUserProfile(user).catch((err: unknown) => {
-              const message =
-                err instanceof Error ? err.message : 'Failed to create user profile.';
-              setError(message);
-              setLoading(false);
-            });
+            // Do NOT auto-create a bare profile here (avoids racing email registration and enforces Google consent onboarding — Codex M5 & Decision 1B).
+            setProfile(null);
+            setLoading(false);
             return;
           }
 
@@ -84,6 +80,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               typeof data.displayName === 'string'
                 ? data.displayName
                 : user.displayName ?? 'Go Student',
+            realName:
+              typeof data.realName === 'string' ? data.realName : undefined,
             role:
               data.role === 'admin' ||
               data.role === 'teacher' ||
@@ -92,6 +90,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 : 'student',
             status: data.status === 'active' ? 'active' : 'pending',
             rank: typeof data.rank === 'string' ? data.rank : '30k',
+            privacyAcceptedAt:
+              (data.privacyAcceptedAt as UserProfile['privacyAcceptedAt']) ?? null,
+            privacyVersion:
+              typeof data.privacyVersion === 'string'
+                ? data.privacyVersion
+                : undefined,
             createdAt: (data.createdAt as UserProfile['createdAt']) ?? null,
             updatedAt: (data.updatedAt as UserProfile['updatedAt']) ?? null,
           });

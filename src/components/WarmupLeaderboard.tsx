@@ -43,11 +43,14 @@ export function WarmupLeaderboard({
   durationSec,
   sessionKind = 'recap',
   currentUid,
+  studentSafeMode = false,
 }: {
   results: readonly WarmupResultEntry[];
   durationSec: number;
   sessionKind?: WarmupSessionKind;
   currentUid?: string;
+  /** Student-safe view (Decision 4A): shows medal cards without exposing other children's percentages or the full ranking table. */
+  studentSafeMode?: boolean;
 }) {
   const { t } = useI18n();
   const ranked = useMemo(
@@ -87,9 +90,11 @@ export function WarmupLeaderboard({
               >
                 <div className="flex items-center justify-between">
                   <span className="text-lg">{medal}</span>
-                  <span className="text-base font-extrabold text-stone-900">
-                    {entry.accuracyPct}%
-                  </span>
+                  {(!studentSafeMode || isMe) && (
+                    <span className="text-base font-extrabold text-stone-900">
+                      {entry.accuracyPct}%
+                    </span>
+                  )}
                 </div>
                 <p className="mt-1 truncate text-sm font-bold text-stone-900">
                   {entry.displayName}
@@ -99,10 +104,12 @@ export function WarmupLeaderboard({
                     </span>
                   )}
                 </p>
-                <p className="mt-0.5 text-[11px] text-stone-600">
-                  {entry.solvedCount}/{entry.totalPuzzles} · 🔥 {entry.streakBest} ·{' '}
-                  {formatElapsed(entry.elapsedSec)}
-                </p>
+                {(!studentSafeMode || isMe) && (
+                  <p className="mt-0.5 text-[11px] text-stone-600">
+                    {entry.solvedCount}/{entry.totalPuzzles} · 🔥 {entry.streakBest} ·{' '}
+                    {formatElapsed(entry.elapsedSec)}
+                  </p>
+                )}
                 {entry.prizes.length > 0 && (
                   <div className="mt-2 flex flex-wrap gap-1">
                     {entry.prizes.map((p) => (
@@ -116,7 +123,8 @@ export function WarmupLeaderboard({
         </div>
       )}
 
-      {/* Full Accuracy Rank Table */}
+      {/* Full Accuracy Rank Table (Staff view only — hidden in studentSafeMode per Decision 4A) */}
+      {!studentSafeMode && (
       <div className="overflow-x-auto rounded-xl border border-stone-200 bg-white">
         <table className="min-w-full divide-y divide-stone-200 text-left text-xs">
           <thead className="bg-stone-50 font-semibold uppercase tracking-wide text-stone-500">
@@ -169,6 +177,7 @@ export function WarmupLeaderboard({
           </tbody>
         </table>
       </div>
+      )}
     </div>
   );
 }

@@ -167,8 +167,9 @@ export function WarmupPage() {
           durationSec={warmup.durationSec}
           maxPlayerMoves={warmup.maxPlayerMoves}
           studentUid={profile.uid}
+          sessionId={warmup.sessionId}
           displayName={profile.displayName}
-          onComplete={(entry, reason) => void handleRunComplete(entry, reason)}
+          onComplete={handleRunComplete}
         />
       ) : (
         <div className="space-y-6">
@@ -267,6 +268,7 @@ export function WarmupPage() {
               durationSec={warmup.durationSec}
               sessionKind={warmup.sessionKind}
               currentUid={profile.uid}
+              studentSafeMode={profile.role === 'student'}
             />
           </section>
         </div>

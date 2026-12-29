@@ -162,6 +162,11 @@ function LiveMiniGameCard({
           <span className="font-mono text-[11px] font-semibold text-stone-500">
             {game.boardSize}×{game.boardSize} · #{game.moves.length}
           </span>
+          {game.endedEarlyUnfinished && (
+            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+              {t.games.judgedBadge}
+            </span>
+          )}
           {game.scoring?.disputeRequested && (
             <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
               ⚠️ {t.games.disputeBadge}
@@ -501,6 +506,31 @@ export function InClassMatchStage({
           ⚔️ {ic.studentPlayingBanner}
         </span>
         <div className="flex items-center gap-2 text-xs">
+          {myGame.status === 'active' && (
+            <button
+              type="button"
+              onClick={() => setConfirmMoveOn(toggleConfirmMoveEnabled())}
+              aria-pressed={confirmMoveOn}
+              className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                confirmMoveOn
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                  : 'border-stone-200 bg-white text-stone-500 hover:bg-stone-50'
+              }`}
+            >
+              {confirmMoveOn ? '🛡️ ' : '👆 '}
+              {locale === 'zh'
+                ? confirmMoveOn
+                  ? '防误触：开'
+                  : '防误触：关'
+                : locale === 'de'
+                  ? confirmMoveOn
+                    ? 'Doppelt tippen: an'
+                    : 'Doppelt tippen: aus'
+                  : confirmMoveOn
+                    ? '2-Tap: On'
+                    : '2-Tap: Off'}
+            </button>
+          )}
           <span className="font-mono font-semibold text-stone-500">
             {fmt(t.games.moveCount, { count: myGame.moves.length })}
           </span>
@@ -720,29 +750,6 @@ export function InClassMatchStage({
             <span className="font-semibold text-stone-600">
               {isMyTurn ? `✨ ${t.games.yourTurn}` : t.games.waitingOpponent}
             </span>
-            <button
-              type="button"
-              onClick={() => setConfirmMoveOn(toggleConfirmMoveEnabled())}
-              aria-pressed={confirmMoveOn}
-              className={`cursor-pointer rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition ${
-                confirmMoveOn
-                  ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
-                  : 'border-stone-200 bg-white text-stone-500 hover:bg-stone-50'
-              }`}
-            >
-              {confirmMoveOn ? '🛡️ ' : '👆 '}
-              {locale === 'zh'
-                ? confirmMoveOn
-                  ? '防误触开'
-                  : '防误触关'
-                : locale === 'de'
-                  ? confirmMoveOn
-                    ? '2× Tippen an'
-                    : '2× Tippen aus'
-                  : confirmMoveOn
-                    ? '2-Tap On'
-                    : '2-Tap Off'}
-            </button>
           </div>
           <div className="flex items-center gap-2">
             {isMyTurn && (

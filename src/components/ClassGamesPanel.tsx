@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { fmt, useI18n } from '../context/LanguageContext';
+import { subscribeToHomeHubConfig } from '../services/homeHubService';
 import type { BoardSize } from '../lib/goEngine';
 import { defaultKomiFor, type GoRuleset } from '../lib/goScoring';
 import {
@@ -59,7 +60,7 @@ export function ClassGamesPanel({
     sgf: string;
   }) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const navigate = useNavigate();
 
   const [games, setGames] = useState<GameDoc[]>([]);
@@ -82,9 +83,17 @@ export function ClassGamesPanel({
   const [editingTimeGameId, setEditingTimeGameId] = useState<string | null>(null);
   const [editingTimeValue, setEditingTimeValue] = useState('');
 
+  const [handicapEnabled, setHandicapEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeToHomeHubConfig((cfg) => {
+      setHandicapEnabled(cfg.handicapEnabled);
+      if (!cfg.handicapEnabled) setHandicap(0);
+    });
+  }, []);
 
   useEffect(() => {
     return subscribeToClassGames(
@@ -94,7 +103,7 @@ export function ClassGamesPanel({
     );
   }, [classDoc.id]);
 
-  const maxHandicap = boardSize === 9 ? 5 : 9;
+  const maxHandicap = boardSize === 9 ? 4 : boardSize === 13 ? 6 : 9;
   const handicapOptions = [0, 2, 3, 4, 5, 6, 7, 8, 9].filter(
     (h) => h <= maxHandicap
   );
@@ -118,12 +127,13 @@ export function ClassGamesPanel({
     setFeedback(null);
     setNotice(null);
     try {
+      const effectiveHandicap = handicapEnabled ? handicap : 0;
       const gameId = await createOpenGame({
         classId: classDoc.id,
         boardSize,
         ruleset,
-        handicap,
-        komi: defaultKomiFor(ruleset, handicap),
+        handicap: effectiveHandicap,
+        komi: defaultKomiFor(ruleset, effectiveHandicap),
         timeControl: CLOCK_PRESETS[clockPreset],
         creatorUid: profile.uid,
         creatorName: profile.displayName,
@@ -151,6 +161,7 @@ export function ClassGamesPanel({
     setFeedback(null);
     setNotice(null);
     try {
+      const effectiveHandicap = handicapEnabled ? handicap : 0;
       await createScheduledGame({
         classId: classDoc.id,
         actorUid: profile.uid,
@@ -160,8 +171,8 @@ export function ClassGamesPanel({
         whiteName: white.displayName,
         boardSize,
         ruleset,
-        handicap,
-        komi: defaultKomiFor(ruleset, handicap),
+        handicap: effectiveHandicap,
+        komi: defaultKomiFor(ruleset, effectiveHandicap),
         timeControl: CLOCK_PRESETS[clockPreset],
         scheduledTime: routineTime.trim() || null,
       });
@@ -191,10 +202,14 @@ export function ClassGamesPanel({
     setFeedback(null);
     setNotice(null);
     try {
-      const { pairs } = pairStudentsByRank(enrolledStudents, boardSize);
+      const { pairs, byeStudent } = pairStudentsByRank(enrolledStudents, boardSize);
       let created = 0;
       for (const pair of pairs) {
-        const pairHandicap = handicap > 0 ? handicap : pair.suggestedHandicap;
+        const pairHandicap = handicapEnabled
+          ? handicap > 0
+            ? handicap
+            : pair.suggestedHandicap
+          : 0;
         await createScheduledGame({
           classId: classDoc.id,
           actorUid: profile.uid,
@@ -212,7 +227,18 @@ export function ClassGamesPanel({
         created += 1;
       }
       setFormMode('none');
-      setNotice(fmt(t.games.autoPairPublishedNotice, { count: created }));
+      const baseMsg = fmt(t.games.autoPairPublishedNotice, { count: created });
+      setNotice(
+        byeStudent
+          ? `${baseMsg} (${
+              locale === 'de'
+                ? `Spielfrei: ${byeStudent.displayName}`
+                : locale === 'zh'
+                  ? `本轮轮空：${byeStudent.displayName}`
+                  : `Bye: ${byeStudent.displayName}`
+            })`
+          : baseMsg
+      );
     } catch (err: unknown) {
       setFeedback(
         `Error: ${err instanceof Error ? err.message : 'Failed to auto-pair.'}`
@@ -672,24 +698,26 @@ export function ClassGamesPanel({
                 <option value="japanese">{t.games.rulesets.japanese}</option>
               </select>
             </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-stone-700">
-                {t.games.handicapLabel}
-              </label>
-              <select
-                value={handicap}
-                onChange={(e) => setHandicap(Number(e.target.value))}
-                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
-              >
-                {handicapOptions.map((h) => (
-                  <option key={h} value={h}>
-                    {h === 0
-                      ? t.games.handicapEven
-                      : fmt(t.games.handicapN, { n: h })}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {handicapEnabled && (
+              <div>
+                <label className="block text-[11px] font-semibold text-stone-700">
+                  {t.games.handicapLabel}
+                </label>
+                <select
+                  value={handicap}
+                  onChange={(e) => setHandicap(Number(e.target.value))}
+                  className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  {handicapOptions.map((h) => (
+                    <option key={h} value={h}>
+                      {h === 0
+                        ? t.games.handicapEven
+                        : fmt(t.games.handicapN, { n: h })}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div>
               <label className="block text-[11px] font-semibold text-stone-700">
                 {t.games.clockLabel}
@@ -765,24 +793,26 @@ export function ClassGamesPanel({
                 <option value="japanese">{t.games.rulesets.japanese}</option>
               </select>
             </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-stone-700">
-                {t.games.handicapLabel}
-              </label>
-              <select
-                value={handicap}
-                onChange={(e) => setHandicap(Number(e.target.value))}
-                className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
-              >
-                {handicapOptions.map((h) => (
-                  <option key={h} value={h}>
-                    {h === 0
-                      ? t.games.handicapEven
-                      : fmt(t.games.handicapN, { n: h })}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {handicapEnabled && (
+              <div>
+                <label className="block text-[11px] font-semibold text-stone-700">
+                  {t.games.handicapLabel}
+                </label>
+                <select
+                  value={handicap}
+                  onChange={(e) => setHandicap(Number(e.target.value))}
+                  className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  {handicapOptions.map((h) => (
+                    <option key={h} value={h}>
+                      {h === 0
+                        ? t.games.handicapEven
+                        : fmt(t.games.handicapN, { n: h })}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div>
               <label className="block text-[11px] font-semibold text-stone-700">
                 {t.games.clockLabel}
