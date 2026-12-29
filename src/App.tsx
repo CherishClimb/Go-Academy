@@ -60,13 +60,27 @@ class RouteErrorBoundary extends Component<
 
   render() {
     if (this.state.error) {
+      const lang =
+        typeof window !== 'undefined'
+          ? window.localStorage.getItem('fwga_locale') || 'de'
+          : 'de';
+      const title =
+        lang === 'zh'
+          ? '页面已更新或连接暂时中断'
+          : lang === 'en'
+            ? 'Page updated or connection interrupted'
+            : 'Seite aktualisiert oder Verbindung unterbrochen';
+      const reloadLabel =
+        lang === 'zh'
+          ? '重新加载页面'
+          : lang === 'en'
+            ? 'Reload Page'
+            : 'Seite neu laden';
       return (
         <main className="mx-auto max-w-lg px-4 py-16 text-center">
           <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
-            <h1 className="text-base font-bold text-stone-900">
-              Page updated or connection interrupted
-            </h1>
-            <p className="mt-2 text-xs text-stone-500">
+            <h1 className="text-base font-bold text-stone-900">{title}</h1>
+            <p className="mt-2 font-mono text-xs text-stone-500">
               {this.state.error.message}
             </p>
             <button
@@ -74,7 +88,7 @@ class RouteErrorBoundary extends Component<
               onClick={() => window.location.reload()}
               className="mt-4 cursor-pointer rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800"
             >
-              Reload Page
+              {reloadLabel}
             </button>
           </div>
         </main>

@@ -41,11 +41,12 @@ test('round-trips arbitrary setup stones, removals and unknown properties', () =
   assert.deepEqual(parsed.tree.nodes.sgf0.sgfProperties, { XX: ['a]\\b'] });
 });
 
-test('exports a finished game with pass entries and names', () => {
-  const sgf = exportGameToSgf({ boardSize: 9, handicap: 0, komi: 6.5,
+test('exports a finished game with pass entries, ruleset, and names', () => {
+  const sgf = exportGameToSgf({ boardSize: 9, handicap: 0, komi: 6.5, ruleset: 'japanese',
     blackName: 'B', whiteName: 'W', result: 'Finished (mutual pass)', moves: [
       { type: 'play', color: 'B', x: 0, y: 0 }, { type: 'pass', color: 'W' }, { type: 'pass', color: 'B' },
     ] });
+  assert.match(sgf, /RU\[Japanese\]/);
   assert.match(sgf, /;W\[\];B\[\]/);
   assert.doesNotMatch(sgf, /HA\[0\]/);
   const parsed = parseSgf(sgf);

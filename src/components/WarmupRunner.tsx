@@ -362,19 +362,24 @@ export function WarmupRunner({
         });
       }
 
-      const tid = window.setTimeout(() => {
-        if (currentIdx + 1 >= puzzles.length) {
-          finishSession('completed');
-        } else {
-          loadPuzzleAt(currentIdx + 1);
-        }
-      }, 750);
-      timerIdsRef.current.push(tid);
+      // In classroom recap ('set') mode, keep the solved board visible until the child taps Next
+      // so they can actually absorb the winning move & explanation (Claude P2-4); in speed Rush, auto-advance.
+      if (mode === 'rush') {
+        const tid = window.setTimeout(() => {
+          if (currentIdx + 1 >= puzzles.length) {
+            finishSession('completed');
+          } else {
+            loadPuzzleAt(currentIdx + 1);
+          }
+        }, 650);
+        timerIdsRef.current.push(tid);
+      }
       void puzzleId;
     },
     [
       t.classPage.warmup.runner.statusCorrect,
       soundEnabled,
+      mode,
       currentIdx,
       puzzles.length,
       finishSession,
@@ -589,9 +594,6 @@ export function WarmupRunner({
             duration: durationLabel,
           })}
         </p>
-        <p className="mt-3 rounded-xl border border-stone-200 bg-stone-50 px-3.5 py-2.5 text-left text-xs leading-relaxed text-stone-600">
-          {t.classPage.warmup.runner.katagoNote}
-        </p>
         <button
           type="button"
           onClick={handleBegin}
@@ -773,11 +775,15 @@ export function WarmupRunner({
                 if (currentIdx + 1 >= puzzles.length) finishSession('completed');
                 else loadPuzzleAt(currentIdx + 1);
               }}
-              className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-stone-800"
+              className={`cursor-pointer rounded-lg px-4 py-1.5 text-xs font-bold text-white transition ${
+                puzzleState === 'solved'
+                  ? 'bg-emerald-600 shadow-sm ring-2 ring-emerald-300 hover:bg-emerald-700'
+                  : 'bg-stone-900 hover:bg-stone-800'
+              }`}
             >
               {currentIdx + 1 >= puzzles.length
                 ? t.classPage.warmup.runner.finishBtn
-                : t.classPage.warmup.runner.nextBtn}
+                : `${t.classPage.warmup.runner.nextBtn} →`}
             </button>
           </div>
         </div>

@@ -432,6 +432,8 @@ export function isCloudAutoAnalysisConfigured(): boolean {
   return Boolean(url && url.trim().startsWith('http'));
 }
 
+const inFlightCloudAnalysisIds = new Set<string>();
+
 /**
  * Phase-2 Cloud Run GPU 1-click auto-analysis hook (requires VITE_ANALYSIS_API_URL).
  * Sends ONLY raw SGF moves (no student PII) + Firebase ID token for teacher/admin verification.
@@ -451,6 +453,10 @@ export async function requestCloudAutoAnalysis(input: {
       message: 'CLOUD_NOT_CONFIGURED',
     };
   }
+  if (inFlightCloudAnalysisIds.has(input.analysisId)) {
+    throw new Error('This game is already being analyzed — please wait for it to finish.');
+  }
+  inFlightCloudAnalysisIds.add(input.analysisId);
   const url = `${endpoint.replace(/\/+$/, '')}/analyze`;
   const bodyStr = JSON.stringify({
     analysisId: input.analysisId,
@@ -460,8 +466,9 @@ export async function requestCloudAutoAnalysis(input: {
     maxMoments: input.maxMoments ?? 5,
   });
 
-  const maxAttempts = 2;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+  try {
+    const maxAttempts = 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const controller = new AbortController();
     const timeoutId = globalThis.setTimeout(() => controller.abort(), 240_000);
     try {
@@ -532,6 +539,9 @@ export async function requestCloudAutoAnalysis(input: {
     }
   }
   throw new Error('Analysis request failed after retry.');
+  } finally {
+    inFlightCloudAnalysisIds.delete(input.analysisId);
+  }
 }
 
 export async function updateGameMomentMeta(input: {

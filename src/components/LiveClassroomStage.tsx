@@ -16,6 +16,10 @@ import { WarmupLeaderboard } from './WarmupLeaderboard';
 import { WarmupRunner } from './WarmupRunner';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { formatStudentObjective } from '../lib/localizePuzzleText';
+import {
+  defaultBoardSizeForTier,
+  pairStudentsByRank,
+} from '../lib/rankPairing';
 import { replayVariationToStep } from '../lib/authorPlayback';
 import {
   defaultKomiFor,
@@ -419,7 +423,8 @@ export function LiveClassroomStage({
   const [consoleTab, setConsoleTab] = useState<
     'poll' | 'trial' | 'recap' | 'play'
   >('poll');
-  const [showPickNames, setShowPickNames] = useState(true);
+  // Anonymous poll counts by default so kids aren't publicly marked red in front of classmates (Claude P1-8)
+  const [showPickNames, setShowPickNames] = useState(false);
   const [selectedTrialStudentUid, setSelectedTrialStudentUid] = useState('');
   const [recapDuration, setRecapDuration] = useState<WarmupDurationSec>(180);
   const [recapMode, setRecapMode] = useState<WarmupMode>('set');
@@ -432,7 +437,9 @@ export function LiveClassroomStage({
   const [classGames, setClassGames] = useState<GameDoc[]>([]);
   const [playBlackUid, setPlayBlackUid] = useState('');
   const [playWhiteUid, setPlayWhiteUid] = useState('');
-  const [playBoardSize, setPlayBoardSize] = useState<BoardSize>(19);
+  const [playBoardSize, setPlayBoardSize] = useState<BoardSize>(() =>
+    defaultBoardSizeForTier(classDoc.tier)
+  );
   const [playRuleset, setPlayRuleset] = useState<GoRuleset>('chinese');
   const [playHandicap, setPlayHandicap] = useState<number>(0);
   const [playClock, setPlayClock] = useState<'none' | 'fast' | 'standard'>(
@@ -453,6 +460,7 @@ export function LiveClassroomStage({
   const classroomJudgeAbortRef = useRef<AbortController | null>(null);
 
   // Shared UI status
+  const [previewOnly, setPreviewOnly] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -683,8 +691,10 @@ export function LiveClassroomStage({
       lectureId: string | null,
       overrideStones?: BoardStone[],
       overrideLastMove?: BoardPoint | null,
-      overrideToPlay?: StoneColor
+      overrideToPlay?: StoneColor,
+      forceBroadcast = false
     ) => {
+      if (previewOnly && !forceBroadcast) return;
       setError(null);
       try {
         const crop = zoomLocal ? computePuzzleCrop(puzzle) : null;
@@ -713,6 +723,7 @@ export function LiveClassroomStage({
     [
       classDoc.id,
       profile.uid,
+      previewOnly,
       zoomLocal,
       computePuzzleCrop,
       classroom?.handRaises,
@@ -722,7 +733,12 @@ export function LiveClassroomStage({
 
   // Broadcast SGF board at moveIndex
   const broadcastSgfState = useCallback(
-    async (sgfState: LoadedSgfState, moveIndex: number) => {
+    async (
+      sgfState: LoadedSgfState,
+      moveIndex: number,
+      forceBroadcast = false
+    ) => {
+      if (previewOnly && !forceBroadcast) return;
       const snap = sgfBoardAtMove(sgfState, moveIndex);
       setError(null);
       try {
@@ -753,6 +769,7 @@ export function LiveClassroomStage({
     [
       classDoc.id,
       profile.uid,
+      previewOnly,
       classroom?.moveNumberMode,
       classroom?.handRaises,
       classroom?.lastStarAward,
@@ -1592,15 +1609,18 @@ export function LiveClassroomStage({
     }
 
     // 1) Student placing B or W stone while teacher granted trial sandbox permission
+    // Automatically alternates Black <-> White after each move (Claude P2-6)
     if (isMyTrialTurn) {
       if (computedLiveBoard.stones.some((s) => s.x === x && s.y === y)) return;
+      const moveColor = studentStoneColor;
       try {
         playStoneClick();
         await appendTrialMove(classDoc.id, profile.uid, profile.displayName, {
           x,
           y,
-          color: studentStoneColor,
+          color: moveColor,
         });
+        setStudentStoneColor(moveColor === 'B' ? 'W' : 'B');
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -2172,22 +2192,22 @@ export function LiveClassroomStage({
     setNotice(null);
     try {
       await archivePreviousInClassGamesFor(enrolledStudents.map((s) => s.uid));
-      const shuffled = [...enrolledStudents].sort(() => Math.random() - 0.5);
+      const { pairs } = pairStudentsByRank(enrolledStudents, playBoardSize);
       let count = 0;
-      for (let i = 0; i + 1 < shuffled.length; i += 2) {
-        const b = shuffled[i];
-        const w = shuffled[i + 1];
+      for (const pair of pairs) {
+        const pairHandicap =
+          playHandicap > 0 ? playHandicap : pair.suggestedHandicap;
         await createInClassGame({
           classId: classDoc.id,
           actorUid: profile.uid,
-          blackUid: b.uid,
-          blackName: b.displayName,
-          whiteUid: w.uid,
-          whiteName: w.displayName,
+          blackUid: pair.black.uid,
+          blackName: pair.black.displayName,
+          whiteUid: pair.white.uid,
+          whiteName: pair.white.displayName,
           boardSize: playBoardSize,
           ruleset: playRuleset,
-          handicap: playHandicap,
-          komi: defaultKomiFor(playRuleset, playHandicap),
+          handicap: pairHandicap,
+          komi: defaultKomiFor(playRuleset, pairHandicap),
           timeControl: IN_CLASS_CLOCKS[playClock],
         });
         count += 1;
@@ -2405,9 +2425,9 @@ export function LiveClassroomStage({
             </p>
           </div>
         ) : (
-          <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-xs sm:p-5">
+          <div className="rounded-2xl border border-stone-200 bg-white p-3 shadow-xs sm:p-4">
             {/* Minimal top status bar (Students never see raw SGF filenames — only clean source tag + turn + objective) */}
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {classroom.sourceCategory && (
@@ -2501,8 +2521,48 @@ export function LiveClassroomStage({
               </div>
             )}
 
-            {/* Clean Large Board */}
-            <div className="mx-auto w-full max-w-[min(100%,calc(100vh-220px))]">
+            {/* Student 1-Move Poll Text Prompt & Personal Reveal Feedback (Claude P1-8) */}
+            {classroom.mode === 'poll' && livePoll && (
+              <div
+                className={`mb-2 rounded-xl border px-3 py-2 text-xs font-semibold ${
+                  livePoll.revealToStudents && myPollPick
+                    ? myPollPick.isCorrect
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                      : 'border-amber-300 bg-amber-50 text-amber-950'
+                    : 'border-amber-200 bg-amber-50/70 text-amber-950'
+                }`}
+              >
+                {livePoll.revealToStudents ? (
+                  myPollPick ? (
+                    myPollPick.isCorrect ? (
+                      <span>✓ {ls.correctLabel}</span>
+                    ) : (
+                      <span>💡 {ls.keepThinkingLabel}</span>
+                    )
+                  ) : (
+                    <span>
+                      {locale === 'zh'
+                        ? '已揭晓本手答案'
+                        : locale === 'de'
+                          ? 'Lösung aufgedeckt'
+                          : 'Answer revealed'}
+                    </span>
+                  )
+                ) : myPollPick ? (
+                  <span>
+                    ✓{' '}
+                    {fmt(ls.studentPickedAt, {
+                      coord: `(${myPollPick.x + 1}, ${myPollPick.y + 1})`,
+                    })}
+                  </span>
+                ) : (
+                  <span>🎯 {ls.studentPollPrompt}</span>
+                )}
+              </div>
+            )}
+
+            {/* Clean Large Board (viewport-height fitted so full board + Raise Hand fit on iPad landscape — Claude P1-1) */}
+            <div className="mx-auto w-full max-w-[min(100%,calc(100vh-250px))]">
               <AuthorGoBoard
                 boardSize={classroom.boardSize}
                 stones={computedLiveBoard.stones}
@@ -2516,9 +2576,7 @@ export function LiveClassroomStage({
                 studentPicks={visibleBoardPicks}
                 annotations={classroom.markers}
                 moveNumbers={visibleMoveNumbers}
-                showPickNames={Boolean(
-                  classroom.mode === 'poll' && livePoll?.revealToStudents
-                )}
+                showPickNames={false}
                 interactive={isPollActive || isMyTrialTurn}
                 activeTool="play"
                 playColor={
@@ -2529,9 +2587,9 @@ export function LiveClassroomStage({
               />
             </div>
 
-            {/* Minimal Bottom Action Bar for Student */}
+            {/* Pinned Bottom Action Bar for Student */}
             {!isPollActive && !isMyTrialTurn && (
-              <div className="mt-4 flex items-center justify-center">
+              <div className="mt-2.5 flex items-center justify-center">
                 <button
                   type="button"
                   onClick={() => void handleToggleHandRaise()}
@@ -2853,6 +2911,57 @@ export function LiveClassroomStage({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
+              {/* Preview-vs-Broadcast Toggle (Claude P1-6) */}
+              <button
+                type="button"
+                onClick={() => setPreviewOnly((v) => !v)}
+                className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                  previewOnly
+                    ? 'bg-amber-500 text-white shadow-2xs'
+                    : 'border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                }`}
+              >
+                {previewOnly
+                  ? locale === 'zh'
+                    ? '🔒 仅预览（暂不广播）'
+                    : locale === 'de'
+                      ? '🔒 Vorschau (privat)'
+                      : '🔒 Preview Only'
+                  : locale === 'zh'
+                    ? '📡 实时同步全班'
+                    : locale === 'de'
+                      ? '📡 Live an alle'
+                      : '📡 Live Sync On'}
+              </button>
+              {previewOnly && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewOnly(false);
+                    if (loadedSgf) {
+                      void broadcastSgfState(loadedSgf, loadedSgf.moveIndex, true);
+                    } else if (lecturePuzzles[puzzleIdx]) {
+                      void broadcastPuzzle(
+                        lecturePuzzles[puzzleIdx],
+                        puzzleIdx,
+                        selectedLectureId || null,
+                        undefined,
+                        undefined,
+                        undefined,
+                        true
+                      );
+                    }
+                  }}
+                  className="cursor-pointer rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white shadow-2xs hover:bg-emerald-700"
+                >
+                  📡{' '}
+                  {locale === 'zh'
+                    ? '推送当前盘面'
+                    : locale === 'de'
+                      ? 'An alle senden'
+                      : 'Send to Class'}
+                </button>
+              )}
               {classroom && (
                 <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-xs font-semibold text-stone-700">
                   {classroom.toPlay === 'B'
@@ -2908,8 +3017,8 @@ export function LiveClassroomStage({
                 <div
                   className={`mx-auto w-full ${
                     loadedSgf
-                      ? 'max-w-[min(100%,calc(100vh-265px))]'
-                      : 'max-w-[min(100%,calc(100vh-190px))]'
+                      ? 'max-w-[min(100%,calc(100vh-280px))]'
+                      : 'max-w-[min(100%,calc(100vh-235px))]'
                   }`}
                 >
                   <AuthorGoBoard
@@ -3711,11 +3820,23 @@ export function LiveClassroomStage({
                         count: classroom.trialMoves.length,
                       })}
                     </p>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleRevokeStudentTrial(false)}
+                        className="flex-1 cursor-pointer rounded-lg border border-emerald-400 bg-white px-2.5 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-50"
+                      >
+                        ✓{' '}
+                        {locale === 'zh'
+                          ? '结束并保留变化'
+                          : locale === 'de'
+                            ? 'Stellung behalten'
+                            : 'End & Keep Board'}
+                      </button>
                       <button
                         type="button"
                         onClick={() => void handleRevokeStudentTrial(true)}
-                        className="flex-1 rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
+                        className="flex-1 cursor-pointer rounded-lg bg-stone-900 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
                       >
                         ↺ {ls.endTrialAndResetBtn}
                       </button>

@@ -3,8 +3,7 @@ import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
 import {
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
   type Firestore,
 } from 'firebase/firestore';
 
@@ -39,13 +38,11 @@ if (isFirebaseConfigured) {
   app = initializeApp(firebaseConfig);
   auth = getAuth(app);
   try {
-    // Auto-detect long polling avoids WebChannel hangs on Windows/proxy/firewall networks;
-    // persistent multi-tab IndexedDB cache makes entering classes/games instant & cuts reads!
+    // Memory-only cache keeps active sessions fast while ensuring zero sensitive child records
+    // remain persisted on shared classroom browsers after sign-out or tab close (Codex P1-15).
     db = initializeFirestore(app, {
       experimentalAutoDetectLongPolling: true,
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      }),
+      localCache: memoryLocalCache(),
     });
   } catch {
     try {

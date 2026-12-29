@@ -165,6 +165,11 @@ export async function completeGoogleRedirectIfNeeded(): Promise<void> {
 }
 
 export async function signOutUser(): Promise<void> {
+  try {
+    sessionStorage.clear();
+  } catch {
+    // ignore storage errors
+  }
   if (!auth) return;
   await signOut(auth);
 }

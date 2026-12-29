@@ -12,6 +12,11 @@ import {
   judgePositionFromEstimate,
   replayPositionWithCaptures,
 } from '../lib/goScoring';
+import {
+  isConfirmMoveEnabled,
+  subscribeConfirmMoveEnabled,
+  toggleConfirmMoveEnabled,
+} from '../lib/confirmMovePref';
 import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
 import { estimateBoardWithCpuFallback } from '../services/scoreService';
 import {
@@ -271,8 +276,12 @@ export function InClassMatchStage({
   games,
   onReviewOnBigBoard,
 }: InClassMatchStageProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const ic = t.classPage.liveStage.inClassPlay;
+  const [confirmMoveOn, setConfirmMoveOn] = useState<boolean>(() =>
+    isConfirmMoveEnabled()
+  );
+  useEffect(() => subscribeConfirmMoveEnabled(setConfirmMoveOn), []);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const [judgingEndGame, setJudgingEndGame] = useState(false);
@@ -696,6 +705,7 @@ export function InClassMatchStage({
           lastMove={myBoardData.lastMove}
           deadStones={myGame.scoring?.deadStones ?? []}
           interactive={isMyTurn || isScoring}
+          confirmBeforePlace={confirmMoveOn && myGame.status === 'active'}
           activeTool="play"
           playColor={myGame.toPlay}
           onPointAction={handlePointClick}
@@ -706,9 +716,34 @@ export function InClassMatchStage({
       {/* Controls */}
       {myGame.status === 'active' && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-2.5 text-xs">
-          <span className="font-semibold text-stone-600">
-            {isMyTurn ? `✨ ${t.games.yourTurn}` : t.games.waitingOpponent}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-stone-600">
+              {isMyTurn ? `✨ ${t.games.yourTurn}` : t.games.waitingOpponent}
+            </span>
+            <button
+              type="button"
+              onClick={() => setConfirmMoveOn(toggleConfirmMoveEnabled())}
+              aria-pressed={confirmMoveOn}
+              className={`cursor-pointer rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition ${
+                confirmMoveOn
+                  ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
+                  : 'border-stone-200 bg-white text-stone-500 hover:bg-stone-50'
+              }`}
+            >
+              {confirmMoveOn ? '🛡️ ' : '👆 '}
+              {locale === 'zh'
+                ? confirmMoveOn
+                  ? '防误触开'
+                  : '防误触关'
+                : locale === 'de'
+                  ? confirmMoveOn
+                    ? '2× Tippen an'
+                    : '2× Tippen aus'
+                  : confirmMoveOn
+                    ? '2-Tap On'
+                    : '2-Tap Off'}
+            </button>
+          </div>
           <div className="flex items-center gap-2">
             {isMyTurn && (
               <button

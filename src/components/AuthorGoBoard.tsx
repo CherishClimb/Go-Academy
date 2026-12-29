@@ -1,4 +1,4 @@
-import { memo, useId, useMemo, useState, type MouseEvent } from 'react';
+import { memo, useEffect, useId, useMemo, useState, type MouseEvent } from 'react';
 import type { StoneColor } from '../types/curriculum';
 import type { FocusBox } from '../types/puzzle';
 
@@ -174,6 +174,8 @@ interface AuthorGoBoardProps {
   /** Whether to show student initial/name on single-student pick bubbles (default true). */
   showPickNames?: boolean;
   interactive?: boolean;
+  /** Optional anti-misclick mode (default false): 1st click previews a ghost stone, 2nd click confirms placement. */
+  confirmBeforePlace?: boolean;
   activeTool?: BoardTool;
   /** Used for hover ghost preview color when activeTool === 'play'. */
   playColor?: StoneColor;
@@ -200,6 +202,7 @@ export const AuthorGoBoard = memo(function AuthorGoBoard({
   studentPicks = [],
   showPickNames = true,
   interactive = false,
+  confirmBeforePlace = false,
   activeTool = 'B',
   playColor = 'B',
   onPointAction,
@@ -209,6 +212,11 @@ export const AuthorGoBoard = memo(function AuthorGoBoard({
   const blackGradId = `${gradId}-b`;
   const whiteGradId = `${gradId}-w`;
   const [hoverPoint, setHoverPoint] = useState<BoardPoint | null>(null);
+  const [pendingPoint, setPendingPoint] = useState<BoardPoint | null>(null);
+
+  useEffect(() => {
+    setPendingPoint(null);
+  }, [stones, playColor, confirmBeforePlace, interactive]);
 
   const bounds = useMemo<ViewportBounds>(() => {
     if (!cropBounds) {
@@ -450,14 +458,33 @@ export const AuthorGoBoard = memo(function AuthorGoBoard({
             hoverPoint.x === x &&
             hoverPoint.y === y;
 
+          const isPendingConfirm =
+            interactive &&
+            confirmBeforePlace &&
+            !stoneColor &&
+            pendingPoint !== null &&
+            pendingPoint.x === x &&
+            pendingPoint.y === y;
+
+          const handleLeftClick = () => {
+            if (!interactive || !onPointAction) return;
+            if (confirmBeforePlace && !stoneColor && activeTool === 'play') {
+              if (pendingPoint && pendingPoint.x === x && pendingPoint.y === y) {
+                setPendingPoint(null);
+                onPointAction(x, y, 'left');
+              } else {
+                setPendingPoint({ x, y });
+              }
+              return;
+            }
+            setPendingPoint(null);
+            onPointAction(x, y, 'left');
+          };
+
           return (
             <g
               key={key}
-              onClick={
-                interactive && onPointAction
-                  ? () => onPointAction(x, y, 'left')
-                  : undefined
-              }
+              onClick={interactive && onPointAction ? handleLeftClick : undefined}
               onContextMenu={(e) => handleContextMenu(e, x, y)}
               onMouseEnter={
                 interactive ? () => setHoverPoint({ x, y }) : undefined
@@ -472,8 +499,32 @@ export const AuthorGoBoard = memo(function AuthorGoBoard({
                 fill="transparent"
               />
 
+              {/* Two-tap confirmation ghost preview (only when confirmBeforePlace is toggled ON) */}
+              {isPendingConfirm && ghostColor && (
+                <>
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={cell * 0.48}
+                    fill="none"
+                    stroke="#059669"
+                    strokeWidth={2.2}
+                    strokeDasharray="4 2"
+                  />
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={cell * 0.43}
+                    fill={ghostColor === 'B' ? '#1c1917' : '#ffffff'}
+                    opacity={0.78}
+                    stroke={ghostColor === 'B' ? '#059669' : '#1c1917'}
+                    strokeWidth={1.2}
+                  />
+                </>
+              )}
+
               {/* Hover ghost preview */}
-              {isHover && !stoneColor && ghostColor && (
+              {isHover && !isPendingConfirm && !stoneColor && ghostColor && (
                 <circle
                   cx={cx}
                   cy={cy}

@@ -7,6 +7,7 @@ export interface SgfMetadata {
   boardSize: BoardSize;
   handicap: number;
   komi: number;
+  ruleset?: 'chinese' | 'japanese';
   blackName: string;
   whiteName: string;
   result: string;
@@ -32,7 +33,9 @@ export function exportTreeToSgf(tree: GameTreeState, info: Partial<SgfMetadata> 
     throw new Error('Handicap must match root AB stone count; use handicap 0 for a free setup.');
   }
   const header = `FF[4]GM[1]CA[UTF-8]SZ[${tree.boardSize}]`
-    + (tree.handicap >= 2 ? `HA[${tree.handicap}]` : '') + `KM[${metadata.komi}]`
+    + (tree.handicap >= 2 ? `HA[${tree.handicap}]` : '')
+    + (metadata.ruleset ? `RU[${metadata.ruleset === 'japanese' ? 'Japanese' : 'Chinese'}]` : '')
+    + `KM[${metadata.komi}]`
     + property('PB', simpleText(metadata.blackName)) + property('PW', simpleText(metadata.whiteName))
     + (metadata.result ? property('RE', simpleText(metadata.result)) : '');
   const emitNode = (node: BoardNode): string => {
@@ -76,7 +79,7 @@ export function exportTreeToSgf(tree: GameTreeState, info: Partial<SgfMetadata> 
 }
 
 export function exportGameToSgf(game: {
-  boardSize: BoardSize; handicap: number; komi: number;
+  boardSize: BoardSize; handicap: number; komi: number; ruleset?: 'chinese' | 'japanese';
   moves: readonly GameMove[]; blackName: string; whiteName: string | null; result: string | null;
 }): string {
   const tree = createRoot(game.boardSize, game.handicap);
@@ -86,8 +89,13 @@ export function exportGameToSgf(game: {
     tree.nodes[id] = { id, parentId: tree.activeNodeId, children: [], markers: [], move };
     tree.activeNodeId = id;
   }
-  return exportTreeToSgf(tree, { komi: game.komi, blackName: game.blackName,
-    whiteName: game.whiteName ?? '', result: game.result ?? '' });
+  return exportTreeToSgf(tree, {
+    komi: game.komi,
+    ...(game.ruleset ? { ruleset: game.ruleset } : {}),
+    blackName: game.blackName,
+    whiteName: game.whiteName ?? '',
+    result: game.result ?? '',
+  });
 }
 
 const MANAGED = new Set(['FF', 'GM', 'CA', 'SZ', 'HA', 'KM', 'PB', 'PW', 'RE',

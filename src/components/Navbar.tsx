@@ -137,9 +137,11 @@ export function Navbar() {
                 <p className="text-xs font-semibold text-stone-900">
                   {profile.displayName}
                 </p>
-                <p className="text-[11px] uppercase tracking-wide text-stone-500">
-                  {roleLabel(profile.role)} · {statusLabel(profile.status)}
-                </p>
+                {isStaff && (
+                  <p className="text-[11px] uppercase tracking-wide text-stone-500">
+                    {roleLabel(profile.role)} · {statusLabel(profile.status)}
+                  </p>
+                )}
               </div>
               <button
                 type="button"

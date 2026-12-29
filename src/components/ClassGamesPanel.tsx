@@ -4,6 +4,10 @@ import { fmt, useI18n } from '../context/LanguageContext';
 import type { BoardSize } from '../lib/goEngine';
 import { defaultKomiFor, type GoRuleset } from '../lib/goScoring';
 import {
+  defaultBoardSizeForTier,
+  pairStudentsByRank,
+} from '../lib/rankPairing';
+import {
   cancelOpenGame,
   createOpenGame,
   createScheduledGame,
@@ -61,8 +65,10 @@ export function ClassGamesPanel({
   const [games, setGames] = useState<GameDoc[]>([]);
   const [formMode, setFormMode] = useState<'none' | 'schedule' | 'open'>('none');
 
-  // Shared game settings
-  const [boardSize, setBoardSize] = useState<BoardSize>(19);
+  // Shared game settings (Beginner classes default to 9×9, Intermediate 13×13, Advanced+ 19×19)
+  const [boardSize, setBoardSize] = useState<BoardSize>(() =>
+    defaultBoardSizeForTier(classDoc.tier)
+  );
   const [ruleset, setRuleset] = useState<GoRuleset>('chinese');
   const [handicap, setHandicap] = useState<number>(0);
   const [clockPreset, setClockPreset] = useState<ClockPreset>('standard');
@@ -185,22 +191,21 @@ export function ClassGamesPanel({
     setFeedback(null);
     setNotice(null);
     try {
-      const shuffled = [...enrolledStudents].sort(() => Math.random() - 0.5);
+      const { pairs } = pairStudentsByRank(enrolledStudents, boardSize);
       let created = 0;
-      for (let i = 0; i + 1 < shuffled.length; i += 2) {
-        const black = shuffled[i];
-        const white = shuffled[i + 1];
+      for (const pair of pairs) {
+        const pairHandicap = handicap > 0 ? handicap : pair.suggestedHandicap;
         await createScheduledGame({
           classId: classDoc.id,
           actorUid: profile.uid,
-          blackUid: black.uid,
-          blackName: black.displayName,
-          whiteUid: white.uid,
-          whiteName: white.displayName,
+          blackUid: pair.black.uid,
+          blackName: pair.black.displayName,
+          whiteUid: pair.white.uid,
+          whiteName: pair.white.displayName,
           boardSize,
           ruleset,
-          handicap,
-          komi: defaultKomiFor(ruleset, handicap),
+          handicap: pairHandicap,
+          komi: defaultKomiFor(ruleset, pairHandicap),
           timeControl: CLOCK_PRESETS[clockPreset],
           scheduledTime: routineTime.trim() || null,
         });

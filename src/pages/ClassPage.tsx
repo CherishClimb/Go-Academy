@@ -568,11 +568,49 @@ export function ClassPage() {
     },
   ];
 
+  const compactLiveMode = classDoc.isLive && activeTab === 'live';
+
   return (
-    <main className="mx-auto max-w-6xl space-y-5 px-4 py-6 sm:px-6">
-      {/* Slim Clean Class Header + 4-Tab Bar */}
+    <main
+      className={`mx-auto max-w-6xl px-4 sm:px-6 ${
+        compactLiveMode ? 'space-y-2.5 py-2.5' : 'space-y-5 py-6'
+      }`}
+    >
+      {/* Prominent Live-Class Jump Banner when class is live and student/teacher is on another tab (Claude P1-7) */}
+      {classDoc.isLive && activeTab !== 'live' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border-2 border-emerald-400 bg-gradient-to-r from-emerald-600 to-teal-600 px-4 py-2.5 text-white shadow-sm">
+          <div className="flex items-center gap-2 text-xs font-extrabold sm:text-sm">
+            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" />
+            <span>
+              {locale === 'zh'
+                ? '在线课堂正在进行中！点击回到大棋盘同步参与'
+                : locale === 'de'
+                  ? 'Der Live-Unterricht läuft gerade! Komm rüber aufs Brett!'
+                  : 'Live class is running right now! Jump back to the board!'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('live')}
+            className="cursor-pointer rounded-xl bg-white px-3.5 py-1.5 text-xs font-extrabold text-emerald-900 shadow-xs hover:bg-emerald-50"
+          >
+            📺{' '}
+            {locale === 'zh'
+              ? '进入课堂 →'
+              : locale === 'de'
+                ? 'Zum Unterricht →'
+                : 'Join Live →'}
+          </button>
+        </div>
+      )}
+
+      {/* Slim Clean Class Header + 4-Tab Bar (auto-compacts during Live Classroom so iPad/laptop fits full board — Claude P1-1) */}
       <header className="rounded-2xl border border-stone-200 bg-white shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 ${
+            compactLiveMode ? 'py-2' : 'py-4'
+          }`}
+        >
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <Link
@@ -582,6 +620,11 @@ export function ClassPage() {
                 {t.classPage.backToAcademy}
               </Link>
               <span className="text-stone-300">·</span>
+              {compactLiveMode && (
+                <span className="truncate text-sm font-extrabold text-stone-900">
+                  {classDoc.name}
+                </span>
+              )}
               <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[11px] font-semibold text-stone-700">
                 {tierLabel(classDoc.tier)}
               </span>
@@ -601,9 +644,11 @@ export function ClassPage() {
                 </span>
               )}
             </div>
-            <h1 className="mt-1 truncate text-xl font-bold text-stone-900">
-              {classDoc.name}
-            </h1>
+            {!compactLiveMode && (
+              <h1 className="mt-1 truncate text-xl font-bold text-stone-900">
+                {classDoc.name}
+              </h1>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -613,7 +658,7 @@ export function ClassPage() {
                   type="button"
                   disabled={busy}
                   onClick={() => void handleEndClass()}
-                  className="cursor-pointer rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                  className="cursor-pointer rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
                 >
                   ⏹ {t.classPage.session.endClassBtn}
                 </button>
@@ -632,12 +677,12 @@ export function ClassPage() {
                 href={classDoc.zoomLink}
                 target="_blank"
                 rel="noreferrer"
-                className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
               >
                 {t.classPage.openZoom}
               </a>
             )}
-            <span className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-1.5 text-xs font-semibold text-stone-600">
+            <span className="rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-xs font-semibold text-stone-600">
               {classDoc.studentIds.length}{' '}
               {classDoc.studentIds.length === 1
                 ? t.classPage.enrolledSingular
@@ -658,7 +703,9 @@ export function ClassPage() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex cursor-pointer items-center justify-center gap-1.5 border-b-2 px-3 py-3 text-xs font-bold transition sm:text-sm ${
+                className={`flex cursor-pointer items-center justify-center gap-1.5 border-b-2 px-3 font-bold transition ${
+                  compactLiveMode ? 'py-2 text-xs' : 'py-3 text-xs sm:text-sm'
+                } ${
                   active
                     ? 'border-stone-900 bg-white text-stone-900'
                     : 'border-transparent text-stone-500 hover:bg-white/60 hover:text-stone-800'

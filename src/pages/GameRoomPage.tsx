@@ -17,6 +17,11 @@ import {
   type MonteCarloEstimate,
   type ScoreResult,
 } from '../lib/goScoring';
+import {
+  isConfirmMoveEnabled,
+  subscribeConfirmMoveEnabled,
+  toggleConfirmMoveEnabled,
+} from '../lib/confirmMovePref';
 import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
 import { subscribeToClass } from '../services/classService';
 import { decodeOwnershipMap } from '../services/gameAnalysisService';
@@ -91,7 +96,11 @@ export function GameRoomPage() {
   const { classId, gameId } = useParams<{ classId: string; gameId: string }>();
   const navigate = useNavigate();
   const { profile } = useAuth();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const [confirmMoveOn, setConfirmMoveOn] = useState<boolean>(() =>
+    isConfirmMoveEnabled()
+  );
+  useEffect(() => subscribeConfirmMoveEnabled(setConfirmMoveOn), []);
 
   const [classDoc, setClassDoc] = useState<ClassDoc | null>(null);
   const [game, setGame] = useState<GameDoc | null>(null);
@@ -923,6 +932,7 @@ export function GameRoomPage() {
             }
             deadStones={activeScore?.deadStones ?? []}
             interactive={isMyTurn || canEditScoring}
+            confirmBeforePlace={confirmMoveOn && game.status === 'active'}
             activeTool="play"
             playColor={game.toPlay}
             onPointAction={handleBoardClick}
@@ -930,9 +940,43 @@ export function GameRoomPage() {
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-mono font-semibold text-stone-600">
-              {fmt(t.games.moveCount, { count: game.moves.length })}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono font-semibold text-stone-600">
+                {fmt(t.games.moveCount, { count: game.moves.length })}
+              </span>
+              {game.status === 'active' && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmMoveOn(toggleConfirmMoveEnabled())}
+                  aria-pressed={confirmMoveOn}
+                  title={
+                    locale === 'zh'
+                      ? '防误触开关（默认关闭）：开启后轻点一下预览虚影，再点同一交叉点确认落子'
+                      : locale === 'de'
+                        ? 'Fehlklick-Schutz (standardmäßig aus): 1× tippen zeigt Vorschau, 2× tippen setzt den Stein'
+                        : 'Anti-misclick confirm (default off): tap once to preview, tap again to place'
+                  }
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    confirmMoveOn
+                      ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
+                      : 'border-stone-200 bg-white text-stone-500 hover:bg-stone-50'
+                  }`}
+                >
+                  {confirmMoveOn ? '🛡️ ' : '👆 '}
+                  {locale === 'zh'
+                    ? confirmMoveOn
+                      ? '防误触开（双击确认）'
+                      : '防误触关'
+                    : locale === 'de'
+                      ? confirmMoveOn
+                        ? '2× Tippen an'
+                        : '2× Tippen aus'
+                      : confirmMoveOn
+                        ? '2-Tap Confirm On'
+                        : '2-Tap Confirm Off'}
+                </button>
+              )}
+            </div>
 
             {game.status === 'active' && (
               <div className="flex flex-wrap items-center gap-1.5">
