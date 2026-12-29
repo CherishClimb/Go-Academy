@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildCollectionExport,
   buildDraftFromSolvedCandidates,
+  compareOriginalWithKataGo,
   compareSgfFileNames,
   computeAutoFocusBox,
   extractCandidatesFromKataGo,
@@ -312,4 +313,31 @@ This is a collection of 2 sample problems.]
   assert.equal(res2.items.length, 2);
   assert.equal(res2.items[0].toPlay, 'B');
   assert.equal(res2.items[1].toPlay, 'W');
+});
+
+test('extractOriginalSgfBranches and compareOriginalWithKataGo detect matches and disagreements', () => {
+  const sgfWithAnswers =
+    '(;FF[4]GM[1]CA[UTF-8]SZ[19]PL[B]AB[qd][pe][qe]AW[pd][pc][qc](;B[rc];W[rb];B[qb]C[正解])(;B[oc];W[rc]C[失败]))';
+  const item = parseUnansweredSgfItem('guanzipu_01.sgf', sgfWithAnswers);
+  assert.equal(item.originalBranches?.length, 2);
+  assert.equal(item.originalBranches?.[0].firstGtp, 'S17');
+  assert.equal(item.originalBranches?.[0].hintOutcome, 'right');
+  assert.equal(item.originalBranches?.[1].hintOutcome, 'wrong');
+
+  const matchingCands = extractCandidatesFromKataGo(19, item.stones, 'B', [
+    { gtp: 'S17', x: 17, y: 2, winrate: 94, scoreLead: 12, pv: ['S17', 'S18'] },
+    { gtp: 'O17', x: 13, y: 2, winrate: 40, scoreLead: -5, pv: ['O17', 'S17'] },
+  ]);
+  assert.equal(
+    compareOriginalWithKataGo(item.originalBranches, matchingCands).verdict,
+    'match'
+  );
+
+  const differingCands = extractCandidatesFromKataGo(19, item.stones, 'B', [
+    { gtp: 'O17', x: 13, y: 2, winrate: 95, scoreLead: 14, pv: ['O17', 'S17'] },
+    { gtp: 'S17', x: 17, y: 2, winrate: 60, scoreLead: 2, pv: ['S17', 'O17'] },
+  ]);
+  const cmp = compareOriginalWithKataGo(item.originalBranches, differingCands);
+  assert.equal(cmp.verdict, 'diff');
+  assert.equal(cmp.originalInKataCandidate?.gtp, 'S17');
 });

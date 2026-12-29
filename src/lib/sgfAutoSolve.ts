@@ -125,6 +125,18 @@ export function parseGtpPoint(
   return { x, y: boardSize - row };
 }
 
+export interface OriginalSgfBranch {
+  label: string;
+  firstGtp: string;
+  firstX: number;
+  firstY: number;
+  moves: Array<{ x: number; y: number; color: StoneColor }>;
+  pv: string[];
+  comment: string;
+  /** Heuristic tag from SGF comments/properties: 'right' | 'wrong' | 'unknown'. */
+  hintOutcome: VariationOutcome;
+}
+
 export interface ParsedSgfSolveItem {
   id: string;
   fileName: string;
@@ -135,6 +147,8 @@ export interface ParsedSgfSolveItem {
   comment: string;
   hasExistingBranches: boolean;
   existingMoveCount: number;
+  /** Original answer branches found inside the uploaded SGF (for side-by-side comparison vs KataGo). */
+  originalBranches?: OriginalSgfBranch[];
   rawSgf: string;
 }
 
@@ -381,6 +395,137 @@ function extractStonesFromPosition(
   return stones;
 }
 
+function pointToGtp(x: number, y: number, boardSize: number): string {
+  const col = GTP_COLS[x] ?? '?';
+  return `${col}${boardSize - y}`;
+}
+
+function inferOriginalBranchOutcome(
+  comment: string,
+  extraProps: Record<string, string[]> | undefined,
+  isFirstBranch: boolean
+): VariationOutcome {
+  const lower = comment.toLowerCase();
+  if (
+    /\b(wrong|fail|failure|incorrect|bad|mistake)\b/.test(lower) ||
+    /失败|错解|错误|不行|失败图|恶手/.test(comment) ||
+    Boolean(extraProps?.BM)
+  ) {
+    return 'wrong';
+  }
+  if (
+    /\b(right|correct|solved|success|good|best)\b/.test(lower) ||
+    /正解|正确|活|杀|成功|妙手/.test(comment) ||
+    Boolean(extraProps?.TE || extraProps?.IT)
+  ) {
+    return 'right';
+  }
+  return isFirstBranch ? 'right' : 'unknown';
+}
+
+/**
+ * Extracts top-level answer branches (up to 12) from an uploaded SGF that already contains moves,
+ * so the admin can visually compare original book answers vs KataGo's generated answers.
+ */
+function extractOriginalSgfBranches(
+  parsed: ReturnType<typeof parseSgf>
+): OriginalSgfBranch[] {
+  const { tree, metadata } = parsed;
+  const root = tree.nodes[tree.rootNodeId];
+  if (!root || root.children.length === 0) return [];
+
+  const branches: OriginalSgfBranch[] = [];
+  const childIds = root.children.slice(0, 12);
+  for (let i = 0; i < childIds.length; i += 1) {
+    const startNode = tree.nodes[childIds[i]];
+    if (!startNode?.move || startNode.move.type !== 'play') continue;
+
+    const moves: Array<{ x: number; y: number; color: StoneColor }> = [];
+    const pv: string[] = [];
+    const comments: string[] = [];
+    let lastProps = startNode.sgfProperties;
+    let cursor: typeof startNode | undefined = startNode;
+    let guard = 0;
+    while (cursor && guard < 16) {
+      guard += 1;
+      if (cursor.move && cursor.move.type === 'play') {
+        moves.push({ x: cursor.move.x, y: cursor.move.y, color: cursor.move.color });
+        pv.push(pointToGtp(cursor.move.x, cursor.move.y, metadata.boardSize));
+      }
+      if (cursor.comment?.trim()) comments.push(cursor.comment.trim());
+      if (cursor.sgfProperties) lastProps = cursor.sgfProperties;
+      cursor =
+        cursor.children.length > 0 ? tree.nodes[cursor.children[0]] : undefined;
+    }
+
+    if (moves.length === 0) continue;
+    const joinedComment = comments.join(' · ').slice(0, 160);
+    branches.push({
+      label: `#${i + 1}`,
+      firstGtp: pv[0],
+      firstX: moves[0].x,
+      firstY: moves[0].y,
+      moves,
+      pv,
+      comment: joinedComment,
+      hintOutcome: inferOriginalBranchOutcome(joinedComment, lastProps, i === 0),
+    });
+  }
+  return branches;
+}
+
+export type ComparisonVerdict = 'match' | 'diff' | 'none';
+
+/**
+ * Compares the uploaded SGF's primary original answer first move against KataGo's right candidates.
+ */
+export function compareOriginalWithKataGo(
+  originalBranches: readonly OriginalSgfBranch[] | undefined,
+  kataCandidates: readonly AutoSolvedCandidate[]
+): {
+  verdict: ComparisonVerdict;
+  originalPrimary: OriginalSgfBranch | null;
+  matchedKataIndex: number;
+  originalInKataCandidate: AutoSolvedCandidate | null;
+} {
+  if (!originalBranches || originalBranches.length === 0 || kataCandidates.length === 0) {
+    return {
+      verdict: 'none',
+      originalPrimary: originalBranches?.[0] ?? null,
+      matchedKataIndex: -1,
+      originalInKataCandidate: null,
+    };
+  }
+  const origRights = originalBranches.filter((b) => b.hintOutcome === 'right');
+  const targets = origRights.length > 0 ? origRights : [originalBranches[0]];
+  const primary = targets[0];
+
+  const kataRights = kataCandidates.filter((c) => c.outcome === 'right');
+  const hitIdx = kataRights.findIndex((kc) =>
+    targets.some((ob) => ob.firstX === kc.x && ob.firstY === kc.y)
+  );
+  if (hitIdx >= 0) {
+    return {
+      verdict: 'match',
+      originalPrimary: primary,
+      matchedKataIndex: hitIdx,
+      originalInKataCandidate: kataRights[hitIdx],
+    };
+  }
+
+  const foundAnywhere =
+    kataCandidates.find(
+      (kc) => kc.x === primary.firstX && kc.y === primary.firstY
+    ) ?? null;
+
+  return {
+    verdict: 'diff',
+    originalPrimary: primary,
+    matchedKataIndex: -1,
+    originalInKataCandidate: foundAnywhere,
+  };
+}
+
 /**
  * Parses an uploaded SGF puzzle (typically without answers, or with linear setup moves)
  * into a clean initial position ready for KataGo auto-solving.
@@ -403,6 +548,7 @@ export function parseUnansweredSgfItem(
   const allNodes = Object.values(tree.nodes);
   const moveNodes = allNodes.filter((n) => n.id !== root.id && Boolean(n.move));
   const hasBranches = allNodes.some((n) => n.children.length > 1);
+  let originalBranches: OriginalSgfBranch[] | undefined;
 
   // If root has NO setup stones (AB/AW) and SGF is a single linear sequence,
   // replay to the end so teachers can solve from that final board position.
@@ -418,10 +564,16 @@ export function parseUnansweredSgfItem(
     });
     stones = extractStonesFromPosition(endPos);
     toPlay = endPos.toPlay;
-  } else if (!root.toPlay && root.children.length > 0) {
-    const firstChild = tree.nodes[root.children[0]];
-    if (firstChild?.move?.color) {
-      toPlay = firstChild.move.color;
+  } else {
+    if (!root.toPlay && root.children.length > 0) {
+      const firstChild = tree.nodes[root.children[0]];
+      if (firstChild?.move?.color) {
+        toPlay = firstChild.move.color;
+      }
+    }
+    if (stones.length > 0 && moveNodes.length > 0) {
+      const extracted = extractOriginalSgfBranches(parsed);
+      if (extracted.length > 0) originalBranches = extracted;
     }
   }
 
@@ -443,6 +595,7 @@ export function parseUnansweredSgfItem(
     hasExistingBranches:
       hasBranches || (stones.length > 0 && moveNodes.length > 0),
     existingMoveCount: moveNodes.length,
+    ...(originalBranches ? { originalBranches } : {}),
     rawSgf: cleaned,
   };
 }

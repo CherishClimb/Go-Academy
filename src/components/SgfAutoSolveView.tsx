@@ -14,6 +14,7 @@ import {
 } from '../lib/puzzleTags';
 import {
   buildCollectionExport,
+  compareOriginalWithKataGo,
   compareSgfFileNames,
   computeAutoFocusBox,
   extractCandidatesFromKataGo,
@@ -110,7 +111,9 @@ export function SgfAutoSolveView() {
   const [items, setItems] = useState<AutoSolveQueueItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [queueSearch, setQueueSearch] = useState('');
-  const [queueStatusFilter, setQueueStatusFilter] = useState<'all' | 'pending' | 'solved'>('all');
+  const [queueStatusFilter, setQueueStatusFilter] = useState<
+    'all' | 'pending' | 'solved' | 'diff'
+  >('all');
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [batchRunning, setBatchRunning] = useState(false);
@@ -122,6 +125,7 @@ export function SgfAutoSolveView() {
 
   // Active item playback state
   const [activeCandIdx, setActiveCandIdx] = useState<number | null>(null);
+  const [activeOrigBranchIdx, setActiveOrigBranchIdx] = useState<number | null>(null);
   const [activeVarIdx, setActiveVarIdx] = useState<number>(0);
   const [playStep, setPlayStep] = useState(0);
   const [showFullBoard, setShowFullBoard] = useState(false);
@@ -223,6 +227,7 @@ export function SgfAutoSolveView() {
 
   useEffect(() => {
     setActiveCandIdx(null);
+    setActiveOrigBranchIdx(null);
     setActiveVarIdx(0);
     setPlayStep(0);
     setPickingBox(false);
@@ -892,7 +897,13 @@ export function SgfAutoSolveView() {
       ? activeItem.candidates[activeCandIdx] ?? null
       : null;
 
+  const activeOrigBranch =
+    activeItem && activeOrigBranchIdx !== null
+      ? activeItem.parsed.originalBranches?.[activeOrigBranchIdx] ?? null
+      : null;
+
   const activeVariationMoves = useMemo(() => {
+    if (activeOrigBranch) return activeOrigBranch.moves;
     if (!activeCandidate) return [];
     if (
       activeVarIdx > 0 &&
@@ -902,11 +913,11 @@ export function SgfAutoSolveView() {
       return activeCandidate.extraMoves[activeVarIdx - 1];
     }
     return activeCandidate.moves;
-  }, [activeCandidate, activeVarIdx]);
+  }, [activeOrigBranch, activeCandidate, activeVarIdx]);
 
   const playbackSnapshot = useMemo(() => {
     if (!activeItem) return null;
-    if (!activeCandidate || playStep <= 0) {
+    if ((!activeCandidate && !activeOrigBranch) || playStep <= 0) {
       return {
         stones: activeItem.parsed.stones,
         lastMove: null as { x: number; y: number } | null,
@@ -938,7 +949,14 @@ export function SgfAutoSolveView() {
       lastMove: replayed.lastMove,
       moveNumbers,
     };
-  }, [activeItem, activeCandidate, activeVariationMoves, playStep, showMoveNums]);
+  }, [
+    activeItem,
+    activeCandidate,
+    activeOrigBranch,
+    activeVariationMoves,
+    playStep,
+    showMoveNums,
+  ]);
 
   const branchMarkers: BoardBranchMarker[] = useMemo(() => {
     if (!activeItem || playStep > 0) return [];
@@ -985,6 +1003,38 @@ export function SgfAutoSolveView() {
     (it) => it.status === 'solved' && it.candidates.length > 0
   ).length;
 
+  const comparisonStats = useMemo(() => {
+    let withOriginal = 0;
+    let compared = 0;
+    let matched = 0;
+    let diff = 0;
+    for (const it of items) {
+      if (it.parsed.originalBranches && it.parsed.originalBranches.length > 0) {
+        withOriginal += 1;
+        if (it.candidates.length > 0) {
+          const cmp = compareOriginalWithKataGo(
+            it.parsed.originalBranches,
+            it.candidates
+          );
+          if (cmp.verdict !== 'none') {
+            compared += 1;
+            if (cmp.verdict === 'match') matched += 1;
+            else diff += 1;
+          }
+        }
+      }
+    }
+    return { withOriginal, compared, matched, diff };
+  }, [items]);
+
+  const activeComparison = useMemo(() => {
+    if (!activeItem) return null;
+    return compareOriginalWithKataGo(
+      activeItem.parsed.originalBranches,
+      activeItem.candidates
+    );
+  }, [activeItem]);
+
   const filteredQueueItems = useMemo(() => {
     const q = queueSearch.trim().toLowerCase();
     return items
@@ -992,6 +1042,13 @@ export function SgfAutoSolveView() {
       .filter(({ it, origIdx }) => {
         if (queueStatusFilter === 'pending' && it.status === 'solved') return false;
         if (queueStatusFilter === 'solved' && it.status !== 'solved') return false;
+        if (queueStatusFilter === 'diff') {
+          const cmp = compareOriginalWithKataGo(
+            it.parsed.originalBranches,
+            it.candidates
+          );
+          if (cmp.verdict !== 'diff') return false;
+        }
         if (q) {
           const hay = `#${origIdx + 1} ${it.title} ${it.parsed.fileName}`.toLowerCase();
           if (!hay.includes(q)) return false;
@@ -1408,25 +1465,56 @@ export function SgfAutoSolveView() {
                 </span>
               )}
             </div>
-            {items.length > 15 && (
+            {comparisonStats.compared > 0 && (
+              <div className="mb-2 flex items-center justify-between rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-950">
+                <span>
+                  {locale === 'zh'
+                    ? `⚖️ 一致 ${comparisonStats.matched}/${comparisonStats.compared} (${Math.round((comparisonStats.matched / comparisonStats.compared) * 100)}%)`
+                    : `⚖️ Match ${comparisonStats.matched}/${comparisonStats.compared}`}
+                </span>
+                {comparisonStats.diff > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setQueueStatusFilter((f) => (f === 'diff' ? 'all' : 'diff'))
+                    }
+                    className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                      queueStatusFilter === 'diff'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+                    }`}
+                  >
+                    {locale === 'zh'
+                      ? `差异 ${comparisonStats.diff}`
+                      : `Diff ${comparisonStats.diff}`}
+                  </button>
+                )}
+              </div>
+            )}
+            {(items.length > 15 || comparisonStats.compared > 0) && (
               <div className="mb-2 space-y-1.5">
-                <input
-                  type="text"
-                  value={queueSearch}
-                  onChange={(e) => setQueueSearch(e.target.value)}
-                  placeholder={
-                    locale === 'zh'
-                      ? '搜索卷号 / 题号（如 volume 1）…'
-                      : 'Filter by volume / #…'
-                  }
-                  className="w-full rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] text-stone-800 focus:border-stone-400 focus:bg-white focus:outline-none"
-                />
+                {items.length > 15 && (
+                  <input
+                    type="text"
+                    value={queueSearch}
+                    onChange={(e) => setQueueSearch(e.target.value)}
+                    placeholder={
+                      locale === 'zh'
+                        ? '搜索卷号 / 题号（如 volume 1）…'
+                        : 'Filter by volume / #…'
+                    }
+                    className="w-full rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] text-stone-800 focus:border-stone-400 focus:bg-white focus:outline-none"
+                  />
+                )}
                 <div className="flex gap-1 text-[10px] font-bold">
                   {(
                     [
                       ['all', locale === 'zh' ? '全部' : 'All'],
                       ['pending', locale === 'zh' ? '待标注' : 'Pending'],
                       ['solved', locale === 'zh' ? '已标注' : 'Solved'],
+                      ...(comparisonStats.compared > 0
+                        ? ([['diff', locale === 'zh' ? '有差异' : 'Diff']] as const)
+                        : []),
                     ] as const
                   ).map(([val, lbl]) => (
                     <button
@@ -1448,6 +1536,13 @@ export function SgfAutoSolveView() {
             <div className="max-h-[680px] space-y-1.5 overflow-y-auto pr-1">
               {filteredQueueItems.map(({ it, origIdx: idx }) => {
                 const isSelected = activeItem?.parsed.id === it.parsed.id;
+                const itemCmp =
+                  it.candidates.length > 0 && it.parsed.originalBranches?.length
+                    ? compareOriginalWithKataGo(
+                        it.parsed.originalBranches,
+                        it.candidates
+                      ).verdict
+                    : 'none';
                 const badgeClass =
                   it.status === 'solved'
                     ? 'bg-emerald-100 text-emerald-800'
@@ -1479,11 +1574,29 @@ export function SgfAutoSolveView() {
                       <p className="truncate text-xs font-semibold text-stone-900">
                         #{idx + 1} · {it.title}
                       </p>
-                      <span
-                        className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${badgeClass}`}
-                      >
-                        {badgeText}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {itemCmp === 'match' && (
+                          <span
+                            className="rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800"
+                            title="原 SGF 首手与 KataGo 一致"
+                          >
+                            =
+                          </span>
+                        )}
+                        {itemCmp === 'diff' && (
+                          <span
+                            className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900"
+                            title="原 SGF 首手与 KataGo 不同"
+                          >
+                            ≠
+                          </span>
+                        )}
+                        <span
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${badgeClass}`}
+                        >
+                          {badgeText}
+                        </span>
+                      </div>
                     </div>
                     <div className="mt-1 flex items-center justify-between text-[11px] text-stone-500">
                       <span>
@@ -1648,6 +1761,7 @@ export function SgfAutoSolveView() {
                       );
                       if (idx >= 0) {
                         playStoneClick();
+                        setActiveOrigBranchIdx(null);
                         setActiveCandIdx(idx);
                         setActiveVarIdx(0);
                         setPlayStep(1);
@@ -1656,16 +1770,17 @@ export function SgfAutoSolveView() {
                   />
                 </div>
 
-                {activeCandidate && (
+                {(activeCandidate || activeOrigBranch) && (
                   <div className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50 p-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-bold text-stone-800">
-                        {String.fromCharCode(65 + (activeCandIdx ?? 0))} ·{' '}
-                        {activeCandidate.gtp} ({playStep}/
-                        {activeVariationMoves.length})
+                        {activeOrigBranch
+                          ? `${locale === 'zh' ? '📖 原 SGF' : '📖 Original'} ${activeOrigBranch.label} · ${activeOrigBranch.firstGtp} (${playStep}/${activeVariationMoves.length})`
+                          : `${String.fromCharCode(65 + (activeCandIdx ?? 0))} · ${activeCandidate?.gtp ?? ''} (${playStep}/${activeVariationMoves.length})`}
                       </span>
                       <div className="flex items-center gap-1.5">
-                        {activeCandidate.extraMoves &&
+                        {!activeOrigBranch &&
+                          activeCandidate?.extraMoves &&
                           activeCandidate.extraMoves.length > 0 && (
                             <>
                               <button
@@ -1709,6 +1824,7 @@ export function SgfAutoSolveView() {
                           type="button"
                           onClick={() => {
                             setActiveCandIdx(null);
+                            setActiveOrigBranchIdx(null);
                             setActiveVarIdx(0);
                             setPlayStep(0);
                           }}
@@ -1812,6 +1928,7 @@ export function SgfAutoSolveView() {
                             key={cand.id}
                             onClick={() => {
                               playStoneClick();
+                              setActiveOrigBranchIdx(null);
                               setActiveCandIdx(idx);
                               setActiveVarIdx(0);
                               setPlayStep(Math.min(1, cand.moves.length));
@@ -1902,6 +2019,92 @@ export function SgfAutoSolveView() {
                     </div>
                   )}
                 </div>
+
+                {/* Side-by-Side Comparison: Original SGF Answers vs KataGo */}
+                {activeItem.parsed.originalBranches &&
+                  activeItem.parsed.originalBranches.length > 0 && (
+                    <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-xs font-bold text-indigo-950">
+                          {locale === 'zh'
+                            ? `⚖️ 原 SGF 答案对照（共 ${activeItem.parsed.originalBranches.length} 条分支，点击棋盘演练）`
+                            : `⚖️ Original SGF Answers (${activeItem.parsed.originalBranches.length} branches, click to replay)`}
+                        </h4>
+                        {activeComparison?.verdict === 'match' && (
+                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                            {locale === 'zh'
+                              ? `✅ 首手一致（${activeComparison.originalPrimary?.firstGtp}）`
+                              : `✅ Matches KataGo (${activeComparison.originalPrimary?.firstGtp})`}
+                          </span>
+                        )}
+                        {activeComparison?.verdict === 'diff' && (
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                            {locale === 'zh'
+                              ? `⚠️ 首手不同：原 ${activeComparison.originalPrimary?.firstGtp} ≠ KataGo ${activeItem.candidates[0]?.gtp ?? ''}${
+                                  activeComparison.originalInKataCandidate
+                                    ? `（原手亏 ${activeComparison.originalInKataCandidate.scoreDrop.toFixed(1)} 目）`
+                                    : ''
+                                }`
+                              : `⚠️ Diff: Orig ${activeComparison.originalPrimary?.firstGtp} vs KataGo ${activeItem.candidates[0]?.gtp ?? ''}`}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        {activeItem.parsed.originalBranches.map((ob, bIdx) => {
+                          const isPreviewingOrig = activeOrigBranchIdx === bIdx;
+                          return (
+                            <div
+                              key={`${ob.label}-${ob.firstGtp}`}
+                              onClick={() => {
+                                playStoneClick();
+                                setActiveCandIdx(null);
+                                setActiveVarIdx(0);
+                                setActiveOrigBranchIdx(bIdx);
+                                setPlayStep(Math.min(1, ob.moves.length));
+                              }}
+                              className={`cursor-pointer rounded-lg border px-2.5 py-1.5 transition ${
+                                isPreviewingOrig
+                                  ? 'border-indigo-700 bg-white shadow-xs'
+                                  : 'border-indigo-100 bg-white/80 hover:bg-white'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                    ob.hintOutcome === 'wrong'
+                                      ? 'bg-rose-100 text-rose-800'
+                                      : ob.hintOutcome === 'right'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-stone-100 text-stone-700'
+                                  }`}
+                                >
+                                  {locale === 'zh'
+                                    ? ob.hintOutcome === 'wrong'
+                                      ? '原·失败'
+                                      : ob.hintOutcome === 'right'
+                                        ? '原·正解'
+                                        : `原·${ob.label}`
+                                    : `Orig ${ob.label}`}
+                                </span>
+                                <span className="font-mono font-bold text-stone-900">
+                                  {ob.firstGtp}
+                                </span>
+                                <span className="truncate font-mono text-[10px] text-stone-500">
+                                  {ob.pv.join(' → ')}
+                                </span>
+                              </div>
+                              {ob.comment && (
+                                <p className="mt-0.5 line-clamp-2 text-[10px] text-stone-600">
+                                  💬 {ob.comment}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                 {/* Metadata & Quick Tagging */}
                 <div className="space-y-3 border-t border-stone-100 pt-3">
