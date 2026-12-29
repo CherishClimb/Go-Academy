@@ -17,6 +17,7 @@ import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { subscribeToUsers } from '../services/authService';
 import {
+  addPreparedGameToClass,
   addStudentToClass,
   clearPreparedGamesFromClass,
   removePreparedGameFromClass,
@@ -232,10 +233,10 @@ export function ClassPage() {
           sgf: getExportableGameSgf(g),
           sourceCategory: 'student',
         });
-        if (!classDoc.isLive) {
-          void updateClass(classDoc.id, { isLive: true });
+        // Never auto-start class on deep-link; only clicking "Start Class" sets isLive: true.
+        if (classDoc.isLive) {
+          setActiveTab('live');
         }
-        setActiveTab('live');
         setSearchParams(
           (prev) => {
             const next = new URLSearchParams(prev);
@@ -271,10 +272,10 @@ export function ClassPage() {
           sourceCategory: orig.category,
           sourceFileName: orig.fileName,
         });
-        if (!classDoc.isLive) {
-          void updateClass(classDoc.id, { isLive: true });
+        // Never auto-start class on deep-link; only clicking "Start Class" sets isLive: true.
+        if (classDoc.isLive) {
+          setActiveTab('live');
         }
-        setActiveTab('live');
         setSearchParams(
           (prev) => {
             const next = new URLSearchParams(prev);
@@ -290,15 +291,14 @@ export function ClassPage() {
     };
   }, [canManage, classDoc, reviewOriginalKeyParam, setSearchParams]);
 
-  // Deep-link from 5x5 Matrix / Lectures (`?lectureId=<id>`) -> auto-open that lecture on Live Big Board
+  // Deep-link from 5x5 Matrix / Lectures (`?lectureId=<id>`) -> load when class is live without auto-starting class
   const lectureIdParam = searchParams.get('lectureId');
   useEffect(() => {
     if (!canManage || !classDoc || !lectureIdParam) return;
     setIncomingLectureId(lectureIdParam);
-    if (!classDoc.isLive) {
-      void updateClass(classDoc.id, { isLive: true });
+    if (classDoc.isLive) {
+      setActiveTab('live');
     }
-    setActiveTab('live');
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -929,19 +929,34 @@ export function ClassPage() {
           canManage={canManage}
           enrolledStudents={enrolledStudents}
           onReviewInClassroom={(payload) => {
-            if (!classDoc.isLive) {
-              const ok = window.confirm(
-                locale === 'de'
-                  ? 'Der Unterricht läuft noch nicht. Live-Unterricht jetzt für alle starten und diese Partie öffnen?'
-                  : locale === 'zh'
-                    ? '当前尚未开始上课。是否立即为全班开始在线课堂并打开这盘棋？'
-                    : 'Class is not live yet. Start live class for all students and open this game on the board?'
-              );
-              if (!ok) return;
-              void updateClass(classDoc.id, { isLive: true });
-            }
-            setIncomingSgf(payload);
-            setActiveTab('live');
+            // Unified "Prep / Add to Class": NEVER triggers live class (only explicit "Start Class" can set isLive: true).
+            void (async () => {
+              try {
+                await addPreparedGameToClass(classDoc.id, classDoc.preparedGames, {
+                  refId: payload.id,
+                  source: 'class_game',
+                  category: 'student',
+                  title: payload.title,
+                });
+                if (classDoc.isLive) {
+                  setIncomingSgf(payload);
+                  setActiveTab('live');
+                } else {
+                  notify(
+                    locale === 'de'
+                      ? 'Für den Unterricht vorgemerkt — beim nächsten Start direkt auf dem Brett verfügbar.'
+                      : locale === 'zh'
+                        ? '已加入本班备课清单，点击「开始上课」后即可直接调出讲解。'
+                        : 'Added to class prep list — ready on the board once you start class.'
+                  );
+                }
+              } catch (err: unknown) {
+                notify(
+                  `${t.common.errorPrefix} ${err instanceof Error ? err.message : 'Failed to add game to class prep.'}`,
+                  true
+                );
+              }
+            })();
           }}
         />
       )}

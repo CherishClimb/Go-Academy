@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { SgfReplayEditorModal } from '../components/SgfReplayEditorModal';
 import { auth } from '../config/firebase';
 import { useAuth } from '../context/AuthContext';
@@ -115,7 +115,6 @@ export function StudentSgfLibraryPage() {
   const { profile } = useAuth();
   const { t } = useI18n();
   const lib = t.sgfLibrary;
-  const navigate = useNavigate();
 
   const [classes, setClasses] = useState<ClassDoc[]>([]);
   const [games, setGames] = useState<GameDoc[]>([]);
@@ -169,8 +168,6 @@ export function StudentSgfLibraryPage() {
     focusTagging: boolean;
   } | null>(null);
   const [classPrepAttachRow, setClassPrepAttachRow] =
-    useState<UnifiedGameRow | null>(null);
-  const [liveReplayPickRow, setLiveReplayPickRow] =
     useState<UnifiedGameRow | null>(null);
   const [lectureAttachRow, setLectureAttachRow] =
     useState<UnifiedGameRow | null>(null);
@@ -852,28 +849,6 @@ export function StudentSgfLibraryPage() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleOpenLiveReplay = (row: UnifiedGameRow) => {
-    if (row.source === 'class_game' && row.gameDoc) {
-      navigate(
-        `/academy/class/${row.gameDoc.classId}?tab=live&reviewGameId=${row.gameDoc.id}`
-      );
-      return;
-    }
-    if (row.origDoc) {
-      if (classes.length === 0) {
-        setError(lib.noClassForReplayError);
-        return;
-      }
-      if (classes.length === 1) {
-        navigate(
-          `/academy/class/${classes[0].id}?tab=live&reviewOriginalKey=${encodeURIComponent(row.origDoc.gameKey)}`
-        );
-        return;
-      }
-      setLiveReplayPickRow(row);
     }
   };
 
@@ -2003,14 +1978,6 @@ export function StudentSgfLibraryPage() {
 
                     <button
                       type="button"
-                      onClick={() => handleOpenLiveReplay(row)}
-                      className="cursor-pointer rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700"
-                    >
-                      🎓 {lib.reviewInClassBtn}
-                    </button>
-
-                    <button
-                      type="button"
                       onClick={() => handleSingleDownloadRow(row)}
                       title="Download SGF"
                       className="cursor-pointer rounded-lg border border-stone-200 bg-white px-2 py-1.5 text-xs font-semibold text-stone-600 hover:bg-stone-50"
@@ -2087,7 +2054,7 @@ export function StudentSgfLibraryPage() {
           onOpenInLiveClass={() => {
             const target = workbenchTarget.row;
             setWorkbenchTarget(null);
-            handleOpenLiveReplay(target);
+            setClassPrepAttachRow(target);
           }}
           onClose={() => setWorkbenchTarget(null)}
         />
@@ -2189,60 +2156,6 @@ export function StudentSgfLibraryPage() {
               >
                 {t.common.close}
               </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Choose Target Class for Immediate Live Big-Board Replay (when teacher has 2+ classes) */}
-      {liveReplayPickRow && liveReplayPickRow.origDoc && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/50 p-4"
-          onClick={() => setLiveReplayPickRow(null)}
-        >
-          <div
-            className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-5 shadow-xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 className="text-base font-extrabold text-stone-900">
-                  🎓 {lib.pickReplayClassTitle}
-                </h2>
-                <p className="mt-1 text-xs font-bold text-amber-900">
-                  ● {liveReplayPickRow.blackName}
-                  {liveReplayPickRow.whiteName
-                    ? ` vs ○ ${liveReplayPickRow.whiteName}`
-                    : ''}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLiveReplayPickRow(null)}
-                className="cursor-pointer rounded-lg px-2 py-1 text-xs font-bold text-stone-400 hover:bg-stone-100 hover:text-stone-700"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="mt-4 space-y-1.5">
-              {classes.map((cls) => (
-                <button
-                  key={cls.id}
-                  type="button"
-                  onClick={() => {
-                    const key = liveReplayPickRow.origDoc!.gameKey;
-                    setLiveReplayPickRow(null);
-                    navigate(
-                      `/academy/class/${cls.id}?tab=live&reviewOriginalKey=${encodeURIComponent(key)}`
-                    );
-                  }}
-                  className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-stone-200 px-3.5 py-2.5 text-left text-xs font-bold text-stone-900 hover:border-amber-300 hover:bg-amber-50"
-                >
-                  <span>{cls.name}</span>
-                  <span className="text-amber-700">🎓 →</span>
-                </button>
-              ))}
             </div>
           </div>
         </div>

@@ -487,21 +487,37 @@ export function ClassGamesPanel({
               {t.games.enterBtn}
             </Link>
           )}
-          {canManage && g.sgf && onReviewInClassroom && (
-            <button
-              type="button"
-              onClick={() =>
-                onReviewInClassroom({
-                  id: g.id,
-                  title: `${g.blackName} vs ${g.whiteName ?? 'W'}${g.result ? ` (${g.result})` : ''}`,
-                  sgf: g.sgf!,
-                })
-              }
-              className="cursor-pointer rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
-            >
-              📺 {t.games.reviewOnLiveBoardBtn}
-            </button>
-          )}
+          {canManage && g.sgf && onReviewInClassroom && (() => {
+            const alreadyPrepped = classDoc.preparedGames.some(
+              (p) => p.refId === g.id && p.source === 'class_game'
+            );
+            return (
+              <button
+                type="button"
+                onClick={() =>
+                  onReviewInClassroom({
+                    id: g.id,
+                    title: `${g.blackName} vs ${g.whiteName ?? 'W'}${g.result ? ` (${g.result})` : ''}`,
+                    sgf: g.sgf!,
+                  })
+                }
+                className={`cursor-pointer rounded-md border px-2.5 py-1 text-[11px] font-bold transition ${
+                  alreadyPrepped && !classDoc.isLive
+                    ? 'border-teal-300 bg-teal-50 text-teal-900 hover:bg-teal-100'
+                    : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                }`}
+              >
+                📋{' '}
+                {alreadyPrepped && !classDoc.isLive
+                  ? locale === 'de'
+                    ? '✓ Vorgemerkt'
+                    : locale === 'zh'
+                      ? '✓ 已加入备课'
+                      : '✓ Prepped'
+                  : t.games.reviewOnLiveBoardBtn}
+              </button>
+            );
+          })()}
           {g.sgf && (
             <button
               type="button"
