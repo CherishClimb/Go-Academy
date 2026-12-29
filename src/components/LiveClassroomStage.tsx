@@ -443,6 +443,7 @@ export function LiveClassroomStage({
     defaultBoardSizeForTier(classDoc.tier)
   );
   const [playRuleset, setPlayRuleset] = useState<GoRuleset>('chinese');
+  const [playCaptureTarget, setPlayCaptureTarget] = useState<number | null>(null);
   const [playHandicap, setPlayHandicap] = useState<number>(0);
   const [playClock, setPlayClock] = useState<'none' | 'fast' | 'standard'>(
     'fast'
@@ -2235,10 +2236,13 @@ export function LiveClassroomStage({
         blackName: black.displayName,
         whiteUid: white.uid,
         whiteName: white.displayName,
-        boardSize: playBoardSize,
+        boardSize: playCaptureTarget ? 9 : playBoardSize,
         ruleset: playRuleset,
-        handicap: handicapEnabled ? playHandicap : 0,
-        komi: defaultKomiFor(playRuleset, handicapEnabled ? playHandicap : 0),
+        captureTarget: playCaptureTarget,
+        handicap: playCaptureTarget ? 0 : handicapEnabled ? playHandicap : 0,
+        komi: playCaptureTarget
+          ? 0
+          : defaultKomiFor(playRuleset, handicapEnabled ? playHandicap : 0),
         timeControl: IN_CLASS_CLOCKS[playClock],
       });
       await ensurePlayModeActive();
@@ -2273,11 +2277,13 @@ export function LiveClassroomStage({
       );
       let count = 0;
       for (const pair of pairs) {
-        const pairHandicap = handicapEnabled
-          ? playHandicap > 0
-            ? playHandicap
-            : pair.suggestedHandicap
-          : 0;
+        const pairHandicap = playCaptureTarget
+          ? 0
+          : handicapEnabled
+            ? playHandicap > 0
+              ? playHandicap
+              : pair.suggestedHandicap
+            : 0;
         await createInClassGame({
           classId: classDoc.id,
           actorUid: profile.uid,
@@ -2285,10 +2291,11 @@ export function LiveClassroomStage({
           blackName: pair.black.displayName,
           whiteUid: pair.white.uid,
           whiteName: pair.white.displayName,
-          boardSize: playBoardSize,
+          boardSize: playCaptureTarget ? 9 : playBoardSize,
           ruleset: playRuleset,
+          captureTarget: playCaptureTarget,
           handicap: pairHandicap,
-          komi: defaultKomiFor(playRuleset, pairHandicap),
+          komi: playCaptureTarget ? 0 : defaultKomiFor(playRuleset, pairHandicap),
           timeControl: IN_CLASS_CLOCKS[playClock],
         });
         count += 1;
@@ -4225,6 +4232,7 @@ export function LiveClassroomStage({
                         type="button"
                         onClick={() => {
                           setPlayBoardSize(sz);
+                          if (sz !== 9) setPlayCaptureTarget(null);
                           if (sz === 9 && playHandicap > 5) setPlayHandicap(0);
                         }}
                         className={`cursor-pointer rounded-lg py-1 font-bold ${
@@ -4237,6 +4245,89 @@ export function LiveClassroomStage({
                       </button>
                     ))}
                   </div>
+
+                  {/* 9x9 Beginner Capture Go (吃子棋 / Fang-Go) Toggle & Configurable X Stones */}
+                  {playBoardSize === 9 && (
+                    <div className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50/70 p-2">
+                      <div className="grid grid-cols-2 gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setPlayCaptureTarget(null)}
+                          className={`cursor-pointer rounded-md py-1 text-[11px] font-bold ${
+                            !playCaptureTarget
+                              ? 'bg-stone-900 text-white'
+                              : 'border border-stone-200 bg-white text-stone-700'
+                          }`}
+                        >
+                          {locale === 'de'
+                            ? 'Standard-Go'
+                            : locale === 'zh'
+                              ? '标准围棋'
+                              : 'Standard Go'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPlayCaptureTarget((prev) => prev ?? 3)
+                          }
+                          className={`cursor-pointer rounded-md py-1 text-[11px] font-bold ${
+                            playCaptureTarget
+                              ? 'bg-amber-600 text-white'
+                              : 'border border-amber-200 bg-white text-amber-900'
+                          }`}
+                        >
+                          🎯{' '}
+                          {locale === 'de'
+                            ? 'Fang-Go (9×9)'
+                            : locale === 'zh'
+                              ? '9×9 吃子棋'
+                              : 'Capture Go'}
+                        </button>
+                      </div>
+                      {playCaptureTarget !== null && (
+                        <div className="flex flex-wrap items-center justify-between gap-1 pt-0.5">
+                          <span className="text-[11px] font-semibold text-amber-950">
+                            {locale === 'de'
+                              ? 'Ziel (Steine):'
+                              : locale === 'zh'
+                                ? '先吃够几子赢：'
+                                : 'First to capture:'}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {[1, 3, 5, 10].map((n) => (
+                              <button
+                                key={n}
+                                type="button"
+                                onClick={() => setPlayCaptureTarget(n)}
+                                className={`cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-bold ${
+                                  playCaptureTarget === n
+                                    ? 'bg-amber-600 text-white'
+                                    : 'border border-amber-200 bg-white text-amber-900'
+                                }`}
+                              >
+                                {n}
+                              </button>
+                            ))}
+                            <input
+                              type="number"
+                              min={1}
+                              max={20}
+                              value={playCaptureTarget}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (Number.isFinite(v)) {
+                                  setPlayCaptureTarget(
+                                    Math.max(1, Math.min(20, Math.floor(v)))
+                                  );
+                                }
+                              }}
+                              className="w-11 rounded border border-amber-300 bg-white px-1 py-0.5 text-center text-[11px] font-bold text-stone-900"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2">
                     <select

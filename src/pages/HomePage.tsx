@@ -45,7 +45,6 @@ import {
   type AcademyProgressDoc,
 } from '../services/progressService';
 import type { ClassDoc } from '../types/models';
-import type { GameDoc } from '../types/phase3';
 
 function getTimeGreetingKey():
   | 'greetingMorning'
@@ -154,28 +153,35 @@ export function HomePage() {
     [classes]
   );
 
-  // Spark-safe one-shot fetch of student's finished class games
+  // Scale-safe one-shot fetch of ONLY this student's own finished games (avoids scanning classmates' games at 200-500 students)
   useEffect(() => {
-    if (!profile || isStaff || !db || classes.length === 0) {
+    if (!profile || isStaff || !db) {
       setGamesCompleted(0);
       return;
     }
     let cancelled = false;
-    const ids = classes.map((c) => c.id).slice(0, 8);
-    getDocs(query(collection(db, 'games'), where('classId', 'in', ids)))
-      .then((snap) => {
+    Promise.all([
+      getDocs(
+        query(
+          collection(db, 'games'),
+          where('blackUid', '==', profile.uid),
+          where('status', '==', 'finished')
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, 'games'),
+          where('whiteUid', '==', profile.uid),
+          where('status', '==', 'finished')
+        )
+      ),
+    ])
+      .then(([bSnap, wSnap]) => {
         if (cancelled) return;
-        let count = 0;
-        for (const d of snap.docs) {
-          const g = d.data() as GameDoc;
-          if (
-            g.status === 'finished' &&
-            (g.blackUid === profile.uid || g.whiteUid === profile.uid)
-          ) {
-            count += 1;
-          }
-        }
-        setGamesCompleted(count);
+        const ids = new Set<string>();
+        for (const d of bSnap.docs) ids.add(d.id);
+        for (const d of wSnap.docs) ids.add(d.id);
+        setGamesCompleted(ids.size);
       })
       .catch(() => {});
     return () => {

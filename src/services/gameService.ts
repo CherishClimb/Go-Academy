@@ -1,12 +1,15 @@
 import {
   collection,
   doc,
+  limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   serverTimestamp,
   where,
 } from 'firebase/firestore';
+import { SCALE_CONFIG } from '../config/scaleConfig';
 import {
   applyMove,
   createPosition,
@@ -176,46 +179,118 @@ function computeScoringStateForGame(
   };
 }
 
+/**
+ * Defensive document normalizer so legacy games (missing version/moves/ruleset/captureTarget)
+ * and future schema versions always map cleanly without runtime crashes (Codex P1-10 & Scale Foundation).
+ */
+export function mapGameDoc(id: string, raw: Record<string, unknown>): GameDoc {
+  const boardSize: BoardSize =
+    raw.boardSize === 9 || raw.boardSize === 13 || raw.boardSize === 19
+      ? raw.boardSize
+      : 19;
+  const rawTarget = raw.captureTarget;
+  const captureTarget =
+    typeof rawTarget === 'number' &&
+    Number.isInteger(rawTarget) &&
+    rawTarget >= 1 &&
+    rawTarget <= 20
+      ? rawTarget
+      : null;
+
+  return {
+    ...(raw as unknown as GameDoc),
+    id,
+    boardSize,
+    ruleset: raw.ruleset === 'japanese' ? 'japanese' : 'chinese',
+    captureTarget,
+    handicap: typeof raw.handicap === 'number' ? raw.handicap : 0,
+    komi: typeof raw.komi === 'number' ? raw.komi : 6.5,
+    moves: Array.isArray(raw.moves) ? (raw.moves as GameMove[]) : [],
+    consecutivePasses:
+      typeof raw.consecutivePasses === 'number' ? raw.consecutivePasses : 0,
+    toPlay: raw.toPlay === 'W' ? 'W' : 'B',
+    version: typeof raw.version === 'number' && raw.version > 0 ? raw.version : 1,
+  };
+}
+
+function normalizeCaptureTarget(raw: number | null | undefined): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+  const n = Math.floor(raw);
+  if (n < 1 || n > 20) return null;
+  return n;
+}
+
 export function subscribeToClassGames(
   classId: string,
   onData: (games: GameDoc[]) => void,
-  onError: (error: Error) => void
+  onError: (error: Error) => void,
+  maxGames = SCALE_CONFIG.CLASS_GAMES_LIVE_LIMIT
 ) {
   // Preserve unchanged GameDoc references across snapshots so moves in one game never re-render sibling mini-boards (Codex Hot Spot #2).
+  // Uses bounded `orderBy('updatedAt', 'desc'), limit(maxGames)` with automatic fallback if the composite index is still building.
   const docCache = new Map<string, { sig: string; doc: GameDoc }>();
-  return onSnapshot(
-    query(collection(requireDb(), 'games'), where('classId', '==', classId)),
-    (snapshot) => {
-      const seen = new Set<string>();
-      const games = snapshot.docs.map((snap) => {
-        const raw = snap.data();
-        const updatedMs =
-          typeof raw.updatedAt?.toMillis === 'function'
-            ? raw.updatedAt.toMillis()
-            : 0;
-        const movesLen = Array.isArray(raw.moves) ? raw.moves.length : 0;
-        const sig = `${raw.version ?? 0}|${raw.status ?? ''}|${movesLen}|${raw.result ?? ''}|${raw.endRequestedBy ?? ''}|${raw.reviewRequested ? 1 : 0}|${updatedMs}`;
-        seen.add(snap.id);
-        const cached = docCache.get(snap.id);
-        if (cached && cached.sig === sig) {
-          return cached.doc;
-        }
-        const nextDoc = { ...raw, id: snap.id } as GameDoc;
-        docCache.set(snap.id, { sig, doc: nextDoc });
-        return nextDoc;
-      });
-      for (const id of docCache.keys()) {
-        if (!seen.has(id)) docCache.delete(id);
+  let fallbackUnsub: (() => void) | null = null;
+
+  const handleSnapshot = (
+    docs: Array<{ id: string; data: () => Record<string, unknown> }>
+  ) => {
+    const seen = new Set<string>();
+    const games = docs.map((snap) => {
+      const raw = snap.data();
+      const updatedMs =
+        typeof (raw.updatedAt as { toMillis?: () => number } | null)?.toMillis ===
+        'function'
+          ? (raw.updatedAt as { toMillis: () => number }).toMillis()
+          : 0;
+      const movesLen = Array.isArray(raw.moves) ? raw.moves.length : 0;
+      const sig = `${raw.version ?? 0}|${raw.status ?? ''}|${movesLen}|${raw.result ?? ''}|${raw.endRequestedBy ?? ''}|${raw.reviewRequested ? 1 : 0}|${updatedMs}`;
+      seen.add(snap.id);
+      const cached = docCache.get(snap.id);
+      if (cached && cached.sig === sig) {
+        return cached.doc;
       }
-      games.sort((a, b) => {
-        const aMs = (a.updatedAt ?? a.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;
-        const bMs = (b.updatedAt ?? b.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;
-        return bMs - aMs || a.id.localeCompare(b.id);
-      });
-      onData(games);
-    },
-    onError
+      const nextDoc = mapGameDoc(snap.id, raw);
+      docCache.set(snap.id, { sig, doc: nextDoc });
+      return nextDoc;
+    });
+    for (const id of docCache.keys()) {
+      if (!seen.has(id)) docCache.delete(id);
+    }
+    games.sort((a, b) => {
+      const aMs = (a.updatedAt ?? a.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;
+      const bMs = (b.updatedAt ?? b.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;
+      return bMs - aMs || a.id.localeCompare(b.id);
+    });
+    onData(games);
+  };
+
+  const indexedQuery = query(
+    collection(requireDb(), 'games'),
+    where('classId', '==', classId),
+    orderBy('updatedAt', 'desc'),
+    limit(maxGames)
   );
+
+  const primaryUnsub = onSnapshot(
+    indexedQuery,
+    (snapshot) => handleSnapshot(snapshot.docs),
+    (err) => {
+      if (err.message.toLowerCase().includes('index') && !fallbackUnsub) {
+        fallbackUnsub = onSnapshot(
+          query(collection(requireDb(), 'games'), where('classId', '==', classId)),
+          (snapshot) => handleSnapshot(snapshot.docs),
+          onError
+        );
+        return;
+      }
+      onError(err);
+    }
+  );
+
+  return () => {
+    primaryUnsub();
+    if (fallbackUnsub) fallbackUnsub();
+  };
 }
 
 export function subscribeToGame(
@@ -227,7 +302,9 @@ export function subscribeToGame(
     gameRef(gameId),
     (snap) =>
       onData(
-        snap.exists() ? ({ ...snap.data(), id: snap.id } as GameDoc) : null
+        snap.exists()
+          ? mapGameDoc(snap.id, snap.data() as Record<string, unknown>)
+          : null
       ),
     onError
   );
@@ -237,6 +314,7 @@ export async function createOpenGame(input: {
   classId: string;
   boardSize: BoardSize;
   ruleset?: GoRuleset;
+  captureTarget?: number | null;
   handicap: number;
   komi?: number;
   timeControl?: TimeControlConfig | null;
@@ -244,9 +322,14 @@ export async function createOpenGame(input: {
   creatorName: string;
 }): Promise<string> {
   requireActor(input.creatorUid);
+  const captureTarget = normalizeCaptureTarget(input.captureTarget);
+  const boardSize: BoardSize = captureTarget ? 9 : input.boardSize;
+  const handicap = captureTarget ? 0 : input.handicap;
   const ruleset: GoRuleset = input.ruleset ?? 'chinese';
-  const komi = input.komi ?? defaultKomiFor(ruleset, input.handicap);
-  const initial = createPosition(input.boardSize, input.handicap);
+  const komi = captureTarget
+    ? 0
+    : input.komi ?? defaultKomiFor(ruleset, handicap);
+  const initial = createPosition(boardSize, handicap);
   if (!input.creatorName.trim()) throw new Error('Creator name is required.');
   const tc = input.timeControl ?? null;
   const clock: GameClockState | null = tc
@@ -264,10 +347,12 @@ export async function createOpenGame(input: {
     await classAccess(transaction, input.classId, input.creatorUid);
     const game: GameDoc = {
       id: ref.id,
+      schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
       classId: input.classId,
-      boardSize: input.boardSize,
+      boardSize,
       ruleset,
-      handicap: input.handicap,
+      ...(captureTarget ? { captureTarget } : {}),
+      handicap,
       komi,
       timeControl: tc,
       clock,
@@ -316,6 +401,7 @@ export async function createScheduledGame(input: {
   whiteName: string;
   boardSize: BoardSize;
   ruleset?: GoRuleset;
+  captureTarget?: number | null;
   handicap: number;
   komi?: number;
   timeControl?: TimeControlConfig | null;
@@ -328,9 +414,14 @@ export async function createScheduledGame(input: {
   if (!input.blackName.trim() || !input.whiteName.trim()) {
     throw new Error('Both player names are required.');
   }
+  const captureTarget = normalizeCaptureTarget(input.captureTarget);
+  const boardSize: BoardSize = captureTarget ? 9 : input.boardSize;
+  const handicap = captureTarget ? 0 : input.handicap;
   const ruleset: GoRuleset = input.ruleset ?? 'chinese';
-  const komi = input.komi ?? defaultKomiFor(ruleset, input.handicap);
-  const initial = createPosition(input.boardSize, input.handicap);
+  const komi = captureTarget
+    ? 0
+    : input.komi ?? defaultKomiFor(ruleset, handicap);
+  const initial = createPosition(boardSize, handicap);
   const tc = input.timeControl ?? null;
   const clock: GameClockState | null = tc
     ? {
@@ -350,10 +441,12 @@ export async function createScheduledGame(input: {
     }
     const game: GameDoc = {
       id: ref.id,
+      schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
       classId: input.classId,
-      boardSize: input.boardSize,
+      boardSize,
       ruleset,
-      handicap: input.handicap,
+      ...(captureTarget ? { captureTarget } : {}),
+      handicap,
       komi,
       timeControl: tc,
       clock,
@@ -402,6 +495,7 @@ export async function createInClassGame(input: {
   whiteName: string;
   boardSize: BoardSize;
   ruleset?: GoRuleset;
+  captureTarget?: number | null;
   handicap: number;
   komi?: number;
   timeControl?: TimeControlConfig | null;
@@ -413,9 +507,14 @@ export async function createInClassGame(input: {
   if (!input.blackName.trim() || !input.whiteName.trim()) {
     throw new Error('Both player names are required.');
   }
+  const captureTarget = normalizeCaptureTarget(input.captureTarget);
+  const boardSize: BoardSize = captureTarget ? 9 : input.boardSize;
+  const handicap = captureTarget ? 0 : input.handicap;
   const ruleset: GoRuleset = input.ruleset ?? 'chinese';
-  const komi = input.komi ?? defaultKomiFor(ruleset, input.handicap);
-  const initial = createPosition(input.boardSize, input.handicap);
+  const komi = captureTarget
+    ? 0
+    : input.komi ?? defaultKomiFor(ruleset, handicap);
+  const initial = createPosition(boardSize, handicap);
   const tc = input.timeControl ?? null;
   const clock: GameClockState | null = tc
     ? {
@@ -435,10 +534,12 @@ export async function createInClassGame(input: {
     }
     const game: GameDoc = {
       id: ref.id,
+      schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
       classId: input.classId,
-      boardSize: input.boardSize,
+      boardSize,
       ruleset,
-      handicap: input.handicap,
+      ...(captureTarget ? { captureTarget } : {}),
+      handicap,
       komi,
       timeControl: tc,
       clock,
@@ -527,7 +628,10 @@ async function changeGame(
   await runTransaction(requireDb(), async (transaction) => {
     const snapshot = await transaction.get(ref);
     if (!snapshot.exists()) throw new Error('Game does not exist.');
-    const current = { ...snapshot.data(), id: snapshot.id } as GameDoc;
+    const current = mapGameDoc(
+      snapshot.id,
+      snapshot.data() as Record<string, unknown>
+    );
     const access = await classAccess(transaction, current.classId, actorUid);
     const patch = mutate(current, access);
     const finished =
@@ -671,6 +775,33 @@ export function submitGameMove(
       ...(game.endRequestedBy ? { endRequestedBy: null } : {}),
       ...(game.clock ? { clock: nextClock } : {}),
     };
+
+    // Capture Go (吃子棋 / Fang-Go): first player to capture `captureTarget` stones wins immediately!
+    if (game.captureTarget && game.captureTarget >= 1) {
+      const replayedCap = replayPositionWithCaptures(
+        game.boardSize,
+        moves,
+        game.handicap
+      );
+      if (
+        replayedCap.blackCaptures >= game.captureTarget ||
+        replayedCap.whiteCaptures >= game.captureTarget
+      ) {
+        const winnerResult =
+          replayedCap.blackCaptures >= game.captureTarget ? 'B+C' : 'W+C';
+        patch.status = 'finished';
+        patch.result = winnerResult;
+        patch.sgf = exportGameToSgf({
+          ...game,
+          moves,
+          result: winnerResult,
+        });
+        if (nextClock) {
+          patch.clock = { ...nextClock, lastMoveAtMs: null };
+        }
+        return patch;
+      }
+    }
 
     // Two consecutive passes -> enter Scoring Phase with automatic Monte Carlo dead-stone & unfinished-border estimate!
     if (next.finished) {

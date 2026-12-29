@@ -62,9 +62,12 @@ export interface GameScoringState {
 
 export interface GameDoc {
   id: string;
+  schemaVersion?: number;
   classId: string;
   boardSize: BoardSize;
   ruleset?: GoRuleset;
+  /** Optional Capture Go (吃子棋 / Fang-Go) target: first player to capture `captureTarget` stones wins immediately. */
+  captureTarget?: number | null;
   handicap: number;
   komi: number;
   timeControl?: TimeControlConfig | null;

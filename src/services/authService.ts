@@ -12,7 +12,9 @@ import {
 import {
   collection,
   doc,
+  documentId,
   getDoc,
+  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -22,6 +24,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db, googleProvider } from '../config/firebase';
+import { SCALE_CONFIG } from '../config/scaleConfig';
 import { clearOriginalGameCache } from './originalGameService';
 import type { AccountStatus, UserProfile, UserRole } from '../types/models';
 
@@ -329,4 +332,45 @@ export function subscribeToUsers(
     },
     (error) => onError(error)
   );
+}
+
+/**
+ * Scale-safe one-shot fetch for a specific class roster (`studentIds`) via chunked `documentId() in [...]`.
+ * Avoids subscribing to all 200-500 academy students whenever a teacher opens one class!
+ */
+export async function fetchUsersByIds(
+  uids: readonly string[]
+): Promise<UserProfile[]> {
+  const unique = Array.from(new Set(uids.filter((id) => id.trim().length > 0)));
+  if (unique.length === 0) return [];
+  const { db } = requireFirebase();
+  const results: UserProfile[] = [];
+  const chunkSize = SCALE_CONFIG.FIRESTORE_IN_CHUNK_SIZE;
+  for (let i = 0; i < unique.length; i += chunkSize) {
+    const chunk = unique.slice(i, i + chunkSize);
+    const snap = await getDocs(
+      query(collection(db, 'users'), where(documentId(), 'in', chunk))
+    );
+    for (const d of snap.docs) {
+      results.push(mapUserDoc(d.id, d.data() as Record<string, unknown>));
+    }
+  }
+  return results;
+}
+
+/**
+ * One-shot fetch of active students used lazily when a teacher opens Roster & Settings to enroll a student.
+ */
+export async function fetchActiveStudents(): Promise<UserProfile[]> {
+  const { db } = requireFirebase();
+  const snap = await getDocs(
+    query(
+      collection(db, 'users'),
+      where('role', '==', 'student'),
+      where('status', '==', 'active')
+    )
+  );
+  return snap.docs
+    .map((d) => mapUserDoc(d.id, d.data() as Record<string, unknown>))
+    .sort((a, b) => a.displayName.localeCompare(b.displayName));
 }

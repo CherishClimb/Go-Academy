@@ -314,15 +314,17 @@ service cloud.firestore {
     }
 
     function validGame(data, gameId) {
-      return data.keys().hasOnly(['id', 'classId', 'boardSize', 'ruleset', 'handicap', 'komi',
+      return data.keys().hasOnly(['id', 'schemaVersion', 'classId', 'boardSize', 'ruleset', 'captureTarget', 'handicap', 'komi',
           'timeControl', 'clock', 'scoring', 'status', 'sessionType', 'scheduledTime', 'pairedByTeacher',
           'blackUid', 'blackName', 'whiteUid', 'whiteName', 'toPlay', 'moves',
           'consecutivePasses', 'endRequestedBy', 'endRequestUnfinished', 'endedEarlyUnfinished',
           'judgedSummary', 'result', 'sgf', 'reviewRequested', 'reviewedAt',
           'version', 'createdAt', 'updatedAt', 'finishedAt'])
         && data.id == gameId && data.classId is string
+        && (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 1))
         && data.boardSize in [9, 13, 19] && validHandicap(data.boardSize, data.handicap)
         && (!('ruleset' in data) || data.ruleset in ['chinese', 'japanese'])
+        && (!('captureTarget' in data) || data.captureTarget == null || (data.captureTarget is int && data.captureTarget >= 1 && data.captureTarget <= 20))
         && data.komi is number && data.komi >= 0 && data.komi <= 15
         && data.status in ['scheduled', 'open', 'active', 'scoring', 'finished', 'cancelled']
         && (!('sessionType' in data) || data.sessionType in ['in_class', 'after_class'])
@@ -394,6 +396,11 @@ service cloud.firestore {
         && ((after.consecutivePasses == 2 && after.status == 'scoring' && after.scoring is map)
           || (after.consecutivePasses == 2 && after.status == 'finished'
             && after.result is string && after.sgf is string && after.finishedAt == request.time)
+          || (before.get('captureTarget', null) is int
+            && before.get('captureTarget', null) >= 1
+            && after.status == 'finished'
+            && after.result in ['B+C', 'W+C']
+            && after.sgf is string && after.finishedAt == request.time)
           || (after.consecutivePasses < 2 && after.status == 'active'
             && after.result == null && after.sgf == null && after.finishedAt == null))
         && after.diff(before).affectedKeys().hasOnly(['moves', 'toPlay', 'consecutivePasses',
@@ -500,6 +507,7 @@ service cloud.firestore {
         && (gameParticipant(resource.data) || phase3Member(resource.data.classId))
         && request.resource.data.classId == resource.data.classId
         && request.resource.data.boardSize == resource.data.boardSize
+        && request.resource.data.get('captureTarget', null) == resource.data.get('captureTarget', null)
         && request.resource.data.handicap == resource.data.handicap
         && request.resource.data.komi == resource.data.komi
         && request.resource.data.blackUid == resource.data.blackUid

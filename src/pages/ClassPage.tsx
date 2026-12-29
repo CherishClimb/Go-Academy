@@ -15,7 +15,10 @@ import { StudentClassCurriculum } from '../components/StudentClassCurriculum';
 import { StudentGrowthCard } from '../components/StudentGrowthCard';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
-import { subscribeToUsers } from '../services/authService';
+import {
+  fetchActiveStudents,
+  fetchUsersByIds,
+} from '../services/authService';
 import {
   addPreparedGameToClass,
   addStudentToClass,
@@ -145,25 +148,51 @@ export function ClassPage() {
     };
   }, [classId, profile?.uid, subRetry]);
 
+  const enrolledIdsKey = useMemo(
+    () => (classDoc ? [...classDoc.studentIds].sort().join(',') : ''),
+    [classDoc]
+  );
+
+  // Scale-safe class-scoped roster loading: fetches ONLY enrolled students while teaching,
+  // and lazily fetches active academy students only when the teacher opens Roster & Settings (200-500 scale ready!).
   useEffect(() => {
     if (!profile || (profile.role !== 'teacher' && profile.role !== 'admin')) {
       return;
     }
-    const unsubUsers = subscribeToUsers(
-      (list) => setStudents(list.filter((u) => u.role === 'student')),
-      () => {},
-      'student'
-    );
+    let cancelled = false;
+    const enrolledIds = enrolledIdsKey ? enrolledIdsKey.split(',') : [];
+    const loadRoster = async () => {
+      try {
+        if (activeTab === 'fourth') {
+          const [enrolled, activeAll] = await Promise.all([
+            fetchUsersByIds(enrolledIds),
+            fetchActiveStudents(),
+          ]);
+          if (cancelled) return;
+          const byId = new Map<string, UserProfile>();
+          for (const u of activeAll) byId.set(u.uid, u);
+          for (const u of enrolled) byId.set(u.uid, u);
+          setStudents(Array.from(byId.values()));
+        } else {
+          const enrolled = await fetchUsersByIds(enrolledIds);
+          if (!cancelled) setStudents(enrolled);
+        }
+      } catch {
+        // non-fatal
+      }
+    };
+    void loadRoster();
+
     const unsubClasses = subscribeToClassesForUser(
       profile,
       (list) => setManageableClasses(list),
       () => {}
     );
     return () => {
-      unsubUsers();
+      cancelled = true;
       unsubClasses();
     };
-  }, [profile]);
+  }, [profile, enrolledIdsKey, activeTab]);
 
   // Only subscribe to class games when viewing Games tab or Student Growth tab (saves Firestore reads!)
   useEffect(() => {

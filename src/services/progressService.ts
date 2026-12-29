@@ -8,6 +8,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
+import { SCALE_CONFIG } from '../config/scaleConfig';
 import type {
   RankedWarmupEntry,
   WarmupPrizeId,
@@ -56,6 +57,29 @@ export interface AcademyProgressDoc {
 
 const MAX_RECENT_AWARDS = 30;
 const MAX_AWARDED_SESSIONS = 100;
+
+/**
+ * Keeps `reviewSchedule` strictly bounded below Firestore's 1 MiB document ceiling over multi-year usage:
+ * always retains active vault mistakes first, then keeps the soonest-due entries up to MAX_REVIEW_SCHEDULE_ITEMS.
+ */
+function pruneReviewSchedule(
+  schedule: Record<string, ReviewScheduleItem>,
+  vaultSet: ReadonlySet<string>
+): Record<string, ReviewScheduleItem> {
+  const entries = Object.entries(schedule);
+  if (entries.length <= SCALE_CONFIG.MAX_REVIEW_SCHEDULE_ITEMS) {
+    return schedule;
+  }
+  entries.sort(([idA, a], [idB, b]) => {
+    const aVault = vaultSet.has(idA) ? 0 : 1;
+    const bVault = vaultSet.has(idB) ? 0 : 1;
+    if (aVault !== bVault) return aVault - bVault;
+    return a.nextDueMs - b.nextDueMs;
+  });
+  return Object.fromEntries(
+    entries.slice(0, SCALE_CONFIG.MAX_REVIEW_SCHEDULE_ITEMS)
+  );
+}
 
 export const PRIZE_POINTS: Record<WarmupPrizeId, number> = {
   gold: 30,
@@ -477,6 +501,7 @@ export async function recordWorkbookPuzzleOutcome(params: {
     }
 
     tx.set(ref, {
+      schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
       totalPoints: prev.totalPoints + pointsAdded,
       classroomStars: prev.classroomStars,
       badgeCounts: prev.badgeCounts,
@@ -484,7 +509,7 @@ export async function recordWorkbookPuzzleOutcome(params: {
       awardedSessionIds: prev.awardedSessionIds,
       vaultPuzzleIds: Array.from(vaultSet),
       masteredPuzzleIds: Array.from(masteredSet),
-      reviewSchedule: nextSchedule,
+      reviewSchedule: pruneReviewSchedule(nextSchedule, vaultSet),
       stats: {
         ...prev.stats,
         practiceSolved: nextPracticeSolved,

@@ -71,6 +71,7 @@ export function ClassGamesPanel({
     defaultBoardSizeForTier(classDoc.tier)
   );
   const [ruleset, setRuleset] = useState<GoRuleset>('chinese');
+  const [captureTarget, setCaptureTarget] = useState<number | null>(null);
   const [handicap, setHandicap] = useState<number>(0);
   const [clockPreset, setClockPreset] = useState<ClockPreset>('standard');
 
@@ -127,13 +128,18 @@ export function ClassGamesPanel({
     setFeedback(null);
     setNotice(null);
     try {
-      const effectiveHandicap = handicapEnabled ? handicap : 0;
+      const effectiveHandicap = captureTarget
+        ? 0
+        : handicapEnabled
+          ? handicap
+          : 0;
       const gameId = await createOpenGame({
         classId: classDoc.id,
-        boardSize,
+        boardSize: captureTarget ? 9 : boardSize,
         ruleset,
+        captureTarget,
         handicap: effectiveHandicap,
-        komi: defaultKomiFor(ruleset, effectiveHandicap),
+        komi: captureTarget ? 0 : defaultKomiFor(ruleset, effectiveHandicap),
         timeControl: CLOCK_PRESETS[clockPreset],
         creatorUid: profile.uid,
         creatorName: profile.displayName,
@@ -161,7 +167,11 @@ export function ClassGamesPanel({
     setFeedback(null);
     setNotice(null);
     try {
-      const effectiveHandicap = handicapEnabled ? handicap : 0;
+      const effectiveHandicap = captureTarget
+        ? 0
+        : handicapEnabled
+          ? handicap
+          : 0;
       await createScheduledGame({
         classId: classDoc.id,
         actorUid: profile.uid,
@@ -169,10 +179,11 @@ export function ClassGamesPanel({
         blackName: black.displayName,
         whiteUid: white.uid,
         whiteName: white.displayName,
-        boardSize,
+        boardSize: captureTarget ? 9 : boardSize,
         ruleset,
+        captureTarget,
         handicap: effectiveHandicap,
-        komi: defaultKomiFor(ruleset, effectiveHandicap),
+        komi: captureTarget ? 0 : defaultKomiFor(ruleset, effectiveHandicap),
         timeControl: CLOCK_PRESETS[clockPreset],
         scheduledTime: routineTime.trim() || null,
       });
@@ -205,11 +216,13 @@ export function ClassGamesPanel({
       const { pairs, byeStudent } = pairStudentsByRank(enrolledStudents, boardSize);
       let created = 0;
       for (const pair of pairs) {
-        const pairHandicap = handicapEnabled
-          ? handicap > 0
-            ? handicap
-            : pair.suggestedHandicap
-          : 0;
+        const pairHandicap = captureTarget
+          ? 0
+          : handicapEnabled
+            ? handicap > 0
+              ? handicap
+              : pair.suggestedHandicap
+            : 0;
         await createScheduledGame({
           classId: classDoc.id,
           actorUid: profile.uid,
@@ -217,10 +230,11 @@ export function ClassGamesPanel({
           blackName: pair.black.displayName,
           whiteUid: pair.white.uid,
           whiteName: pair.white.displayName,
-          boardSize,
+          boardSize: captureTarget ? 9 : boardSize,
           ruleset,
+          captureTarget,
           handicap: pairHandicap,
-          komi: defaultKomiFor(ruleset, pairHandicap),
+          komi: captureTarget ? 0 : defaultKomiFor(ruleset, pairHandicap),
           timeControl: CLOCK_PRESETS[clockPreset],
           scheduledTime: routineTime.trim() || null,
         });
@@ -361,13 +375,24 @@ export function ClassGamesPanel({
               <span className="rounded bg-stone-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-stone-800">
                 {g.boardSize}×{g.boardSize}
               </span>
-              <span className="rounded border border-stone-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
-                {(g.ruleset ?? 'chinese') === 'chinese'
-                  ? t.games.rulesetBadgeChinese
-                  : t.games.rulesetBadgeEuropean}{' '}
-                · K{g.komi}
-                {g.handicap >= 2 ? ` · H${g.handicap}` : ''}
-              </span>
+              {g.captureTarget ? (
+                <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                  🎯{' '}
+                  {locale === 'de'
+                    ? `Fang-Go (${g.captureTarget})`
+                    : locale === 'zh'
+                      ? `吃子棋 (${g.captureTarget}子)`
+                      : `Capture (${g.captureTarget})`}
+                </span>
+              ) : (
+                <span className="rounded border border-stone-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-600">
+                  {(g.ruleset ?? 'chinese') === 'chinese'
+                    ? t.games.rulesetBadgeChinese
+                    : t.games.rulesetBadgeEuropean}{' '}
+                  · K{g.komi}
+                  {g.handicap >= 2 ? ` · H${g.handicap}` : ''}
+                </span>
+              )}
               {g.status === 'scoring' && g.scoring?.disputeRequested && (
                 <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
                   ⚠️ {t.games.disputeBadge}
@@ -689,7 +714,10 @@ export function ClassGamesPanel({
                   <button
                     key={sz}
                     type="button"
-                    onClick={() => setBoardSize(sz)}
+                    onClick={() => {
+                      setBoardSize(sz);
+                      if (sz !== 9) setCaptureTarget(null);
+                    }}
                     className={`cursor-pointer rounded-lg py-1.5 text-xs font-bold ${
                       boardSize === sz
                         ? 'bg-stone-900 text-white'
@@ -752,7 +780,67 @@ export function ClassGamesPanel({
             </div>
           </div>
 
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {boardSize === 9 ? (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCaptureTarget((prev) => (prev ? null : 3))}
+                  className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-bold transition ${
+                    captureTarget
+                      ? 'bg-amber-600 text-white'
+                      : 'border border-amber-300 bg-white text-amber-900 hover:bg-amber-100'
+                  }`}
+                >
+                  🎯{' '}
+                  {locale === 'de'
+                    ? '9×9 Fang-Go'
+                    : locale === 'zh'
+                      ? '9×9 吃子棋'
+                      : '9×9 Capture Go'}
+                </button>
+                {captureTarget !== null && (
+                  <div className="flex items-center gap-1">
+                    <span className="text-[11px] font-semibold text-amber-950">
+                      {locale === 'de'
+                        ? 'Ziel:'
+                        : locale === 'zh'
+                          ? '先吃够：'
+                          : 'Target:'}
+                    </span>
+                    {[1, 3, 5, 10].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setCaptureTarget(n)}
+                        className={`cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-bold ${
+                          captureTarget === n
+                            ? 'bg-amber-600 text-white'
+                            : 'border border-amber-200 bg-white text-amber-900'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={captureTarget}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          setCaptureTarget(Math.max(1, Math.min(20, Math.floor(v))));
+                        }
+                      }}
+                      className="w-12 rounded border border-amber-300 bg-white px-1.5 py-0.5 text-center text-[11px] font-bold text-stone-900"
+                    />
+                  </div>
+                )}
+              </div>
+            ) : (
+              <span />
+            )}
             <button
               type="submit"
               disabled={busy || !blackUid || !whiteUid}
@@ -784,7 +872,10 @@ export function ClassGamesPanel({
                   <button
                     key={sz}
                     type="button"
-                    onClick={() => setBoardSize(sz)}
+                    onClick={() => {
+                      setBoardSize(sz);
+                      if (sz !== 9) setCaptureTarget(null);
+                    }}
                     className={`cursor-pointer rounded-lg py-1.5 text-xs font-bold ${
                       boardSize === sz
                         ? 'bg-stone-900 text-white'
@@ -847,7 +938,67 @@ export function ClassGamesPanel({
             </div>
           </div>
 
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {boardSize === 9 ? (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCaptureTarget((prev) => (prev ? null : 3))}
+                  className={`cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-bold transition ${
+                    captureTarget
+                      ? 'bg-amber-600 text-white'
+                      : 'border border-amber-300 bg-white text-amber-900 hover:bg-amber-100'
+                  }`}
+                >
+                  🎯{' '}
+                  {locale === 'de'
+                    ? '9×9 Fang-Go'
+                    : locale === 'zh'
+                      ? '9×9 吃子棋'
+                      : '9×9 Capture Go'}
+                </button>
+                {captureTarget !== null && (
+                  <div className="flex items-center gap-1">
+                    <span className="text-[11px] font-semibold text-amber-950">
+                      {locale === 'de'
+                        ? 'Ziel:'
+                        : locale === 'zh'
+                          ? '先吃够：'
+                          : 'Target:'}
+                    </span>
+                    {[1, 3, 5, 10].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setCaptureTarget(n)}
+                        className={`cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-bold ${
+                          captureTarget === n
+                            ? 'bg-amber-600 text-white'
+                            : 'border border-amber-200 bg-white text-amber-900'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={captureTarget}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          setCaptureTarget(Math.max(1, Math.min(20, Math.floor(v))));
+                        }
+                      }}
+                      className="w-12 rounded border border-amber-300 bg-white px-1.5 py-0.5 text-center text-[11px] font-bold text-stone-900"
+                    />
+                  </div>
+                )}
+              </div>
+            ) : (
+              <span />
+            )}
             <button
               type="submit"
               disabled={busy}

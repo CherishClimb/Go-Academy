@@ -161,6 +161,11 @@ function LiveMiniGameCard({
           <span className="font-mono text-[11px] font-semibold text-stone-500">
             {game.boardSize}×{game.boardSize} · #{game.moves.length}
           </span>
+          {game.captureTarget && (
+            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+              🎯 {boardData.blackCaptures}/{game.captureTarget} · {boardData.whiteCaptures}/{game.captureTarget}
+            </span>
+          )}
           {game.endedEarlyUnfinished && (
             <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
               {t.games.judgedBadge}
@@ -548,6 +553,24 @@ export function InClassMatchStage({
         </div>
       )}
 
+      {/* Capture Go (9x9 吃子棋 / Fang-Go) Clear Goal Banner */}
+      {myGame.captureTarget && myGame.captureTarget >= 1 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-extrabold text-amber-950">
+          <span>
+            🎯{' '}
+            {locale === 'de'
+              ? `Fang-Go: Wer zuerst ${myGame.captureTarget} Steine fängt, gewinnt!`
+              : locale === 'zh'
+                ? `吃子棋：先吃满 ${myGame.captureTarget} 个棋子获胜！`
+                : `Capture Go: First to capture ${myGame.captureTarget} stones wins!`}
+          </span>
+          <span className="font-mono text-amber-900">
+            ● {myBoardData.blackCaptures}/{myGame.captureTarget} · ○{' '}
+            {myBoardData.whiteCaptures}/{myGame.captureTarget}
+          </span>
+        </div>
+      )}
+
       {/* Player Bars */}
       <div className="grid grid-cols-2 gap-2 text-xs">
         <div
@@ -561,7 +584,14 @@ export function InClassMatchStage({
             ● {myGame.blackName}
             {isBlack ? ` (${t.common.you})` : ''}
           </span>
-          {myClocks && <span className="font-mono">{myClocks.bText}</span>}
+          <div className="flex items-center gap-2 font-mono">
+            {myGame.captureTarget ? (
+              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-extrabold">
+                🎯 {myBoardData.blackCaptures}/{myGame.captureTarget}
+              </span>
+            ) : null}
+            {myClocks && <span>{myClocks.bText}</span>}
+          </div>
         </div>
         <div
           className={`flex items-center justify-between rounded-xl px-3 py-2 ${
@@ -574,7 +604,14 @@ export function InClassMatchStage({
             ○ {myGame.whiteName}
             {isWhite ? ` (${t.common.you})` : ''}
           </span>
-          {myClocks && <span className="font-mono">{myClocks.wText}</span>}
+          <div className="flex items-center gap-2 font-mono">
+            {myGame.captureTarget ? (
+              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-extrabold">
+                🎯 {myBoardData.whiteCaptures}/{myGame.captureTarget}
+              </span>
+            ) : null}
+            {myClocks && <span>{myClocks.wText}</span>}
+          </div>
         </div>
       </div>
 
@@ -592,7 +629,20 @@ export function InClassMatchStage({
             }`}
           >
             🏁 {t.games.statusFinished} ·{' '}
-            {myGame.result === 'Pending'
+            {myGame.captureTarget &&
+            (myGame.result === 'B+C' || myGame.result === 'W+C')
+              ? (() => {
+                  const winnerName =
+                    myGame.result === 'B+C'
+                      ? myGame.blackName
+                      : myGame.whiteName ?? t.games.whitePlayer;
+                  return locale === 'de'
+                    ? `${winnerName} gewinnt (${myGame.captureTarget} Steine gefangen)!`
+                    : locale === 'zh'
+                      ? `${winnerName} 先吃满 ${myGame.captureTarget} 子获胜！`
+                      : `${winnerName} wins (captured ${myGame.captureTarget} stones)!`;
+                })()
+              : myGame.result === 'Pending'
               ? t.games.pendingTeacherVerdict
               : myGame.judgedSummary
                 ? myGame.judgedSummary.winner === 'B'

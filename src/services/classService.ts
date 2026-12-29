@@ -14,6 +14,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
+import { SCALE_CONFIG } from '../config/scaleConfig';
 import { normalizeTaughtLevel } from '../lib/puzzleTags';
 import type {
   ClassDoc,
@@ -160,6 +161,7 @@ export function subscribeToClass(
 export async function createClass(input: CreateClassInput): Promise<string> {
   const firestore = requireDb();
   const payload: Record<string, unknown> = {
+    schemaVersion: SCALE_CONFIG.SCHEMA_VERSION,
     name: input.name.trim(),
     teacherId: input.teacherId,
     tier: input.tier,
@@ -346,8 +348,15 @@ export async function transferStudentBetweenClasses(params: {
 
 /**
  * Admin-only hard delete for unused or test class documents.
+ * Also removes singleton live subdocuments (classroom/live, livePolls/active, warmups/active)
+ * so deleting a class leaves zero orphaned realtime state.
  */
 export async function deleteClass(classId: string): Promise<void> {
   const firestore = requireDb();
+  await Promise.allSettled([
+    deleteDoc(doc(firestore, 'classes', classId, 'classroom', 'live')),
+    deleteDoc(doc(firestore, 'classes', classId, 'livePolls', 'active')),
+    deleteDoc(doc(firestore, 'classes', classId, 'warmups', 'active')),
+  ]);
   await deleteDoc(doc(firestore, 'classes', classId));
 }

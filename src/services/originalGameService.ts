@@ -13,6 +13,7 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import { auth, db } from '../config/firebase';
+import { SCALE_CONFIG } from '../config/scaleConfig';
 import { parseSgf } from '../lib/sgf';
 
 export type OriginalGameCategory = 'student' | 'pro' | 'teacher';
@@ -392,10 +393,28 @@ export async function saveOriginalGamesBatch(
   if (entries.length === 0) return 0;
   const firestore = requireDb();
 
+  // Split by BOTH doc count (<= 100) AND payload byte budget (<= 4 MiB) so large SGF batches never hit Firestore's 10 MiB limit (Scale Foundation).
+  const chunks: OriginalGameEntry[][] = [];
+  let currentChunk: OriginalGameEntry[] = [];
+  let currentBytes = 0;
+  for (const entry of entries) {
+    const entryBytes = entry.sgf.length * 2 + 1024;
+    if (
+      currentChunk.length > 0 &&
+      (currentChunk.length >= SCALE_CONFIG.SGF_BATCH_MAX_DOCS ||
+        currentBytes + entryBytes > SCALE_CONFIG.SGF_BATCH_MAX_BYTES)
+    ) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentBytes = 0;
+    }
+    currentChunk.push(entry);
+    currentBytes += entryBytes;
+  }
+  if (currentChunk.length > 0) chunks.push(currentChunk);
+
   let saved = 0;
-  const CHUNK_SIZE = 100;
-  for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
-    const chunk = entries.slice(i, i + CHUNK_SIZE);
+  for (const chunk of chunks) {
     const batch = writeBatch(firestore);
     const committedCacheEntries: Array<[string, OriginalGameDoc]> = [];
     for (const entry of chunk) {

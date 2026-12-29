@@ -639,7 +639,22 @@ export function GameRoomPage() {
                     : 'text-emerald-950'
                 }`}
               >
-                {game.result === 'Pending'
+                {game.captureTarget &&
+                (game.result === 'B+C' || game.result === 'W+C')
+                  ? (() => {
+                      const winnerName =
+                        game.result === 'B+C'
+                          ? game.blackName
+                          : game.whiteName ?? t.games.whitePlayer;
+                      return `🏆 ${
+                        locale === 'de'
+                          ? `${winnerName} gewinnt (${game.captureTarget} Steine gefangen)!`
+                          : locale === 'zh'
+                            ? `${winnerName} 先吃满 ${game.captureTarget} 子获胜！`
+                            : `${winnerName} wins (captured ${game.captureTarget} stones)!`
+                      }`;
+                    })()
+                  : game.result === 'Pending'
                   ? `⚖️ ${t.games.pendingTeacherVerdict}`
                   : game.judgedSummary
                     ? `🏆 ${
@@ -793,6 +808,23 @@ export function GameRoomPage() {
       <div className="grid gap-5 lg:grid-cols-[minmax(0,620px)_minmax(0,1fr)]">
         {/* LEFT: Go Board */}
         <section className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs">
+          {game.captureTarget && game.captureTarget >= 1 && replayed && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-extrabold text-amber-950">
+              <span>
+                🎯{' '}
+                {locale === 'de'
+                  ? `Fang-Go: Wer zuerst ${game.captureTarget} Steine fängt, gewinnt!`
+                  : locale === 'zh'
+                    ? `吃子棋：先吃满 ${game.captureTarget} 个棋子获胜！`
+                    : `Capture Go: First to capture ${game.captureTarget} stones wins!`}
+              </span>
+              <span className="font-mono text-amber-900">
+                ● {replayed.blackCaptures}/{game.captureTarget} · ○{' '}
+                {replayed.whiteCaptures}/{game.captureTarget}
+              </span>
+            </div>
+          )}
+
           {game.status === 'active' && isParticipant && (
             <div
               className={`rounded-xl px-3.5 py-2 text-center text-xs font-extrabold ${
