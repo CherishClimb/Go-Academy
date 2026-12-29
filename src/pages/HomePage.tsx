@@ -531,49 +531,56 @@ export function HomePage() {
       {/* 1. WARM PERSONAL HERO ("Kid's Own Go World") */}
       <section className="relative overflow-hidden rounded-3xl border border-amber-200/80 bg-gradient-to-br from-amber-50 via-white to-emerald-50/60 p-6 shadow-xs sm:p-8">
         <div className="flex flex-wrap items-start justify-between gap-5">
-          <div className="max-w-2xl space-y-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              {profile && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-stone-900 px-3 py-1 text-xs font-extrabold text-amber-200 shadow-xs">
-                  🎯 {t.home.myRankLabel}: {profile.rank}
-                </span>
-              )}
+          <div className="flex max-w-2xl items-start gap-4">
+            <img
+              src="/logo.png"
+              alt={t.nav.brand}
+              className="hidden h-14 w-auto shrink-0 object-contain pt-0.5 sm:block"
+            />
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {profile && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-stone-900 px-3 py-1 text-xs font-extrabold text-amber-200 shadow-xs">
+                    🎯 {t.home.myRankLabel}: {profile.rank}
+                  </span>
+                )}
+                {!isStaff && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-950">
+                    {t.growth.ladder[ladder.currentKey]}
+                  </span>
+                )}
+              </div>
+
+              <h1 className="text-2xl font-extrabold tracking-tight text-stone-900 sm:text-3xl">
+                {greetingText}
+              </h1>
+              <p className="text-sm leading-relaxed text-stone-600">
+                {isStaff ? t.home.teacherSubtitle : t.home.welcomeSubtitle}
+              </p>
+
+              {/* Encouraging Growth Progress Bar for Students */}
               {!isStaff && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-950">
-                  {t.growth.ladder[ladder.currentKey]}
-                </span>
+                <div className="max-w-md pt-1">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-stone-600">
+                    <span>{t.growth.ladder[ladder.currentKey]}</span>
+                    <span>
+                      {ladder.nextKey
+                        ? fmt(t.growth.ladder.nextTarget, {
+                            next: t.growth.ladder[ladder.nextKey],
+                            left: ladder.remainingToNext,
+                          })
+                        : t.growth.ladder.maxReached}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-full bg-amber-100/90">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-amber-400 via-amber-500 to-emerald-500 transition-all duration-500"
+                      style={{ width: `${Math.max(8, ladder.pct)}%` }}
+                    />
+                  </div>
+                </div>
               )}
             </div>
-
-            <h1 className="text-2xl font-extrabold tracking-tight text-stone-900 sm:text-3xl">
-              {greetingText}
-            </h1>
-            <p className="text-sm leading-relaxed text-stone-600">
-              {isStaff ? t.home.teacherSubtitle : t.home.welcomeSubtitle}
-            </p>
-
-            {/* Encouraging Growth Progress Bar for Students */}
-            {!isStaff && (
-              <div className="max-w-md pt-1">
-                <div className="flex items-center justify-between text-[11px] font-bold text-stone-600">
-                  <span>{t.growth.ladder[ladder.currentKey]}</span>
-                  <span>
-                    {ladder.nextKey
-                      ? fmt(t.growth.ladder.nextTarget, {
-                          next: t.growth.ladder[ladder.nextKey],
-                          left: ladder.remainingToNext,
-                        })
-                      : t.growth.ladder.maxReached}
-                  </span>
-                </div>
-                <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-full bg-amber-100/90">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-amber-400 via-amber-500 to-emerald-500 transition-all duration-500"
-                    style={{ width: `${Math.max(8, ladder.pct)}%` }}
-                  />
-                </div>
-              </div>
-            )}
           </div>
 
           {/* Student Stats OR Staff Quick Controls */}

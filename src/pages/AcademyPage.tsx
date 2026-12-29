@@ -89,6 +89,11 @@ export function AcademyPage() {
     return (
       <main className="mx-auto max-w-lg px-4 py-12">
         <div className="rounded-2xl border border-amber-200 bg-white p-8 shadow-sm">
+          <img
+            src="/logo.png"
+            alt={t.nav.brand}
+            className="mb-4 h-12 w-auto object-contain"
+          />
           <span className="inline-block rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-amber-800">
             {t.academy.pendingBadge}
           </span>
@@ -183,6 +188,11 @@ function AcademyAuthView() {
     <main className="mx-auto max-w-md px-4 py-12">
       <div className="rounded-2xl border border-stone-200 bg-white p-8 shadow-sm">
         <div className="text-center">
+          <img
+            src="/logo.png"
+            alt={t.nav.brand}
+            className="mx-auto mb-3 h-16 w-auto object-contain"
+          />
           <span className="inline-block rounded-full bg-stone-100 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-stone-700">
             {t.academy.auth.badge}
           </span>
