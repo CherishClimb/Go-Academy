@@ -14,13 +14,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl unzip ca-certificates libzip4 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Download precompiled KataGo Eigen AVX2 CPU binary (Linux x86_64)
+# Download precompiled KataGo Eigen AVX2 CPU binary (Linux x86_64).
+# KataGo v1.16+ Linux zips ship an AppImage — extract it once at Docker build time
+# so it runs natively without FUSE in Docker & Cloud Run (gen1/gen2) with faster cold starts.
 ARG KATAGO_URL="https://github.com/lightvector/KataGo/releases/download/v1.19.0/katago-v1.19.0-eigenavx2-linux-x64.zip"
 RUN curl -fsSL "${KATAGO_URL}" -o /tmp/katago.zip \
     && unzip -q /tmp/katago.zip -d /tmp/katago_ext \
-    && find /tmp/katago_ext -type f -name katago -exec mv {} /app/katago \; \
-    && chmod +x /app/katago \
-    && rm -rf /tmp/katago.zip /tmp/katago_ext
+    && KATAGO_RAW="$(find /tmp/katago_ext -type f -name katago | head -n 1)" \
+    && chmod +x "${KATAGO_RAW}" \
+    && cd /tmp/katago_ext \
+    && if "${KATAGO_RAW}" --appimage-extract >/dev/null 2>&1 && [ -d /tmp/katago_ext/squashfs-root ]; then \
+         mv /tmp/katago_ext/squashfs-root /app/katago-app; \
+         printf '#!/bin/sh\nexec /app/katago-app/AppRun "$@"\n' > /app/katago; \
+         chmod +x /app/katago; \
+       else \
+         mv "${KATAGO_RAW}" /app/katago; \
+       fi \
+    && rm -rf /tmp/katago.zip /tmp/katago_ext \
+    && /app/katago version
 
 # Bake lightweight high-dan b10c128 KataGo neural network (~14 MB) into image
 ARG MODEL_URL="https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b10c128-s1141046784-d204142634.txt.gz"
