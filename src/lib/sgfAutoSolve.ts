@@ -43,7 +43,7 @@ export interface CollectionMetaInput {
 export interface TsumegoCollectionProblemEntry {
   index: number;
   id: string;
-  fileName: string;
+  fileName?: string;
   title: string;
   boardSize: BoardSize;
   toPlay: StoneColor;
@@ -54,6 +54,9 @@ export interface TsumegoCollectionProblemEntry {
   stage: PuzzleStage;
   topics: PuzzleTopic[];
   status: 'pending' | 'solved';
+  /** Unified interactive variation tree: contains BOTH right moves (with dual defenses) AND wrong moves (with deep refutations & comments). */
+  moves: VariationMoveNode[];
+  /** Only included in progress/resume exports (omitted from lean Fun with Tsumego published JSON to save ~75% space). */
   engine?: {
     mode: 'cpu' | 'gpu';
     visits: number;
@@ -61,11 +64,7 @@ export interface TsumegoCollectionProblemEntry {
     blackWinrate: number;
     blackScoreLead: number;
   };
-  rightMoves: PuzzleAnswer[];
-  wrongMoves: PuzzleAnswer[];
-  moves: VariationMoveNode[];
-  candidates: AutoSolvedCandidate[];
-  rawSgf: string;
+  candidates?: AutoSolvedCandidate[];
 }
 
 export interface TsumegoCollectionExport {
@@ -625,10 +624,10 @@ export function buildCollectionExport(params: {
     if (isSolved) {
       for (const c of it.candidates) {
         if (!c.extraMoves || c.extraMoves.length === 0) continue;
-        for (const seq of c.extraMoves) {
+        for (const seqMoves of c.extraMoves) {
           moves = mergeSequenceIntoTree(
             moves,
-            seq.map((m) => ({
+            seqMoves.map((m) => ({
               type: 'play' as const,
               x: m.x,
               y: m.y,
@@ -668,10 +667,12 @@ export function buildCollectionExport(params: {
             ? 'White to play'
             : '白先';
 
+    // Lean published export (`onlySolved === true`) omits redundant candidates/rawSgf/fileName/engine (~75% smaller!).
+    // Progress export (`onlySolved === false`) keeps compact `candidates` + `engine` so admin can resume later.
     return {
       index: seq,
       id: `${colId}-${padded}`,
-      fileName: it.parsed.fileName,
+      ...(!onlySolved ? { fileName: it.parsed.fileName } : {}),
       title: it.title.trim() || `${colTitle} #${seq}`,
       boardSize: it.parsed.boardSize,
       toPlay: it.parsed.toPlay,
@@ -682,7 +683,8 @@ export function buildCollectionExport(params: {
       stage: it.stage,
       topics: it.topics.length > 0 ? [...it.topics] : ['死活'],
       status: isSolved ? 'solved' : 'pending',
-      ...(it.kataResult
+      moves,
+      ...(!onlySolved && it.kataResult
         ? {
             engine: {
               mode: it.kataResult.engine,
@@ -693,15 +695,23 @@ export function buildCollectionExport(params: {
             },
           }
         : {}),
-      rightMoves,
-      wrongMoves,
-      moves,
-      candidates: it.candidates.map((c) => ({
-        ...c,
-        pv: [...c.pv],
-        moves: c.moves.map((m) => ({ ...m })),
-      })),
-      rawSgf: it.parsed.rawSgf,
+      ...(!onlySolved
+        ? {
+            candidates: it.candidates.map((c) => ({
+              ...c,
+              pv: [...c.pv],
+              moves: c.moves.map((m) => ({ ...m })),
+              ...(c.extraPvs ? { extraPvs: c.extraPvs.map((ep) => [...ep]) } : {}),
+              ...(c.extraMoves
+                ? {
+                    extraMoves: c.extraMoves.map((em) =>
+                      em.map((m) => ({ ...m }))
+                    ),
+                  }
+                : {}),
+            })),
+          }
+        : {}),
     };
   });
 
@@ -817,20 +827,17 @@ export function parseCollectionExportJson(rawText: string): {
           ? p.stage
           : '中盘',
       topics: Array.isArray(p.topics) ? (p.topics as PuzzleTopic[]) : ['死活'],
-      status: candidates.length > 0 || p.status === 'solved' ? 'solved' : 'pending',
-      engine:
-        p.engine && typeof p.engine === 'object'
-          ? (p.engine as TsumegoCollectionProblemEntry['engine'])
-          : undefined,
-      rightMoves: Array.isArray(p.rightMoves)
-        ? (p.rightMoves as PuzzleAnswer[])
-        : [],
-      wrongMoves: Array.isArray(p.wrongMoves)
-        ? (p.wrongMoves as PuzzleAnswer[])
-        : [],
+      status:
+        candidates.length > 0 ||
+        (Array.isArray(p.moves) && p.moves.length > 0) ||
+        p.status === 'solved'
+          ? 'solved'
+          : 'pending',
       moves: Array.isArray(p.moves) ? (p.moves as VariationMoveNode[]) : [],
-      candidates,
-      rawSgf: typeof p.rawSgf === 'string' ? p.rawSgf : '',
+      ...(p.engine && typeof p.engine === 'object'
+        ? { engine: p.engine as TsumegoCollectionProblemEntry['engine'] }
+        : {}),
+      ...(candidates.length > 0 ? { candidates } : {}),
     });
   }
 

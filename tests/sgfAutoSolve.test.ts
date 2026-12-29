@@ -178,7 +178,7 @@ test('buildCollectionExport and parseCollectionExportJson round-trip non-origina
   assert.equal(reimported.meta.title, '官子谱');
   assert.equal(reimported.meta.author, '过百龄');
   assert.equal(reimported.problems.length, 2);
-  assert.equal(reimported.problems[0].candidates.length, 2);
+  assert.equal(reimported.problems[0].candidates?.length, 2);
   assert.equal(reimported.problems[1].status, 'pending');
 
   const solvedOnly = buildCollectionExport({
@@ -273,9 +273,15 @@ test('extractCandidatesFromKataGo & buildCollectionExport preserve dual-defense 
   });
 
   const prob = exported.problems[0];
+  // Lean published export omits redundant candidates/fileName/engine while keeping full moves tree!
+  assert.equal(prob.candidates, undefined);
+  assert.equal(prob.fileName, undefined);
   // Root move S17 should have TWO opponent defense children (S18 and R18)!
   const rootS17 = prob.moves.find((n) => n.x === 17 && n.y === 2);
   assert.ok(rootS17);
   assert.equal(rootS17.children.length, 2);
-  assert.match(prob.wrongMoves[0].note ?? '', /反击 S17/);
+  const wrongO17 = prob.moves.find((n) => n.x === 13 && n.y === 2);
+  assert.ok(wrongO17);
+  assert.equal(wrongO17.outcome, 'wrong');
+  assert.ok(wrongO17.children.length >= 1);
 });

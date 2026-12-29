@@ -632,8 +632,12 @@ export function WarmupRunner({
       return;
     }
 
-    // Leaf wrong
-    if (matched.outcome === 'wrong' && matched.children.length === 0) {
+    // In Rush speed mode, ANY wrong move fails immediately (no refutation陪摆 needed);
+    // in Practice / classroom 'set' mode, walk the opponent's refutation branch until the leaf!
+    if (
+      matched.outcome === 'wrong' &&
+      (mode === 'rush' || matched.children.length === 0)
+    ) {
       markWrong(currentPuzzle.id, matched.comment);
       return;
     }
