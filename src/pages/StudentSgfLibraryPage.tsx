@@ -113,8 +113,9 @@ interface UnifiedGameRow {
 
 export function StudentSgfLibraryPage() {
   const { profile } = useAuth();
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const lib = t.sgfLibrary;
+  const isAdmin = profile?.role === 'admin';
 
   const [classes, setClasses] = useState<ClassDoc[]>([]);
   const [games, setGames] = useState<GameDoc[]>([]);
@@ -179,6 +180,11 @@ export function StudentSgfLibraryPage() {
   const analysisQueueRef = useRef<UnifiedGameRow[]>([]);
   const activeGpuCountRef = useRef(0);
   const activeGpuKeysRef = useRef<Set<string>>(new Set());
+  const [batchProgress, setBatchProgress] = useState<{
+    total: number;
+    done: number;
+    failed: number;
+  } | null>(null);
   const [localRowErrors, setLocalRowErrors] = useState<Record<string, string>>(
     {}
   );
@@ -1003,6 +1009,9 @@ export function StudentSgfLibraryPage() {
       }
       await reloadSingleAnalyses([row.analysisId]);
       const found = res.momentsCount ?? 0;
+      setBatchProgress((prev) =>
+        prev ? { ...prev, done: prev.done + 1 } : null
+      );
       if (found > 0) {
         setLastAnalyzedSuccess({ row, momentsCount: found });
       } else {
@@ -1010,6 +1019,9 @@ export function StudentSgfLibraryPage() {
       }
     } catch (err) {
       await reloadSingleAnalyses([row.analysisId]);
+      setBatchProgress((prev) =>
+        prev ? { ...prev, done: prev.done + 1, failed: prev.failed + 1 } : null
+      );
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       setLocalRowErrors((prev) => ({ ...prev, [row.rowKey]: msg }));
@@ -1065,14 +1077,44 @@ export function StudentSgfLibraryPage() {
     pumpAnalysisQueue();
   };
 
+  const selectedRows = useMemo(
+    () => allRows.filter((row) => selectedKeys.has(row.rowKey)),
+    [allRows, selectedKeys]
+  );
+
   const selectedUnanalyzedRows = useMemo(() => {
-    return allRows.filter((row) => {
-      if (!selectedKeys.has(row.rowKey)) return false;
+    return selectedRows.filter((row) => {
       const analysis = analyses.get(row.analysisId);
       const hasMoments = (analysis?.moments.length ?? 0) > 0;
       return !hasMoments;
     });
-  }, [allRows, selectedKeys, analyses]);
+  }, [selectedRows, analyses]);
+
+  const selectedAnalyzedRows = useMemo(() => {
+    return selectedRows.filter((row) => {
+      const analysis = analyses.get(row.analysisId);
+      return (analysis?.moments.length ?? 0) > 0;
+    });
+  }, [selectedRows, analyses]);
+
+  // Admin quick-select helpers for current filtered list
+  const filteredUnanalyzedRows = useMemo(() => {
+    return filteredRows.filter((row) => {
+      const analysis = analyses.get(row.analysisId);
+      return (analysis?.moments.length ?? 0) === 0;
+    });
+  }, [filteredRows, analyses]);
+
+  const filteredOutdatedAnalysisRows = useMemo(() => {
+    return filteredRows.filter((row) => {
+      const analysis = analyses.get(row.analysisId);
+      if (!analysis || analysis.moments.length === 0) return false;
+      const hasFullPv = Boolean(
+        analysis.moveBestPvs && Object.keys(analysis.moveBestPvs).length > 0
+      );
+      return !hasFullPv;
+    });
+  }, [filteredRows, analyses]);
 
   const selectedAttachableLectureRows = useMemo(() => {
     return allRows.filter(
@@ -1121,30 +1163,59 @@ export function StudentSgfLibraryPage() {
     }
   };
 
-  const handleBatchAutoAnalyzeSelected = () => {
-    if (!profile || selectedUnanalyzedRows.length === 0) return;
+  /**
+   * Admin-only batch GPU analysis / re-analysis queue (Decision: strictly admin-only to protect GPU budget).
+   */
+  const enqueueAdminBatchAnalysis = (
+    targets: readonly UnifiedGameRow[],
+    mode: 'new_only' | 'update_all'
+  ) => {
+    if (!profile || profile.role !== 'admin' || targets.length === 0) return;
     setError(null);
     setNotice(null);
     if (!isCloudAutoAnalysisConfigured()) {
       setNotice(lib.autoAnalyzeSetupHint);
       return;
     }
-    let added = 0;
-    for (const row of selectedUnanalyzedRows) {
-      if (
-        activeGpuKeysRef.current.has(row.rowKey) ||
-        analysisQueueRef.current.some((r) => r.rowKey === row.rowKey)
-      ) {
-        continue;
-      }
+
+    const toQueue = targets.filter(
+      (row) =>
+        !activeGpuKeysRef.current.has(row.rowKey) &&
+        !analysisQueueRef.current.some((r) => r.rowKey === row.rowKey)
+    );
+    if (toQueue.length === 0) return;
+
+    const confirmMsg =
+      mode === 'update_all'
+        ? locale === 'de'
+          ? `Admin-Stapelaktualisierung: ${toQueue.length} Partien per GPU neu analysieren und vorhandene Analysen überschreiben?`
+          : locale === 'zh'
+            ? `确认批量重新分析 / 更新这 ${toQueue.length} 盘棋吗？将通过 GPU 队列依次重算并覆盖旧的分析结果（含全盘一选与热力图）。`
+            : `Admin batch update: re-analyze ${toQueue.length} selected games on GPU and overwrite existing analyses?`
+        : locale === 'de'
+          ? `Admin-Stapelanalyse: ${toQueue.length} noch nicht analysierte Partien in die GPU-Warteschlange stellen?`
+          : locale === 'zh'
+            ? `确认批量 AI 分析这 ${toQueue.length} 盘未分析棋谱吗？将依次通过 GPU 队列计算。`
+            : `Admin batch analysis: queue ${toQueue.length} unanalyzed games on GPU?`;
+
+    if (toQueue.length > 1 || mode === 'update_all') {
+      if (!window.confirm(confirmMsg)) return;
+    }
+
+    for (const row of toQueue) {
       analysisQueueRef.current.push(row);
-      added += 1;
     }
-    if (added > 0) {
-      setQueuedRowKeys(analysisQueueRef.current.map((r) => r.rowKey));
-      pumpAnalysisQueue();
-      setSelectedKeys(new Set());
-    }
+    setBatchProgress((prev) => {
+      const stillRunning =
+        activeGpuCountRef.current > 0 || (prev && prev.done < prev.total);
+      if (stillRunning && prev) {
+        return { ...prev, total: prev.total + toQueue.length };
+      }
+      return { total: toQueue.length, done: 0, failed: 0 };
+    });
+    setQueuedRowKeys(analysisQueueRef.current.map((r) => r.rowKey));
+    pumpAnalysisQueue();
+    setSelectedKeys(new Set());
   };
 
   const handleModalMomentsChanged = (
@@ -1237,19 +1308,45 @@ export function StudentSgfLibraryPage() {
             </button>
           )}
 
-          {isCloudAutoAnalysisConfigured() && selectedUnanalyzedRows.length > 0 && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleBatchAutoAnalyzeSelected}
-              className="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-40"
-            >
-              ⚡{' '}
-              {fmt(lib.batchAutoAnalyzeBtn, {
-                count: selectedUnanalyzedRows.length,
-              })}
-            </button>
-          )}
+          {isAdmin &&
+            isCloudAutoAnalysisConfigured() &&
+            selectedUnanalyzedRows.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  enqueueAdminBatchAnalysis(selectedUnanalyzedRows, 'new_only')
+                }
+                className="cursor-pointer rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-40"
+              >
+                ⚡{' '}
+                {locale === 'de'
+                  ? `Batch-Analyse (${selectedUnanalyzedRows.length})`
+                  : locale === 'zh'
+                    ? `批量 AI 分析 (${selectedUnanalyzedRows.length})`
+                    : `Batch AI Analyze (${selectedUnanalyzedRows.length})`}
+              </button>
+            )}
+
+          {isAdmin &&
+            isCloudAutoAnalysisConfigured() &&
+            selectedAnalyzedRows.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  enqueueAdminBatchAnalysis(selectedRows, 'update_all')
+                }
+                className="cursor-pointer rounded-xl bg-sky-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-sky-700 disabled:opacity-40"
+              >
+                🔄{' '}
+                {locale === 'de'
+                  ? `Analyse aktualisieren (${selectedRows.length})`
+                  : locale === 'zh'
+                    ? `批量更新分析 (${selectedRows.length})`
+                    : `Batch Update Analysis (${selectedRows.length})`}
+              </button>
+            )}
 
           <button
             type="button"
@@ -1413,6 +1510,46 @@ export function StudentSgfLibraryPage() {
         );
       })}
 
+      {batchProgress && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs font-bold ${
+            batchProgress.done >= batchProgress.total
+              ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+              : 'border-indigo-300 bg-indigo-50 text-indigo-950'
+          }`}
+        >
+          <span>
+            {batchProgress.done >= batchProgress.total ? '✅ ' : '⚡ '}
+            {locale === 'de'
+              ? `Admin-Batch: ${batchProgress.done} / ${batchProgress.total} abgeschlossen${
+                  batchProgress.failed > 0
+                    ? ` (${batchProgress.failed} fehlgeschlagen)`
+                    : ''
+                }`
+              : locale === 'zh'
+                ? `批量 AI 分析进度：已完成 ${batchProgress.done} / ${batchProgress.total} 盘${
+                    batchProgress.failed > 0
+                      ? `（失败 ${batchProgress.failed} 盘）`
+                      : ''
+                  }`
+                : `Admin batch progress: ${batchProgress.done} / ${batchProgress.total} completed${
+                    batchProgress.failed > 0
+                      ? ` (${batchProgress.failed} failed)`
+                      : ''
+                  }`}
+          </span>
+          {batchProgress.done >= batchProgress.total && (
+            <button
+              type="button"
+              onClick={() => setBatchProgress(null)}
+              className="cursor-pointer text-emerald-700 hover:underline"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      )}
+
       {queuedRowKeys.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-bold text-amber-950">
           <span>
@@ -1424,8 +1561,14 @@ export function StudentSgfLibraryPage() {
           <button
             type="button"
             onClick={() => {
+              const dropped = analysisQueueRef.current.length;
               analysisQueueRef.current = [];
               setQueuedRowKeys([]);
+              setBatchProgress((prev) =>
+                prev
+                  ? { ...prev, total: Math.max(prev.done, prev.total - dropped) }
+                  : null
+              );
             }}
             className="cursor-pointer rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
           >
@@ -1646,10 +1789,48 @@ export function StudentSgfLibraryPage() {
           )}
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="text-stone-500">
             {fmt(lib.totalCount, { count: filteredRows.length })}
           </span>
+          {isAdmin &&
+            isCloudAutoAnalysisConfigured() &&
+            filteredUnanalyzedRows.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedKeys(
+                    new Set(filteredUnanalyzedRows.map((r) => r.rowKey))
+                  )
+                }
+                className="cursor-pointer rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 font-semibold text-emerald-900 hover:bg-emerald-100"
+              >
+                {locale === 'de'
+                  ? `Unanalysierte wählen (${filteredUnanalyzedRows.length})`
+                  : locale === 'zh'
+                    ? `选中未分析 (${filteredUnanalyzedRows.length})`
+                    : `Select Unanalyzed (${filteredUnanalyzedRows.length})`}
+              </button>
+            )}
+          {isAdmin &&
+            isCloudAutoAnalysisConfigured() &&
+            filteredOutdatedAnalysisRows.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedKeys(
+                    new Set(filteredOutdatedAnalysisRows.map((r) => r.rowKey))
+                  )
+                }
+                className="cursor-pointer rounded-md border border-sky-300 bg-sky-50 px-2.5 py-1 font-semibold text-sky-900 hover:bg-sky-100"
+              >
+                {locale === 'de'
+                  ? `Alte Analysen wählen (${filteredOutdatedAnalysisRows.length})`
+                  : locale === 'zh'
+                    ? `选中旧版分析 (${filteredOutdatedAnalysisRows.length})`
+                    : `Select Outdated (${filteredOutdatedAnalysisRows.length})`}
+              </button>
+            )}
           <button
             type="button"
             onClick={selectAllFiltered}
