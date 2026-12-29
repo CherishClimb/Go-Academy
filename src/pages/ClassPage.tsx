@@ -929,10 +929,18 @@ export function ClassPage() {
           canManage={canManage}
           enrolledStudents={enrolledStudents}
           onReviewInClassroom={(payload) => {
-            setIncomingSgf(payload);
             if (!classDoc.isLive) {
+              const ok = window.confirm(
+                locale === 'de'
+                  ? 'Der Unterricht läuft noch nicht. Live-Unterricht jetzt für alle starten und diese Partie öffnen?'
+                  : locale === 'zh'
+                    ? '当前尚未开始上课。是否立即为全班开始在线课堂并打开这盘棋？'
+                    : 'Class is not live yet. Start live class for all students and open this game on the board?'
+              );
+              if (!ok) return;
               void updateClass(classDoc.id, { isLive: true });
             }
+            setIncomingSgf(payload);
             setActiveTab('live');
           }}
         />

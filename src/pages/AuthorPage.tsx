@@ -2552,10 +2552,21 @@ export function AuthorPage() {
           <button
             type="button"
             onClick={() => puzzleSgfInputRef.current?.click()}
-            title="导入 MultiGo / Sabaki SGF 直接生成可编辑习题（含棋子、先手与变化树标注）"
+            title={
+              locale === 'zh'
+                ? '导入 MultiGo / Sabaki SGF 直接生成可编辑习题（含棋子、先手与变化树标注）'
+                : locale === 'de'
+                  ? 'MultiGo / Sabaki SGF importieren (Steine, Zugrecht & Variantenbaum)'
+                  : 'Import MultiGo / Sabaki SGF directly as an editable puzzle'
+            }
             className="cursor-pointer rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-900 hover:bg-indigo-100"
           >
-            📥 SGF建题
+            📥{' '}
+            {locale === 'zh'
+              ? 'SGF建题'
+              : locale === 'de'
+                ? 'SGF-Aufgabe'
+                : 'SGF Puzzle'}
           </button>
 
           <button
@@ -3373,7 +3384,11 @@ export function AuthorPage() {
                     <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-1">
                         <span className="text-[9px] font-bold text-emerald-700">
-                          ✓ 正解组:
+                          {locale === 'zh'
+                            ? '✓ 正解组:'
+                            : locale === 'de'
+                              ? '✓ Richtig:'
+                              : '✓ Correct:'}
                         </span>
                         {POSITIVE_ANNOTATIONS.map((ann) => (
                           <button
@@ -3390,7 +3405,11 @@ export function AuthorPage() {
                       </div>
                       <div className="flex flex-wrap items-center gap-1">
                         <span className="text-[9px] font-bold text-rose-700">
-                          ✕ 错解组:
+                          {locale === 'zh'
+                            ? '✕ 错解组:'
+                            : locale === 'de'
+                              ? '✕ Falsch:'
+                              : '✕ Wrong:'}
                         </span>
                         {NEGATIVE_ANNOTATIONS.map((ann) => (
                           <button

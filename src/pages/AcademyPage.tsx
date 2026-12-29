@@ -348,6 +348,28 @@ function CompleteRegistrationView({ firebaseUser }: { firebaseUser: User }) {
                     ? 'Fun with Go Academy 是面向已报名学员的封闭教学平台，数据存储于欧洲区域（Firebase Firestore EU）；其他同学只看到你的公开用户名，真实姓名仅限老师核对与点名使用。'
                     : 'Fun with Go Academy is a closed learning platform hosted in Europe (Firebase Firestore EU). Classmates only see your public username; real names are visible only to teachers.'}
               </p>
+              <div className="rounded-xl border border-stone-200 bg-stone-50 p-3 text-[11px] leading-relaxed text-stone-700">
+                <p className="font-bold text-stone-900">
+                  {locale === 'de'
+                    ? 'Impressum / Verantwortlich'
+                    : locale === 'zh'
+                      ? '运营与联系信息 (Impressum)'
+                      : 'Legal Notice / Contact (Impressum)'}
+                </p>
+                <p className="mt-1">
+                  Chu Lu · Fun with Go Academy
+                  <br />
+                  Bergheimer Weg 64, 80739, Germany
+                  <br />
+                  E-Mail:{' '}
+                  <a
+                    href="mailto:chu.volklu@gmail.com"
+                    className="font-semibold text-stone-900 underline"
+                  >
+                    chu.volklu@gmail.com
+                  </a>
+                </p>
+              </div>
               <div className="flex justify-end pt-2">
                 <button
                   type="button"
@@ -838,6 +860,28 @@ function AcademyAuthView() {
                       : 'GDPR rights: parents and students may request access, correction, or complete deletion of their account and records at any time via their teacher.'}
                 </li>
               </ul>
+              <div className="rounded-xl border border-stone-200 bg-stone-50 p-3 text-[11px] leading-relaxed text-stone-700">
+                <p className="font-bold text-stone-900">
+                  {locale === 'de'
+                    ? 'Impressum / Verantwortlich gemäß § 5 DDG'
+                    : locale === 'zh'
+                      ? '运营与法律信息 (Impressum)'
+                      : 'Legal Notice / Contact (Impressum)'}
+                </p>
+                <p className="mt-1">
+                  Chu Lu · Fun with Go Academy
+                  <br />
+                  Bergheimer Weg 64, 80739, Germany
+                  <br />
+                  E-Mail:{' '}
+                  <a
+                    href="mailto:chu.volklu@gmail.com"
+                    className="font-semibold text-stone-900 underline"
+                  >
+                    chu.volklu@gmail.com
+                  </a>
+                </p>
+              </div>
               <div className="flex justify-end pt-2">
                 <button
                   type="button"

@@ -499,7 +499,11 @@ export function VariationTreeGraph({
             {/* Positive / Correct Group */}
             <div className="flex flex-wrap items-center gap-1">
               <span className="text-[10px] font-extrabold text-emerald-800">
-                ✓ 正解组:
+                {locale === 'zh'
+                  ? '✓ 正解组:'
+                  : locale === 'de'
+                    ? '✓ Richtig:'
+                    : '✓ Correct:'}
               </span>
               {POSITIVE_ANNOTATIONS.map((def) => {
                 const isSelected = activeNode.annotation === def.id;
@@ -527,7 +531,11 @@ export function VariationTreeGraph({
             {/* Negative / Wrong Group */}
             <div className="flex flex-wrap items-center gap-1">
               <span className="text-[10px] font-extrabold text-rose-800">
-                ✕ 错解组:
+                {locale === 'zh'
+                  ? '✕ 错解组:'
+                  : locale === 'de'
+                    ? '✕ Falsch:'
+                    : '✕ Wrong:'}
               </span>
               {NEGATIVE_ANNOTATIONS.map((def) => {
                 const isSelected = activeNode.annotation === def.id;

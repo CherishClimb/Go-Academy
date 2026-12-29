@@ -181,12 +181,32 @@ export function subscribeToClassGames(
   onData: (games: GameDoc[]) => void,
   onError: (error: Error) => void
 ) {
+  // Preserve unchanged GameDoc references across snapshots so moves in one game never re-render sibling mini-boards (Codex Hot Spot #2).
+  const docCache = new Map<string, { sig: string; doc: GameDoc }>();
   return onSnapshot(
     query(collection(requireDb(), 'games'), where('classId', '==', classId)),
     (snapshot) => {
-      const games = snapshot.docs.map(
-        (snap) => ({ ...snap.data(), id: snap.id }) as GameDoc
-      );
+      const seen = new Set<string>();
+      const games = snapshot.docs.map((snap) => {
+        const raw = snap.data();
+        const updatedMs =
+          typeof raw.updatedAt?.toMillis === 'function'
+            ? raw.updatedAt.toMillis()
+            : 0;
+        const movesLen = Array.isArray(raw.moves) ? raw.moves.length : 0;
+        const sig = `${raw.version ?? 0}|${raw.status ?? ''}|${movesLen}|${raw.result ?? ''}|${raw.endRequestedBy ?? ''}|${raw.reviewRequested ? 1 : 0}|${updatedMs}`;
+        seen.add(snap.id);
+        const cached = docCache.get(snap.id);
+        if (cached && cached.sig === sig) {
+          return cached.doc;
+        }
+        const nextDoc = { ...raw, id: snap.id } as GameDoc;
+        docCache.set(snap.id, { sig, doc: nextDoc });
+        return nextDoc;
+      });
+      for (const id of docCache.keys()) {
+        if (!seen.has(id)) docCache.delete(id);
+      }
       games.sort((a, b) => {
         const aMs = (a.updatedAt ?? a.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;
         const bMs = (b.updatedAt ?? b.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;

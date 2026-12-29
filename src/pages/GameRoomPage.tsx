@@ -5,13 +5,13 @@ import {
   type BoardPoint,
   type BoardStone,
 } from '../components/AuthorGoBoard';
+import { UnfinishedGameModal } from '../components/UnfinishedGameModal';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
 import {
   detectUnfinishedGame,
   estimateUnfinishedBoard,
   getConnectedGroupKeys,
-  judgePositionFromEstimate,
   replayPositionWithCaptures,
   scoreGoPosition,
   type MonteCarloEstimate,
@@ -25,8 +25,8 @@ import {
 import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
 import { subscribeToClass } from '../services/classService';
 import { decodeOwnershipMap } from '../services/gameAnalysisService';
+import { confirmMutualEndWithJudgment } from '../services/gameEndHelper';
 import {
-  agreeMutualEndGame,
   agreeToScoring,
   applyScoringPrecisionEstimate,
   cancelMutualEndGame,
@@ -56,7 +56,6 @@ import {
   type LivePositionCheckResult,
 } from '../services/positionCheckService';
 import {
-  estimateBoardWithCpuFallback,
   isCpuScoringConfigured,
   requestCpuScore,
 } from '../services/scoreService';
@@ -539,44 +538,13 @@ export function GameRoomPage() {
     void runAction(async () => {
       setJudgingEndGame(true);
       try {
-        const precision = await estimateBoardWithCpuFallback({
-          boardSize: game.boardSize,
+        await confirmMutualEndWithJudgment({
+          game,
+          actorUid: profile.uid,
           board: replayed.board,
           toPlay: replayed.toPlay,
-          ruleset,
-          komi: game.komi,
-          handicap: game.handicap,
-          moves: game.moves,
-          maxVisits: 40,
-          forEndGameJudgment: true,
-        });
-        const unfinishedCheck = detectUnfinishedGame({
-          boardSize: game.boardSize,
-          board: replayed.board,
-          toPlay: replayed.toPlay,
-          ruleset,
-          komi: game.komi,
-          moveCount: game.moves.length,
-          capturedByBlack: replayed.blackCaptures,
-          capturedByWhite: replayed.whiteCaptures,
-        });
-        const judged = judgePositionFromEstimate({
-          board: replayed.board,
-          toPlay: replayed.toPlay,
-          ruleset,
-          komi: game.komi,
-          capturedByBlack: replayed.blackCaptures,
-          capturedByWhite: replayed.whiteCaptures,
-          estimate: precision.estimate,
-        });
-        playCorrectChime();
-        await agreeMutualEndGame(game.id, profile.uid, {
-          result: judged.resultText,
-          winner: judged.winner,
-          margin: judged.margin,
-          source: precision.source,
-          endedEarlyUnfinished:
-            Boolean(game.endRequestUnfinished) || unfinishedCheck.isUnfinished,
+          blackCaptures: replayed.blackCaptures,
+          whiteCaptures: replayed.whiteCaptures,
         });
       } finally {
         setJudgingEndGame(false);
@@ -856,38 +824,17 @@ export function GameRoomPage() {
           )}
 
           {unfinishedPrompt && game.status === 'active' && isParticipant && (
-            <div className="space-y-2.5 rounded-xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 shadow-xs">
-              <p className="text-sm font-extrabold">
-                ⚠️ {t.games.unfinishedConfirmTitle}
-              </p>
-              <p className="leading-relaxed text-amber-900">
-                {fmt(t.games.unfinishedConfirmDesc, {
-                  count: unfinishedPrompt.openBorderCount,
-                })}
-              </p>
-              <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => setUnfinishedPrompt(null)}
-                  className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
-                >
-                  {t.games.unfinishedKeepPlayingBtn}
-                </button>
-                <button
-                  type="button"
-                  disabled={actionBusy}
-                  onClick={() => {
-                    setUnfinishedPrompt(null);
-                    void runAction(() =>
-                      requestMutualEndGame(game.id, profile.uid, true)
-                    );
-                  }}
-                  className="cursor-pointer rounded-lg border border-amber-400 bg-white px-3.5 py-1.5 text-xs font-bold text-amber-950 hover:bg-amber-100 disabled:opacity-45"
-                >
-                  {t.games.unfinishedStillEndBtn}
-                </button>
-              </div>
-            </div>
+            <UnfinishedGameModal
+              openBorderCount={unfinishedPrompt.openBorderCount}
+              busy={actionBusy}
+              onKeepPlaying={() => setUnfinishedPrompt(null)}
+              onStillEnd={() => {
+                setUnfinishedPrompt(null);
+                void runAction(() =>
+                  requestMutualEndGame(game.id, profile.uid, true)
+                );
+              }}
+            />
           )}
 
           {judgingEndGame && (

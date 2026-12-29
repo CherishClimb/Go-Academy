@@ -6,7 +6,7 @@ import {
   type ErrorInfo,
   type ReactNode,
 } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useParams } from 'react-router-dom';
 import { Navbar } from './components/Navbar';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { AuthProvider } from './context/AuthContext';
@@ -112,13 +112,18 @@ const AcademyPage = lazyWithRetry(() =>
 const ClassPage = lazyWithRetry(() =>
   import('./pages/ClassPage').then((m) => ({ default: m.ClassPage }))
 );
+function PracticeRedirect() {
+  const { classId } = useParams<{ classId: string }>();
+  return (
+    <Navigate
+      to={classId ? `/academy/class/${classId}?tab=workbook` : '/academy'}
+      replace
+    />
+  );
+}
+
 const WarmupPage = lazyWithRetry(() =>
   import('./pages/WarmupPage').then((m) => ({ default: m.WarmupPage }))
-);
-const StudentWorkbookPage = lazyWithRetry(() =>
-  import('./pages/StudentWorkbookPage').then((m) => ({
-    default: m.StudentWorkbookPage,
-  }))
 );
 const ClassReviewPage = lazyWithRetry(() =>
   import('./pages/ClassReviewPage').then((m) => ({
@@ -182,12 +187,12 @@ export function App() {
                     <Route path="/" element={<HomePage />} />
                     <Route path="/academy/class/:classId" element={<ClassPage />} />
                     <Route path="/academy/class/:classId/warmup" element={<WarmupPage />} />
-                    <Route path="/academy/class/:classId/practice" element={<StudentWorkbookPage />} />
+                    <Route path="/academy/class/:classId/practice" element={<PracticeRedirect />} />
                     <Route path="/academy/class/:classId/game/:gameId" element={<GameRoomPage />} />
                     <Route path="/academy/class/:classId/live-pick" element={<LivePickPage />} />
                     <Route path="/class/:classId" element={<ClassPage />} />
                     <Route path="/class/:classId/warmup" element={<WarmupPage />} />
-                    <Route path="/class/:classId/practice" element={<StudentWorkbookPage />} />
+                    <Route path="/class/:classId/practice" element={<PracticeRedirect />} />
                     <Route path="/class/:classId/game/:gameId" element={<GameRoomPage />} />
                     <Route path="/class/:classId/live-pick" element={<LivePickPage />} />
                     <Route path="/academy/*" element={<Navigate to="/academy" replace />} />

@@ -428,7 +428,7 @@ export const de: TranslationDict = {
       runner: {
         backToClass: '← Zurück zur Klasse',
         readyHeading: 'Bereit für den Rückblick?',
-        readySubtitle: '{count} Aufgaben · {duration} · Wertung nach höchster Genauigkeit!',
+        readySubtitle: '{count} Aufgaben · {duration} · Wertung nach gelösten Aufgaben & Genauigkeit!',
         katagoNote:
           'Hinweis: Die Wertung prüft die beste empfohlene Zugfolge (und gespeicherte Lehrer-Varianten). Andere Züge können in einer echten Partie ebenfalls gut sein — sie weichen nur von der empfohlenen Hauptlinie ab.',
         beginBtn: 'Rückblick starten',
@@ -732,7 +732,7 @@ export const de: TranslationDict = {
     recentAwardsTitle: 'Neueste Lehrer-Auszeichnungen',
     noAwardsYet: 'Noch keine Auszeichnungen vorhanden.',
     pointsUnit: 'Pkt.',
-    lessonsLearnedLabel: 'Gelernte Lektionen',
+    lessonsLearnedLabel: 'Freigegebene Lektionen',
     gamesCompletedText: '{count} Partien',
     gamesWonSub: '{won} gewonnen',
     encouragingFooter: 'Jeder Stern und jede gespielte Partie lässt dich sichtbar wachsen!',

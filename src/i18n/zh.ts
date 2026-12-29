@@ -418,7 +418,7 @@ export const zh: TranslationDict = {
       runner: {
         backToClass: '← 返回班级主页',
         readyHeading: '准备好开始课堂总结了吗？',
-        readySubtitle: '共 {count} 题 · {duration} · 按最高正确率排名赢虚拟奖章！',
+        readySubtitle: '共 {count} 题 · {duration} · 按解出题数与正确率评选奖章！',
         katagoNote:
           '说明：连续多步判定均以本题最佳下法（及老师收录的分支）为准；其他下法在实战中也未必不好，仅表示与本题推荐路线不同。',
         beginBtn: '开始总结测验',
@@ -722,7 +722,7 @@ export const zh: TranslationDict = {
     recentAwardsTitle: '近期老师颁奖记录',
     noAwardsYet: '暂无老师颁奖记录。',
     pointsUnit: '分',
-    lessonsLearnedLabel: '已学课程',
+    lessonsLearnedLabel: '课堂讲义',
     gamesCompletedText: '完成 {count} 盘',
     gamesWonSub: '赢了 {won} 盘',
     encouragingFooter: '每一颗星星、每一盘认真下完的棋，都在见证你的进步！',

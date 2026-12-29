@@ -458,6 +458,8 @@ export function LiveClassroomStage({
   // Admin-controlled academy setting: Handicap games (default OFF per Decision #5)
   const [handicapEnabled, setHandicapEnabled] = useState(false);
   const [showOpenBoardMenu, setShowOpenBoardMenu] = useState(false);
+  const [showTeacherTools, setShowTeacherTools] = useState(false);
+  const lectureReqIdRef = useRef(0);
 
   // Teacher-only instant CPU 形势判断 (private to teacher screen, 0 Firestore writes!)
   const [classroomJudge, setClassroomJudge] = useState<{
@@ -842,8 +844,9 @@ export function LiveClassroomStage({
     }
   }, [isTeacherView, incomingSgf, broadcastSgfState, onClearIncomingSgf]);
 
-  // Teacher selects a lecture from dropdown and pushes puzzle #1 immediately
+  // Teacher selects a lecture from dropdown and pushes puzzle #1 immediately (generation-guarded against slow out-of-order fetches — Codex Hot Spot #5)
   const handleSelectLecture = async (lectureId: string) => {
+    const reqId = ++lectureReqIdRef.current;
     setLoadedSgf(null);
     setSgfKeyMoments([]);
     setActiveReplayBranch(null);
@@ -856,14 +859,19 @@ export function LiveClassroomStage({
     setLoadingLecture(true);
     try {
       const docs = await fetchPuzzlesByIds(lec.puzzleIds);
+      if (reqId !== lectureReqIdRef.current) return;
       setLecturePuzzles(docs);
       if (docs[0]) {
         await broadcastPuzzle(docs[0], 0, lec.id);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (reqId === lectureReqIdRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoadingLecture(false);
+      if (reqId === lectureReqIdRef.current) {
+        setLoadingLecture(false);
+      }
     }
   };
 
@@ -1955,9 +1963,42 @@ export function LiveClassroomStage({
   };
 
   const handleStopRecap = async () => {
+    const submitted = warmupResults.length;
+    const totalStudents = enrolledStudents.length;
+    if (activeWarmup?.active && totalStudents > 0 && submitted < totalStudents) {
+      const ok = window.confirm(
+        locale === 'de'
+          ? `Erst ${submitted} von ${totalStudents} Schülern haben abgegeben. Rückblick wirklich vorzeitig beenden? (Nicht abgegebene Versuche werden geschlossen.)`
+          : locale === 'zh'
+            ? `目前仅 ${submitted}/${totalStudents} 位同学已提交。确认提前结束小测吗？（未提交同学的答题将被关闭）`
+            : `Only ${submitted} of ${totalStudents} students have submitted. End the recap early? (Unsubmitted attempts will close.)`
+      );
+      if (!ok) return;
+    }
     setBusy(true);
     setError(null);
     try {
+      // Automatically persist recap awards/stars for submitted students so the teacher never has to remember a second button (Claude 3d)
+      if (activeWarmup && warmupResults.length > 0 && !activeWarmup.awardsSaved) {
+        try {
+          const ranked = rankWarmupResults(
+            warmupResults,
+            activeWarmup.durationSec,
+            activeWarmup.sessionKind
+          );
+          await awardClassRecapSession({
+            classId: classDoc.id,
+            sessionId: activeWarmup.sessionId,
+            sessionKind: activeWarmup.sessionKind,
+            title: activeWarmup.title,
+            rankedEntries: ranked,
+            actorUid: profile.uid,
+          });
+          await markWarmupAwardsSaved(classDoc.id);
+        } catch {
+          // Non-fatal: teacher can still click Save Awards manually if needed
+        }
+      }
       await stopClassWarmup(classDoc.id);
       if (classroom) {
         await setClassroomMode(classDoc.id, profile.uid, 'lecture');
@@ -2978,6 +3019,25 @@ export function LiveClassroomStage({
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               {classroom && (
+                <button
+                  type="button"
+                  onClick={() => setShowTeacherTools((v) => !v)}
+                  className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                    showTeacherTools
+                      ? 'bg-stone-900 text-white'
+                      : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  ✏️{' '}
+                  {locale === 'de'
+                    ? 'Werkzeuge'
+                    : locale === 'zh'
+                      ? '摆棋工具'
+                      : 'Tools'}
+                  {showTeacherTools ? ' ▴' : ' ▾'}
+                </button>
+              )}
+              {classroom && (
                 <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-xs font-semibold text-stone-700">
                   {classroom.toPlay === 'B'
                     ? `● ${ls.blackToPlay}`
@@ -3100,7 +3160,8 @@ export function LiveClassroomStage({
                 )}
               </div>
 
-              {/* Right-Side Compact MultiGo Teacher Tools Rail (Stones, B↔W Toggle, Markers, Move Numbers) */}
+              {/* Right-Side Compact MultiGo Teacher Tools Rail — collapsed by default so board has maximum space (Claude Section 4) */}
+              {showTeacherTools && (
               <div className="w-full shrink-0 space-y-2 rounded-xl border border-stone-200 bg-stone-50/80 p-2 md:w-[178px]">
                 {/* Section 1: MultiGo Stone Placement (●○ / ● / ○ / ⇄ / 🧽) */}
                 <div className="space-y-1.5">
@@ -3337,6 +3398,7 @@ export function LiveClassroomStage({
                   </div>
                 )}
               </div>
+              )}
             </div>
           )}
 

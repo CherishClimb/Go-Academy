@@ -425,7 +425,7 @@ export const en = {
       runner: {
         backToClass: '← Back to Class Hub',
         readyHeading: 'Ready for Class Recap?',
-        readySubtitle: '{count} problems · {duration} · Ranked by highest accuracy!',
+        readySubtitle: '{count} problems · {duration} · Ranked by puzzles solved & accuracy!',
         katagoNote:
           "Note: Grading follows this puzzle's best recommended sequence (and teacher-saved branches). Other moves may still be playable in a real game—they simply differ from the recommended line here.",
         beginBtn: 'Begin Recap',
@@ -729,7 +729,7 @@ export const en = {
     recentAwardsTitle: 'Recent Teacher Awards',
     noAwardsYet: 'No teacher awards recorded yet.',
     pointsUnit: 'pts',
-    lessonsLearnedLabel: 'Lessons Learned',
+    lessonsLearnedLabel: 'Class Lessons',
     gamesCompletedText: '{count} Games',
     gamesWonSub: '{won} won',
     encouragingFooter: 'Every classroom star and every finished game builds your Go journey!',

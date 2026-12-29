@@ -1,3 +1,4 @@
+import { useI18n } from '../context/LanguageContext';
 import type { MoveNumberMode } from '../services/classroomService';
 
 export type MultiGoToolId =
@@ -49,11 +50,13 @@ const NEXT_MOVE_NUM_MODE: Record<MoveNumberMode, MoveNumberMode> = {
   all: 'none',
 };
 
-const MOVE_NUM_BADGE: Record<MoveNumberMode, string> = {
-  none: '#关',
-  last10: '#10',
-  all: '#全',
-};
+function moveNumBadge(mode: MoveNumberMode, locale: 'en' | 'de' | 'zh'): string {
+  if (mode === 'last10') return '#10';
+  if (mode === 'all') {
+    return locale === 'zh' ? '#全' : locale === 'de' ? '#Alle' : '#All';
+  }
+  return locale === 'zh' ? '#关' : locale === 'de' ? '#Aus' : '#Off';
+}
 
 /**
  * Ultra-compact MultiGo-benchmarked icon toolbar shared across Author Studio,
@@ -64,7 +67,7 @@ export function MultiGoToolbar({
   onSelectTool,
   onToggleBlackWhite,
   blackWhiteInverted = false,
-  toggleBlackWhiteTitle = '黑白互换（整盘黑白子翻转） / Invert Black ↔ White',
+  toggleBlackWhiteTitle,
   showErase = false,
   showAnswerTools = false,
   showMarkers = false,
@@ -74,12 +77,23 @@ export function MultiGoToolbar({
   onUndo,
   canReset = false,
   onReset,
-  resetTitle = '还原 / Reset',
+  resetTitle,
   moveNumberMode,
   onChangeMoveNumberMode,
   extraRight,
   compact = false,
 }: MultiGoToolbarProps) {
+  const { locale } = useI18n();
+  const resolvedToggleTitle =
+    toggleBlackWhiteTitle ??
+    (locale === 'zh'
+      ? '黑白互换（整盘黑白子翻转）'
+      : locale === 'de'
+        ? 'Schwarz und Weiß tauschen'
+        : 'Invert Black ↔ White');
+  const resolvedResetTitle =
+    resetTitle ??
+    (locale === 'zh' ? '还原' : locale === 'de' ? 'Zurücksetzen' : 'Reset');
   const btnBase = compact
     ? 'inline-flex h-7 min-w-[28px] cursor-pointer items-center justify-center rounded-md px-1.5 text-[11px] font-bold transition'
     : 'inline-flex h-8 min-w-[30px] cursor-pointer items-center justify-center rounded-md px-2 text-xs font-bold transition';
@@ -124,7 +138,7 @@ export function MultiGoToolbar({
         {onToggleBlackWhite && (
           <button
             type="button"
-            title={toggleBlackWhiteTitle}
+            title={resolvedToggleTitle}
             onClick={onToggleBlackWhite}
             className={`${btnBase} ${
               blackWhiteInverted
@@ -245,7 +259,7 @@ export function MultiGoToolbar({
               <button
                 type="button"
                 disabled={!canReset}
-                title={resetTitle}
+                title={resolvedResetTitle}
                 onClick={onReset}
                 className={`${btnBase} border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 disabled:opacity-35`}
               >
@@ -255,7 +269,13 @@ export function MultiGoToolbar({
             {moveNumberMode && onChangeMoveNumberMode && (
               <button
                 type="button"
-                title="切换棋子手数显示（关 → 近10手 → 全部） / Toggle Move Numbers"
+                title={
+                  locale === 'zh'
+                    ? '切换棋子手数显示（关 → 近10手 → 全部）'
+                    : locale === 'de'
+                      ? 'Zugnummern umschalten (Aus → Letzte 10 → Alle)'
+                      : 'Toggle Move Numbers (Off → Last 10 → All)'
+                }
                 onClick={() =>
                   onChangeMoveNumberMode(NEXT_MOVE_NUM_MODE[moveNumberMode])
                 }
@@ -265,7 +285,7 @@ export function MultiGoToolbar({
                     : inactive
                 }`}
               >
-                {MOVE_NUM_BADGE[moveNumberMode]}
+                {moveNumBadge(moveNumberMode, locale)}
               </button>
             )}
           </div>
