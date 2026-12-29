@@ -103,6 +103,47 @@ export function compareSgfFileNames(a: string, b: string): number {
   return naturalCollator.compare(a, b);
 }
 
+/**
+ * Extracts a normalized volume/chapter label from a problem title (e.g. "volume 1, problem 1" -> "volume 1",
+ * "Vol. 3 #12" -> "vol 3", "第2卷 第5题" -> "第2卷"). Returns null if no volume prefix is present.
+ */
+export function extractVolumeKey(title: string): string | null {
+  const m = title
+    .trim()
+    .match(/^(?:(volume|vol\.?)\s*(\d+)|第\s*(\d+)\s*(卷|册|章))/i);
+  if (!m) return null;
+  if (m[2]) return `volume ${Number.parseInt(m[2], 10)}`;
+  if (m[3]) return `第${Number.parseInt(m[3], 10)}${m[4]}`;
+  return null;
+}
+
+/**
+ * Suggests a smooth progressive level mapping across N ordered volumes (e.g. Lee Chang-ho Vol 1..6).
+ */
+export function suggestLevelsForVolumes(
+  volumeKeys: readonly string[]
+): Record<string, PuzzleLevel> {
+  const sorted = [...volumeKeys].sort(compareSgfFileNames);
+  const scale: PuzzleLevel[] =
+    sorted.length === 6
+      ? ['15k-9k', '8k-4k', '8k-4k', '3k-1k', '1d-3d', '4d+']
+      : ['beginner', '15k-9k', '8k-4k', '3k-1k', '1d-3d', '4d+'];
+  const out: Record<string, PuzzleLevel> = {};
+  sorted.forEach((key, idx) => {
+    if (sorted.length === scale.length) {
+      out[key] = scale[idx];
+    } else {
+      const ratio = sorted.length <= 1 ? 0 : idx / (sorted.length - 1);
+      const bucket = Math.min(
+        scale.length - 1,
+        Math.round(ratio * (scale.length - 1))
+      );
+      out[key] = scale[bucket];
+    }
+  });
+  return out;
+}
+
 const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
 
 export function parseGtpPoint(

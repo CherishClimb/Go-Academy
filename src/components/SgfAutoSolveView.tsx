@@ -19,9 +19,11 @@ import {
   computeAutoFocusBox,
   estimateKataGoDifficulty,
   extractCandidatesFromKataGo,
+  extractVolumeKey,
   parseCollectionExportJson,
   parseSgfCollectionText,
   slugifyCollectionId,
+  suggestLevelsForVolumes,
   type AutoSolvedCandidate,
   type CollectionLicenseScope,
   type EstimatedDifficultyResult,
@@ -98,7 +100,8 @@ export function SgfAutoSolveView() {
   // Stage-2 Deep Tsumego Tree: refutes top 2-4 tempting wrong moves + extracts dual opponent defenses
   const [expandTree, setExpandTree] = useState(() => gpuReady);
   const [wrongRefutationCount, setWrongRefutationCount] = useState<2 | 3 | 4>(3);
-  const [autoEstimateLevel, setAutoEstimateLevel] = useState(true);
+  const [autoEstimateLevel, setAutoEstimateLevel] = useState(false);
+  const [volumeLevelMap, setVolumeLevelMap] = useState<Record<string, PuzzleLevel>>({});
   const [pickingBox, setPickingBox] = useState(false);
   const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
@@ -537,6 +540,23 @@ export function SgfAutoSolveView() {
     }
 
     if (added.length > 0) {
+      const volCounts = new Map<string, number>();
+      for (const it of added) {
+        const vk = extractVolumeKey(it.title);
+        if (vk) volCounts.set(vk, (volCounts.get(vk) ?? 0) + 1);
+      }
+      if (volCounts.size >= 2) {
+        const suggested = suggestLevelsForVolumes(Array.from(volCounts.keys()));
+        setVolumeLevelMap((prev) => ({ ...suggested, ...prev }));
+        // Apply progressive volume levels immediately & keep KataGo auto-level OFF so levels stay accurate!
+        for (const it of added) {
+          const vk = extractVolumeKey(it.title);
+          if (vk && suggested[vk]) {
+            it.levels = [suggested[vk]];
+          }
+        }
+        setAutoEstimateLevel(false);
+      }
       setItems((prev) => [...prev, ...added]);
       setSelectedId((prev) => prev ?? added[0].parsed.id);
     }
@@ -896,21 +916,80 @@ export function SgfAutoSolveView() {
     setPlayStep(0);
   }
 
-  function handleApplyTagsToAll() {
+  function handleApplyTagsToAll(onlyFiltered = false) {
     if (!activeItem) return;
     const { levels, stage, topics } = activeItem;
+    const targetIds = onlyFiltered
+      ? new Set(filteredQueueItems.map(({ it }) => it.parsed.id))
+      : null;
     setItems((prev) =>
-      prev.map((it) => ({
-        ...it,
-        levels: [...levels],
-        stage,
-        topics: [...topics],
-      }))
+      prev.map((it) =>
+        targetIds && !targetIds.has(it.parsed.id)
+          ? it
+          : {
+              ...it,
+              levels: [...levels],
+              stage,
+              topics: [...topics],
+            }
+      )
     );
+    setAutoEstimateLevel(false);
+    const affected = targetIds ? targetIds.size : items.length;
     setFeedback(
       locale === 'zh'
-        ? `已将当前级别、阶段与知识点标签同步到整本题集（共 ${items.length} 题）。`
-        : `Applied tags to all ${items.length} problems in this collection.`
+        ? `已将当前级别、阶段与知识点标签同步到${onlyFiltered ? '当前筛选的' : '整本题集'} ${affected} 题。`
+        : `Applied tags to ${affected} problem(s).`
+    );
+  }
+
+  const detectedVolumes = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const it of items) {
+      const vk = extractVolumeKey(it.title);
+      if (vk) counts.set(vk, (counts.get(vk) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort(([a], [b]) => compareSgfFileNames(a, b))
+      .map(([key, count]) => ({ key, count }));
+  }, [items]);
+
+  // Keep volumeLevelMap initialized whenever volumes are detected (including after checkpoint restore)
+  useEffect(() => {
+    if (detectedVolumes.length < 2) return;
+    setVolumeLevelMap((prev) => {
+      const suggested = suggestLevelsForVolumes(
+        detectedVolumes.map((v) => v.key)
+      );
+      let changed = false;
+      const next = { ...prev };
+      for (const v of detectedVolumes) {
+        if (!next[v.key]) {
+          next[v.key] = suggested[v.key] ?? '1d-3d';
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [detectedVolumes]);
+
+  function handleApplyVolumeLevels() {
+    if (detectedVolumes.length === 0) return;
+    let updated = 0;
+    setItems((prev) =>
+      prev.map((it) => {
+        const vk = extractVolumeKey(it.title);
+        const mapped = vk ? volumeLevelMap[vk] : undefined;
+        if (!mapped) return it;
+        updated += 1;
+        return { ...it, levels: [mapped] };
+      })
+    );
+    setAutoEstimateLevel(false);
+    setFeedback(
+      locale === 'zh'
+        ? `已按卷号为全部 ${detectedVolumes.length} 卷（共 ${updated} 题）完成定级，并自动关闭 AI 自动覆盖！`
+        : `Applied per-volume levels across ${detectedVolumes.length} volumes (${updated} problems).`
     );
   }
 
@@ -1219,6 +1298,69 @@ export function SgfAutoSolveView() {
             </select>
           </label>
         </div>
+
+        {/* Per-Volume Batch Level Mapper (auto-appears for multi-volume books like Lee Chang-ho Vol 1..6!) */}
+        {detectedVolumes.length >= 2 && (
+          <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50/60 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold text-amber-950">
+                  {locale === 'zh'
+                    ? `📚 检测到 ${detectedVolumes.length} 卷题集 · 按卷一键精准定级（推荐，避免 AI 低估段位题）`
+                    : `📚 Detected ${detectedVolumes.length} volumes · Assign levels per volume`}
+                </p>
+                <p className="text-[11px] text-amber-900/80">
+                  {locale === 'zh'
+                    ? '已预填渐进级别，你可以自由调整每一卷对应的级别，再点右侧按钮一键写入全部题目。'
+                    : 'Adjust any volume level below and click Apply to tag all problems in one click.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={batchRunning}
+                onClick={handleApplyVolumeLevels}
+                className="cursor-pointer rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-40"
+              >
+                {locale === 'zh'
+                  ? `✓ 一键套用到全部 ${detectedVolumes.length} 卷`
+                  : `✓ Apply to all ${detectedVolumes.length} volumes`}
+              </button>
+            </div>
+            <div className="mt-2.5 grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
+              {detectedVolumes.map((vol) => (
+                <div
+                  key={vol.key}
+                  className="rounded-lg border border-amber-200 bg-white p-2"
+                >
+                  <div className="flex items-center justify-between text-[11px] font-bold text-stone-800">
+                    <span className="capitalize">{vol.key}</span>
+                    <span className="text-[10px] font-medium text-stone-500">
+                      {vol.count}
+                      {locale === 'zh' ? '题' : ''}
+                    </span>
+                  </div>
+                  <select
+                    value={volumeLevelMap[vol.key] ?? '1d-3d'}
+                    disabled={batchRunning}
+                    onChange={(e) =>
+                      setVolumeLevelMap((prev) => ({
+                        ...prev,
+                        [vol.key]: e.target.value as PuzzleLevel,
+                      }))
+                    }
+                    className="mt-1 w-full rounded border border-stone-300 bg-stone-50 px-1.5 py-1 text-[11px] font-semibold text-stone-900"
+                  >
+                    {PUZZLE_LEVELS.map((lvl) => (
+                      <option key={lvl} value={lvl}>
+                        {t.common.puzzleLevels[lvl]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Engine Mode + Batch Run + JSON Export */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-stone-100 pt-3">
@@ -1672,7 +1814,7 @@ export function SgfAutoSolveView() {
                         {it.parsed.toPlay === 'B'
                           ? L.blackToPlay
                           : L.whiteToPlay}
-                        {it.status === 'solved' && it.levels[0] ? (
+                        {it.levels[0] ? (
                           <span className="ml-1.5 rounded bg-stone-100 px-1 py-0.2 font-semibold text-stone-700">
                             {it.levels[0]}
                           </span>
@@ -2348,13 +2490,29 @@ export function SgfAutoSolveView() {
                   </div>
 
                   {items.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={handleApplyTagsToAll}
-                      className="cursor-pointer rounded-lg border border-stone-300 bg-stone-50 px-3 py-1.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
-                    >
-                      🏷️ {L.applyTagsAllBtn}
-                    </button>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleApplyTagsToAll(false)}
+                        className="cursor-pointer rounded-lg border border-stone-300 bg-stone-50 px-3 py-1.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                      >
+                        🏷️ {L.applyTagsAllBtn}
+                      </button>
+                      {(queueSearch.trim() || queueStatusFilter !== 'all') &&
+                        filteredQueueItems.length > 0 &&
+                        filteredQueueItems.length < items.length && (
+                          <button
+                            type="button"
+                            onClick={() => handleApplyTagsToAll(true)}
+                            className="cursor-pointer rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100"
+                          >
+                            🏷️{' '}
+                            {locale === 'zh'
+                              ? `仅套用到当前筛选 (${filteredQueueItems.length} 题)`
+                              : `Apply to filtered (${filteredQueueItems.length})`}
+                          </button>
+                        )}
+                    </div>
                   )}
                 </div>
               </div>

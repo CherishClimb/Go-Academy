@@ -8,10 +8,12 @@ import {
   computeAutoFocusBox,
   estimateKataGoDifficulty,
   extractCandidatesFromKataGo,
+  extractVolumeKey,
   parseCollectionExportJson,
   parseSgfCollectionText,
   parseUnansweredSgfItem,
   slugifyCollectionId,
+  suggestLevelsForVolumes,
   validatePvMoves,
 } from '../src/lib/sgfAutoSolve.ts';
 import type { LivePositionCheckResult } from '../src/services/positionCheckService.ts';
@@ -411,4 +413,26 @@ test('estimateKataGoDifficulty classifies easy 9x9 vs blind-spot deep 19x19 accu
     ],
   });
   assert.equal(hard.level, '4d+');
+});
+
+test('extractVolumeKey and suggestLevelsForVolumes map 6-volume Lee Chang-ho book cleanly', () => {
+  assert.equal(extractVolumeKey('volume 1, problem 1'), 'volume 1');
+  assert.equal(extractVolumeKey('Volume 6, problem 123'), 'volume 6');
+  assert.equal(extractVolumeKey('第3卷 第12题'), '第3卷');
+  assert.equal(extractVolumeKey('Corner Atari'), null);
+
+  const map = suggestLevelsForVolumes([
+    'volume 6',
+    'volume 1',
+    'volume 4',
+    'volume 2',
+    'volume 5',
+    'volume 3',
+  ]);
+  assert.equal(map['volume 1'], '15k-9k');
+  assert.equal(map['volume 2'], '8k-4k');
+  assert.equal(map['volume 3'], '8k-4k');
+  assert.equal(map['volume 4'], '3k-1k');
+  assert.equal(map['volume 5'], '1d-3d');
+  assert.equal(map['volume 6'], '4d+');
 });
