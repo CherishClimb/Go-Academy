@@ -164,6 +164,210 @@ function cleanFileTitle(fileName: string): string {
   return base.replace(/[_-]+/g, ' ').trim() || 'Untitled SGF';
 }
 
+export interface ParsedSgfCollectionResult {
+  collectionTitle?: string;
+  collectionDescription?: string;
+  items: ParsedSgfSolveItem[];
+}
+
+/**
+ * Splits a string containing one or more parenthesized SGF blocks `(...)` while
+ * accurately skipping brackets `[...]` and backslash escapes `\]` / `\\`.
+ */
+function splitBalancedSgfBlocks(src: string): string[] {
+  const blocks: string[] = [];
+  let i = 0;
+  const len = src.length;
+  while (i < len) {
+    while (i < len && src[i] !== '(') i += 1;
+    if (i >= len) break;
+    const start = i;
+    let depth = 0;
+    let inBracket = false;
+    while (i < len) {
+      const ch = src[i];
+      if (inBracket) {
+        if (ch === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (ch === ']') inBracket = false;
+      } else {
+        if (ch === '[') inBracket = true;
+        else if (ch === '(') depth += 1;
+        else if (ch === ')') {
+          depth -= 1;
+          if (depth === 0) {
+            blocks.push(src.slice(start, i + 1));
+            i += 1;
+            break;
+          }
+        }
+      }
+      i += 1;
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Extracts the root header section (before the first nested `(` variation) and all direct
+ * child variation blocks `(...)` of a single SGF game tree without hitting `parseSgf`'s 2000-node cap.
+ */
+function splitRootAndChildBlocks(gameBlock: string): {
+  rootHeader: string;
+  childBlocks: string[];
+} {
+  const trimmed = gameBlock.trim();
+  if (!trimmed.startsWith('(') || !trimmed.endsWith(')')) {
+    return { rootHeader: trimmed, childBlocks: [] };
+  }
+  const inner = trimmed.slice(1, -1);
+  let i = 0;
+  const len = inner.length;
+  let inBracket = false;
+  let firstChildIdx = -1;
+  while (i < len) {
+    const ch = inner[i];
+    if (inBracket) {
+      if (ch === '\\' && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (ch === ']') inBracket = false;
+    } else {
+      if (ch === '[') inBracket = true;
+      else if (ch === '(') {
+        firstChildIdx = i;
+        break;
+      }
+    }
+    i += 1;
+  }
+  if (firstChildIdx < 0) {
+    return { rootHeader: inner, childBlocks: [] };
+  }
+  return {
+    rootHeader: inner.slice(0, firstChildIdx),
+    childBlocks: splitBalancedSgfBlocks(inner.slice(firstChildIdx)),
+  };
+}
+
+function extractSgfPropSingle(nodeHeader: string, prop: string): string {
+  const re = new RegExp(`(?:^|[;\\s\\]])` + prop + `\\[((?:\\\\.|[^\\]])*)\\]`);
+  const m = nodeHeader.match(re);
+  return m?.[1]?.replace(/\\(.)/g, '$1').trim() ?? '';
+}
+
+function hasSetupStonesInHeader(block: string): boolean {
+  return /(?:^|[;\s\]])(?:AB|AW)\[/.test(block);
+}
+
+/**
+ * Parses ANY SGF upload format into a list of individual solvable problems:
+ * 1) Tasuki-style single-file book tree: empty root + N child problem branches `(;C[vol 1, p 1]PL[B]AB[...]AW[...])`
+ *    (supports 727+ or 3,000+ problems in one file with zero 2000-node limit errors!)
+ * 2) Multi-game concatenated SGF collection: `(;FF[4]...)(;FF[4]...)...`
+ * 3) Standard single-problem SGF file.
+ */
+export function parseSgfCollectionText(
+  fileName: string,
+  sgfText: string,
+  idPrefix = 'autosolve'
+): ParsedSgfCollectionResult {
+  const cleaned = sgfText.replace(/^\uFEFF/, '').trim();
+  const topBlocks = splitBalancedSgfBlocks(cleaned);
+  if (topBlocks.length === 0) {
+    throw new Error('No valid SGF game tree found in file.');
+  }
+
+  // Case 1: Multi-game concatenated SGF file `(;...)(;...)...`
+  if (topBlocks.length > 1) {
+    const items: ParsedSgfSolveItem[] = [];
+    for (let i = 0; i < topBlocks.length; i += 1) {
+      const sub = parseSgfCollectionText(
+        `${cleanFileTitle(fileName)}_${String(i + 1).padStart(3, '0')}.sgf`,
+        topBlocks[i],
+        `${idPrefix}-${i + 1}`
+      );
+      items.push(...sub.items);
+    }
+    return {
+      collectionTitle: cleanFileTitle(fileName),
+      items,
+    };
+  }
+
+  // Case 2: Tasuki-style Book Tree — empty root + >= 2 child variations that each define AB/AW setup stones
+  const singleBlock = topBlocks[0];
+  const { rootHeader, childBlocks } = splitRootAndChildBlocks(singleBlock);
+  const rootHasStones = hasSetupStonesInHeader(rootHeader);
+
+  if (
+    !rootHasStones &&
+    childBlocks.length >= 2 &&
+    childBlocks.slice(0, Math.min(5, childBlocks.length)).some((b) => hasSetupStonesInHeader(b))
+  ) {
+    const szRaw = extractSgfPropSingle(rootHeader, 'SZ');
+    const boardSize: BoardSize =
+      szRaw === '9' ? 9 : szRaw === '13' ? 13 : 19;
+    const rootPlRaw = extractSgfPropSingle(rootHeader, 'PL');
+    const defaultPl: StoneColor = rootPlRaw === 'W' ? 'W' : 'B';
+    const rootComment = extractSgfPropSingle(rootHeader, 'C');
+    const rootLines = rootComment
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const collectionTitle =
+      rootLines[0] || extractSgfPropSingle(rootHeader, 'GN') || cleanFileTitle(fileName);
+    const collectionDescription = rootLines.slice(1).join(' ').slice(0, 240);
+
+    const items: ParsedSgfSolveItem[] = [];
+    for (let idx = 0; idx < childBlocks.length; idx += 1) {
+      const child = childBlocks[idx].trim();
+      // Inject FF[4]GM[1]CA[UTF-8]SZ[..] into each standalone child problem so parseSgf parses it cleanly
+      const childInner = child.slice(1, -1).trim();
+      if (!childInner.startsWith(';')) continue;
+      const hasSz = /(?:^|[;\s\]])SZ\[/.test(childInner);
+      const hasPl = /(?:^|[;\s\]])PL\[/.test(childInner);
+      const prefixProps =
+        `FF[4]GM[1]CA[UTF-8]` +
+        (hasSz ? '' : `SZ[${boardSize}]`) +
+        (hasPl ? '' : `PL[${defaultPl}]`);
+      const normalizedChildSgf = `(;${prefixProps}${childInner.slice(1)})`;
+
+      try {
+        const parsedItem = parseUnansweredSgfItem(
+          `${cleanFileTitle(fileName)}_${String(idx + 1).padStart(3, '0')}.sgf`,
+          normalizedChildSgf,
+          `${idPrefix}-${idx + 1}`
+        );
+        // Use child's C[...] (e.g. "volume 1, problem 1") as crisp title instead of generic filename
+        if (parsedItem.comment && parsedItem.comment.length <= 80) {
+          parsedItem.title = parsedItem.comment;
+          parsedItem.comment = '';
+        }
+        items.push(parsedItem);
+      } catch {
+        // Skip malformed non-problem comment nodes inside a book tree
+      }
+    }
+
+    if (items.length > 0) {
+      return {
+        collectionTitle,
+        collectionDescription,
+        items,
+      };
+    }
+  }
+
+  // Case 3: Standard single-problem SGF
+  return {
+    items: [parseUnansweredSgfItem(fileName, singleBlock, idPrefix)],
+  };
+}
+
 function extractStonesFromPosition(
   pos: ReturnType<typeof createPosition>
 ): Array<{ x: number; y: number; color: StoneColor }> {

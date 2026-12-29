@@ -18,7 +18,7 @@ import {
   computeAutoFocusBox,
   extractCandidatesFromKataGo,
   parseCollectionExportJson,
-  parseUnansweredSgfItem,
+  parseSgfCollectionText,
   slugifyCollectionId,
   type AutoSolvedCandidate,
   type CollectionLicenseScope,
@@ -109,6 +109,8 @@ export function SgfAutoSolveView() {
 
   const [items, setItems] = useState<AutoSolveQueueItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [queueSearch, setQueueSearch] = useState('');
+  const [queueStatusFilter, setQueueStatusFilter] = useState<'all' | 'pending' | 'solved'>('all');
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [batchRunning, setBatchRunning] = useState(false);
@@ -501,8 +503,22 @@ export function SgfAutoSolveView() {
         file.name;
       try {
         const text = await file.text();
-        const parsed = parseUnansweredSgfItem(relName, text);
-        added.push(createQueueItem(parsed, effectiveTitle, baseCount + added.length + 1));
+        const collectionResult = parseSgfCollectionText(relName, text);
+        if (!effectiveTitle && collectionResult.collectionTitle) {
+          effectiveTitle = collectionResult.collectionTitle;
+          setCollectionTitle(effectiveTitle);
+          if (!collectionId.trim()) {
+            setCollectionId(slugifyCollectionId(effectiveTitle));
+          }
+        }
+        if (!collectionDesc.trim() && collectionResult.collectionDescription) {
+          setCollectionDesc(collectionResult.collectionDescription);
+        }
+        for (const parsed of collectionResult.items) {
+          added.push(
+            createQueueItem(parsed, effectiveTitle, baseCount + added.length + 1)
+          );
+        }
       } catch (err: unknown) {
         errors.push(
           `${file.name}: ${err instanceof Error ? err.message : 'Invalid SGF'}`
@@ -606,17 +622,33 @@ export function SgfAutoSolveView() {
     const raw = pasteText.trim();
     if (!raw) return;
     try {
-      const seq = items.length + 1;
-      const parsed = parseUnansweredSgfItem(
-        `${String(seq).padStart(3, '0')}.sgf`,
+      const baseSeq = items.length;
+      const collectionResult = parseSgfCollectionText(
+        `pasted_${String(baseSeq + 1).padStart(3, '0')}.sgf`,
         raw
       );
-      const next = createQueueItem(parsed, collectionTitle.trim(), seq);
-      setItems((prev) => [...prev, next]);
-      setSelectedId(parsed.id);
+      if (!collectionTitle.trim() && collectionResult.collectionTitle) {
+        setCollectionTitle(collectionResult.collectionTitle);
+        if (!collectionId.trim()) {
+          setCollectionId(slugifyCollectionId(collectionResult.collectionTitle));
+        }
+      }
+      const nextItems = collectionResult.items.map((parsed, idx) =>
+        createQueueItem(parsed, collectionTitle.trim(), baseSeq + idx + 1)
+      );
+      if (nextItems.length > 0) {
+        setItems((prev) => [...prev, ...nextItems]);
+        setSelectedId(nextItems[0].parsed.id);
+      }
       setPasteText('');
       setShowPasteBox(false);
-      setFeedback(null);
+      setFeedback(
+        nextItems.length > 1
+          ? locale === 'zh'
+            ? `已从粘贴内容中拆出 ${nextItems.length} 道题目加入当前题集！`
+            : `Loaded ${nextItems.length} problems from pasted SGF!`
+          : null
+      );
     } catch (err: unknown) {
       setFeedback(
         err instanceof Error ? err.message : 'Could not parse SGF text.'
@@ -952,6 +984,21 @@ export function SgfAutoSolveView() {
   const solvedCount = items.filter(
     (it) => it.status === 'solved' && it.candidates.length > 0
   ).length;
+
+  const filteredQueueItems = useMemo(() => {
+    const q = queueSearch.trim().toLowerCase();
+    return items
+      .map((it, origIdx) => ({ it, origIdx }))
+      .filter(({ it, origIdx }) => {
+        if (queueStatusFilter === 'pending' && it.status === 'solved') return false;
+        if (queueStatusFilter === 'solved' && it.status !== 'solved') return false;
+        if (q) {
+          const hay = `#${origIdx + 1} ${it.title} ${it.parsed.fileName}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+  }, [items, queueSearch, queueStatusFilter]);
 
   return (
     <div className="space-y-4">
@@ -1361,8 +1408,45 @@ export function SgfAutoSolveView() {
                 </span>
               )}
             </div>
+            {items.length > 15 && (
+              <div className="mb-2 space-y-1.5">
+                <input
+                  type="text"
+                  value={queueSearch}
+                  onChange={(e) => setQueueSearch(e.target.value)}
+                  placeholder={
+                    locale === 'zh'
+                      ? '搜索卷号 / 题号（如 volume 1）…'
+                      : 'Filter by volume / #…'
+                  }
+                  className="w-full rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] text-stone-800 focus:border-stone-400 focus:bg-white focus:outline-none"
+                />
+                <div className="flex gap-1 text-[10px] font-bold">
+                  {(
+                    [
+                      ['all', locale === 'zh' ? '全部' : 'All'],
+                      ['pending', locale === 'zh' ? '待标注' : 'Pending'],
+                      ['solved', locale === 'zh' ? '已标注' : 'Solved'],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setQueueStatusFilter(val)}
+                      className={`flex-1 cursor-pointer rounded py-0.5 ${
+                        queueStatusFilter === val
+                          ? 'bg-stone-900 text-white'
+                          : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="max-h-[680px] space-y-1.5 overflow-y-auto pr-1">
-              {items.map((it, idx) => {
+              {filteredQueueItems.map(({ it, origIdx: idx }) => {
                 const isSelected = activeItem?.parsed.id === it.parsed.id;
                 const badgeClass =
                   it.status === 'solved'

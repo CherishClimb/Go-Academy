@@ -7,6 +7,7 @@ import {
   computeAutoFocusBox,
   extractCandidatesFromKataGo,
   parseCollectionExportJson,
+  parseSgfCollectionText,
   parseUnansweredSgfItem,
   slugifyCollectionId,
   validatePvMoves,
@@ -284,4 +285,31 @@ test('extractCandidatesFromKataGo & buildCollectionExport preserve dual-defense 
   assert.ok(wrongO17);
   assert.equal(wrongO17.outcome, 'wrong');
   assert.ok(wrongO17.children.length >= 1);
+});
+
+test('parseSgfCollectionText expands Tasuki book-tree SGF and multi-game SGF cleanly', () => {
+  const tasukiBook = `(;FF[4]GM[1]SZ[19]
+C[Lee Chang-ho's Selected Life and Death Go Problems
+
+This is a collection of 2 sample problems.]
+(;C[volume 1, problem 1]PL[B]AB[bb][ac][ab]AW[fd][ba][ed])
+(;C[volume 1, problem 2]PL[W]AB[dc][cc]AW[dd][cd])
+)`;
+  const res1 = parseSgfCollectionText('lee-chang-ho.sgf', tasukiBook);
+  assert.equal(
+    res1.collectionTitle,
+    "Lee Chang-ho's Selected Life and Death Go Problems"
+  );
+  assert.equal(res1.items.length, 2);
+  assert.equal(res1.items[0].title, 'volume 1, problem 1');
+  assert.equal(res1.items[0].stones.length, 6);
+  assert.equal(res1.items[0].toPlay, 'B');
+  assert.equal(res1.items[1].title, 'volume 1, problem 2');
+  assert.equal(res1.items[1].toPlay, 'W');
+
+  const multiGame = `(;FF[4]GM[1]SZ[9]PL[B]AB[cc]AW[dd])(;FF[4]GM[1]SZ[9]PL[W]AB[ee]AW[ff])`;
+  const res2 = parseSgfCollectionText('multi.sgf', multiGame);
+  assert.equal(res2.items.length, 2);
+  assert.equal(res2.items[0].toPlay, 'B');
+  assert.equal(res2.items[1].toPlay, 'W');
 });
