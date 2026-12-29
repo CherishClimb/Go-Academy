@@ -90,6 +90,17 @@ test('two consecutive passes end normal play', () => {
   assert.equal(state.finished, true);
   assert.equal(state.consecutivePasses, 2);
   assert.throws(() => applyMove(state, play(0, 0)), /ended/);
+
+  // Resuming from scoring after two passes cleanly accepts subsequent play moves (Codex P1-01)
+  const resumed = replayMoves(
+    9,
+    [{ type: 'pass', color: 'B' }, { type: 'pass', color: 'W' }, play(0, 0, 'B')],
+    0,
+    { allowResumeAfterPasses: true }
+  );
+  assert.equal(resumed.finished, false);
+  assert.equal(resumed.consecutivePasses, 0);
+  assert.equal(resumed.board[0][0], 'B');
 });
 
 test('standard handicap placements on all supported board sizes', () => {

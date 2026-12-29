@@ -33,22 +33,29 @@ function requireFirebase() {
   return { auth, db };
 }
 
+export const CURRENT_PRIVACY_VERSION = '2026-12-29';
+
 export async function ensureUserProfile(
   user: User,
-  overrides?: { displayName?: string; rank?: string }
+  overrides?: {
+    displayName?: string;
+    realName?: string;
+    rank?: string;
+    privacyAccepted?: boolean;
+  }
 ): Promise<void> {
   const { db } = requireFirebase();
   const ref = doc(db, 'users', user.uid);
   const snap = await getDoc(ref);
   if (snap.exists()) return;
 
+  // Never expose raw email address as a student's public display name (Decision #4)
   const fallbackName =
     overrides?.displayName?.trim() ||
     user.displayName?.trim() ||
-    user.email?.split('@')[0] ||
-    'Go Student';
+    'Go Player';
 
-  await setDoc(ref, {
+  const payload: Record<string, unknown> = {
     email: user.email ?? '',
     displayName: fallbackName,
     role: 'student' satisfies UserRole,
@@ -56,13 +63,24 @@ export async function ensureUserProfile(
     rank: overrides?.rank?.trim() || '30k',
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  });
+  };
+  if (overrides?.realName?.trim()) {
+    payload.realName = overrides.realName.trim();
+  }
+  if (overrides?.privacyAccepted) {
+    payload.privacyAcceptedAt = serverTimestamp();
+    payload.privacyVersion = CURRENT_PRIVACY_VERSION;
+  }
+
+  await setDoc(ref, payload);
 }
 
 export async function registerWithEmail(params: {
   email: string;
   password: string;
   displayName: string;
+  realName: string;
+  privacyAccepted: boolean;
   rank?: string;
 }): Promise<User> {
   const { auth } = requireFirebase();
@@ -72,13 +90,15 @@ export async function registerWithEmail(params: {
     params.password
   );
 
-  const cleanName = params.displayName.trim();
-  if (cleanName) {
-    await updateProfile(cred.user, { displayName: cleanName });
+  const cleanUsername = params.displayName.trim();
+  if (cleanUsername) {
+    await updateProfile(cred.user, { displayName: cleanUsername });
   }
 
   await ensureUserProfile(cred.user, {
-    displayName: cleanName,
+    displayName: cleanUsername,
+    realName: params.realName.trim(),
+    privacyAccepted: params.privacyAccepted,
     rank: params.rank,
   });
 
@@ -149,9 +169,13 @@ export async function signOutUser(): Promise<void> {
   await signOut(auth);
 }
 
+/**
+ * Self-profile update: only public username (`displayName`) is self-editable.
+ * Official Go rank is strictly teacher/admin-managed (Decision #2 & firestore.rules).
+ */
 export async function updateOwnProfile(
   uid: string,
-  updates: { displayName?: string; rank?: string }
+  updates: { displayName?: string }
 ): Promise<void> {
   const { db } = requireFirebase();
   const payload: Record<string, unknown> = {
@@ -159,9 +183,6 @@ export async function updateOwnProfile(
   };
   if (updates.displayName !== undefined) {
     payload.displayName = updates.displayName.trim();
-  }
-  if (updates.rank !== undefined) {
-    payload.rank = updates.rank.trim();
   }
   await updateDoc(doc(db, 'users', uid), payload);
 }
@@ -227,13 +248,18 @@ function mapUserDoc(uid: string, data: Record<string, unknown>): UserProfile {
   return {
     uid,
     email: typeof data.email === 'string' ? data.email : '',
-    displayName: typeof data.displayName === 'string' ? data.displayName : 'Go Student',
+    displayName: typeof data.displayName === 'string' ? data.displayName : 'Go Player',
+    realName: typeof data.realName === 'string' ? data.realName : undefined,
     role:
       data.role === 'admin' || data.role === 'teacher' || data.role === 'student'
         ? data.role
         : 'student',
     status: data.status === 'active' ? 'active' : 'pending',
     rank: typeof data.rank === 'string' ? data.rank : '30k',
+    privacyAcceptedAt:
+      (data.privacyAcceptedAt as UserProfile['privacyAcceptedAt']) ?? null,
+    privacyVersion:
+      typeof data.privacyVersion === 'string' ? data.privacyVersion : undefined,
     createdAt: (data.createdAt as UserProfile['createdAt']) ?? null,
     updatedAt: (data.updatedAt as UserProfile['updatedAt']) ?? null,
   };

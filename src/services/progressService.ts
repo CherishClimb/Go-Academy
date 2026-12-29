@@ -2,9 +2,8 @@ import {
   doc,
   getDoc,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
-  setDoc,
-  writeBatch,
   type Timestamp,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -239,78 +238,78 @@ export async function awardClassRecapSession(params: {
   }
 
   const firestore = requireDb();
-  const snaps = await Promise.all(
-    rankedEntries.map((entry) => getDoc(progressDocRef(entry.studentUid)))
-  );
-
-  const batch = writeBatch(firestore);
   let awardedCount = 0;
   let skippedCount = 0;
   const nowMs = Date.now();
 
-  rankedEntries.forEach((entry, idx) => {
-    const prev = snaps[idx].exists()
-      ? mapProgressDoc(snaps[idx].data() as Record<string, unknown>)
-      : emptyProgress();
+  // Per-student atomic transaction prevents losing concurrent student practice writes or stars (Codex P0-01)
+  await Promise.all(
+    rankedEntries.map(async (entry) => {
+      const ref = progressDocRef(entry.studentUid);
+      const awarded = await runTransaction(firestore, async (tx) => {
+        const snap = await tx.get(ref);
+        const prev = snap.exists()
+          ? mapProgressDoc(snap.data() as Record<string, unknown>)
+          : emptyProgress();
 
-    if (prev.awardedSessionIds.includes(sessionId)) {
-      skippedCount += 1;
-      return;
-    }
+        if (prev.awardedSessionIds.includes(sessionId)) {
+          return false;
+        }
 
-    const earned = computeRecapPoints(entry, sessionKind);
-    const nextBadges = { ...prev.badgeCounts };
-    for (const prize of entry.prizes) {
-      nextBadges[prize] = (nextBadges[prize] ?? 0) + 1;
-    }
+        const earned = computeRecapPoints(entry, sessionKind);
+        const nextBadges = { ...prev.badgeCounts };
+        for (const prize of entry.prizes) {
+          nextBadges[prize] = (nextBadges[prize] ?? 0) + 1;
+        }
 
-    const vaultSet = new Set(prev.vaultPuzzleIds);
-    const masteredSet = new Set(prev.masteredPuzzleIds);
-    for (const pid of entry.missedPuzzleIds) {
-      vaultSet.add(pid);
-      masteredSet.delete(pid);
-    }
+        const vaultSet = new Set(prev.vaultPuzzleIds);
+        const masteredSet = new Set(prev.masteredPuzzleIds);
+        for (const pid of entry.missedPuzzleIds) {
+          vaultSet.add(pid);
+          masteredSet.delete(pid);
+        }
 
-    const awardRecord: AwardRecord = {
-      id: `${sessionId}-${entry.studentUid}`,
-      sessionId,
-      classId,
-      title,
-      prizes: [...entry.prizes],
-      pointsEarned: earned,
-      accuracyPct: entry.accuracyPct,
-      solvedCount: entry.solvedCount,
-      awardedBy: actorUid,
-      awardedAtMs: nowMs,
-    };
+        const awardRecord: AwardRecord = {
+          id: `${sessionId}-${entry.studentUid}`,
+          sessionId,
+          classId,
+          title,
+          prizes: [...entry.prizes],
+          pointsEarned: earned,
+          accuracyPct: entry.accuracyPct,
+          solvedCount: entry.solvedCount,
+          awardedBy: actorUid,
+          awardedAtMs: nowMs,
+        };
 
-    batch.set(progressDocRef(entry.studentUid), {
-      totalPoints: prev.totalPoints + earned,
-      classroomStars: prev.classroomStars,
-      badgeCounts: nextBadges,
-      recentAwards: [awardRecord, ...prev.recentAwards].slice(
-        0,
-        MAX_RECENT_AWARDS
-      ),
-      awardedSessionIds: [sessionId, ...prev.awardedSessionIds].slice(
-        0,
-        MAX_AWARDED_SESSIONS
-      ),
-      vaultPuzzleIds: Array.from(vaultSet),
-      masteredPuzzleIds: Array.from(masteredSet),
-      reviewSchedule: prev.reviewSchedule,
-      stats: {
-        ...prev.stats,
-        recapsCompleted: prev.stats.recapsCompleted + 1,
-      },
-      updatedAt: serverTimestamp(),
-    });
-    awardedCount += 1;
-  });
+        tx.set(ref, {
+          totalPoints: prev.totalPoints + earned,
+          classroomStars: prev.classroomStars,
+          badgeCounts: nextBadges,
+          recentAwards: [awardRecord, ...prev.recentAwards].slice(
+            0,
+            MAX_RECENT_AWARDS
+          ),
+          awardedSessionIds: [sessionId, ...prev.awardedSessionIds].slice(
+            0,
+            MAX_AWARDED_SESSIONS
+          ),
+          vaultPuzzleIds: Array.from(vaultSet),
+          masteredPuzzleIds: Array.from(masteredSet),
+          reviewSchedule: prev.reviewSchedule,
+          stats: {
+            ...prev.stats,
+            recapsCompleted: prev.stats.recapsCompleted + 1,
+          },
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      });
+      if (awarded) awardedCount += 1;
+      else skippedCount += 1;
+    })
+  );
 
-  if (awardedCount > 0) {
-    await batch.commit();
-  }
   return { awardedCount, skippedCount };
 }
 
@@ -369,44 +368,53 @@ export async function awardClassroomStar(params: {
   actorUid: string;
 }): Promise<{ classroomStars: number; totalPoints: number }> {
   const { studentUid, classId, title, actorUid } = params;
-  const prev = await getStudentProgress(studentUid);
+  const firestore = requireDb();
+  const ref = progressDocRef(studentUid);
   const nowMs = Date.now();
-  const nextStars = prev.classroomStars + 1;
-  const nextPoints = prev.totalPoints + 5;
 
-  const awardRecord: AwardRecord = {
-    id: `star-${nowMs}-${studentUid}`,
-    classId,
-    title: title.trim() || 'Classroom Star',
-    prizes: [],
-    pointsEarned: 5,
-    awardedBy: actorUid,
-    awardedAtMs: nowMs,
-  };
+  return runTransaction(firestore, async (tx) => {
+    const snap = await tx.get(ref);
+    const prev = snap.exists()
+      ? mapProgressDoc(snap.data() as Record<string, unknown>)
+      : emptyProgress();
+    const nextStars = prev.classroomStars + 1;
+    const nextPoints = prev.totalPoints + 5;
 
-  await setDoc(progressDocRef(studentUid), {
-    totalPoints: nextPoints,
-    classroomStars: nextStars,
-    badgeCounts: prev.badgeCounts,
-    recentAwards: [awardRecord, ...prev.recentAwards].slice(
-      0,
-      MAX_RECENT_AWARDS
-    ),
-    awardedSessionIds: prev.awardedSessionIds,
-    vaultPuzzleIds: prev.vaultPuzzleIds,
-    masteredPuzzleIds: prev.masteredPuzzleIds,
-    reviewSchedule: prev.reviewSchedule,
-    stats: prev.stats,
-    updatedAt: serverTimestamp(),
+    const awardRecord: AwardRecord = {
+      id: `star-${nowMs}-${studentUid}`,
+      classId,
+      title: title.trim() || 'Classroom Star',
+      prizes: [],
+      pointsEarned: 5,
+      awardedBy: actorUid,
+      awardedAtMs: nowMs,
+    };
+
+    tx.set(ref, {
+      totalPoints: nextPoints,
+      classroomStars: nextStars,
+      badgeCounts: prev.badgeCounts,
+      recentAwards: [awardRecord, ...prev.recentAwards].slice(
+        0,
+        MAX_RECENT_AWARDS
+      ),
+      awardedSessionIds: prev.awardedSessionIds,
+      vaultPuzzleIds: prev.vaultPuzzleIds,
+      masteredPuzzleIds: prev.masteredPuzzleIds,
+      reviewSchedule: prev.reviewSchedule,
+      stats: prev.stats,
+      updatedAt: serverTimestamp(),
+    });
+
+    return { classroomStars: nextStars, totalPoints: nextPoints };
   });
-
-  return { classroomStars: nextStars, totalPoints: nextPoints };
 }
 
 /**
- * Records a single Practice or Study Vault puzzle outcome for a student.
- * - Miss -> adds puzzleId to vaultPuzzleIds[] & resets SRS interval to 1 day
- * - Clean solve -> marks mastered, advances SRS interval (1->3->7->14->30d); if clearing from Vault, removes from vault & grants +5 pts!
+ * Records a single Practice or Study Vault puzzle outcome for a student atomically.
+ * - Clean first try -> +3 pts + mastered (highest reward; mistakes are NEVER rewarded more than clean solves!)
+ * - Clearing an older mistake from Vault on a later day -> +2 pts + mastered
+ * - Miss / assisted solve -> adds puzzleId to vaultPuzzleIds[] & resets SRS interval to 1 day (0 pts)
  */
 export async function recordWorkbookPuzzleOutcome(params: {
   uid: string;
@@ -415,67 +423,82 @@ export async function recordWorkbookPuzzleOutcome(params: {
   fromVault?: boolean;
 }): Promise<{ pointsAdded: number; clearedFromVault: boolean }> {
   const { uid, puzzleId, solvedClean, fromVault = false } = params;
-  const prev = await getStudentProgress(uid);
-
-  const vaultSet = new Set(prev.vaultPuzzleIds);
-  const masteredSet = new Set(prev.masteredPuzzleIds);
-  const nextSchedule = { ...prev.reviewSchedule };
+  const firestore = requireDb();
+  const ref = progressDocRef(uid);
   const nowMs = Date.now();
-  let pointsAdded = 0;
-  let clearedFromVault = false;
-  let nextPracticeSolved = prev.stats.practiceSolved;
-  let nextVaultMastered = prev.stats.vaultMasteredCount;
 
-  if (solvedClean) {
-    nextPracticeSolved += 1;
-    const wasInVault = vaultSet.has(puzzleId);
-    if (wasInVault) {
-      vaultSet.delete(puzzleId);
-      clearedFromVault = true;
-      nextVaultMastered += 1;
-      pointsAdded += 5;
-    } else if (!masteredSet.has(puzzleId)) {
-      pointsAdded += 2;
+  return runTransaction(firestore, async (tx) => {
+    const snap = await tx.get(ref);
+    const prev = snap.exists()
+      ? mapProgressDoc(snap.data() as Record<string, unknown>)
+      : emptyProgress();
+
+    const vaultSet = new Set(prev.vaultPuzzleIds);
+    const masteredSet = new Set(prev.masteredPuzzleIds);
+    const nextSchedule = { ...prev.reviewSchedule };
+    let pointsAdded = 0;
+    let clearedFromVault = false;
+    let nextPracticeSolved = prev.stats.practiceSolved;
+    let nextVaultMastered = prev.stats.vaultMasteredCount;
+
+    if (solvedClean) {
+      nextPracticeSolved += 1;
+      const wasInVault = vaultSet.has(puzzleId);
+      const sched = nextSchedule[puzzleId];
+      // Prevent same-session fail -> retry -> immediate mastery farming (Claude P0-3)
+      const dueForMastery = !sched || sched.nextDueMs <= nowMs;
+      if (wasInVault) {
+        if (dueForMastery || fromVault) {
+          vaultSet.delete(puzzleId);
+          masteredSet.add(puzzleId);
+          clearedFromVault = true;
+          nextVaultMastered += 1;
+          pointsAdded += 2;
+        }
+      } else if (!masteredSet.has(puzzleId)) {
+        masteredSet.add(puzzleId);
+        pointsAdded += 3;
+      }
+      if (dueForMastery || !wasInVault) {
+        const prevInterval = sched?.intervalDays ?? 0;
+        const nextInterval = nextSrsInterval(prevInterval);
+        nextSchedule[puzzleId] = {
+          intervalDays: nextInterval,
+          nextDueMs: nowMs + nextInterval * DAY_MS,
+        };
+      }
+    } else {
+      vaultSet.add(puzzleId);
+      masteredSet.delete(puzzleId);
+      nextSchedule[puzzleId] = {
+        intervalDays: 1,
+        nextDueMs: nowMs + DAY_MS,
+      };
     }
-    masteredSet.add(puzzleId);
-    const prevInterval = nextSchedule[puzzleId]?.intervalDays ?? 0;
-    const nextInterval = nextSrsInterval(prevInterval);
-    nextSchedule[puzzleId] = {
-      intervalDays: nextInterval,
-      nextDueMs: nowMs + nextInterval * DAY_MS,
-    };
-  } else {
-    vaultSet.add(puzzleId);
-    masteredSet.delete(puzzleId);
-    nextSchedule[puzzleId] = {
-      intervalDays: 1,
-      nextDueMs: nowMs + DAY_MS,
-    };
-    void fromVault;
-  }
 
-  await setDoc(progressDocRef(uid), {
-    totalPoints: prev.totalPoints + pointsAdded,
-    classroomStars: prev.classroomStars,
-    badgeCounts: prev.badgeCounts,
-    recentAwards: prev.recentAwards,
-    awardedSessionIds: prev.awardedSessionIds,
-    vaultPuzzleIds: Array.from(vaultSet),
-    masteredPuzzleIds: Array.from(masteredSet),
-    reviewSchedule: nextSchedule,
-    stats: {
-      ...prev.stats,
-      practiceSolved: nextPracticeSolved,
-      vaultMasteredCount: nextVaultMastered,
-    },
-    updatedAt: serverTimestamp(),
+    tx.set(ref, {
+      totalPoints: prev.totalPoints + pointsAdded,
+      classroomStars: prev.classroomStars,
+      badgeCounts: prev.badgeCounts,
+      recentAwards: prev.recentAwards,
+      awardedSessionIds: prev.awardedSessionIds,
+      vaultPuzzleIds: Array.from(vaultSet),
+      masteredPuzzleIds: Array.from(masteredSet),
+      reviewSchedule: nextSchedule,
+      stats: {
+        ...prev.stats,
+        practiceSolved: nextPracticeSolved,
+        vaultMasteredCount: nextVaultMastered,
+      },
+      updatedAt: serverTimestamp(),
+    });
+
+    return { pointsAdded, clearedFromVault };
   });
-
-  return { pointsAdded, clearedFromVault };
 }
 
 /**
- * Records a self-practice Rush session from Student Workbook:
+ * Records a self-practice Rush session from Student Workbook atomically:
  * updates rushBestScore, practiceSolved, adds missed puzzles to Study Vault,
  * and awards light self-practice points (+2 per clean solve).
  */
@@ -486,77 +509,93 @@ export async function recordWorkbookRushSession(params: {
   missedPuzzleIds: readonly string[];
 }): Promise<{ pointsAdded: number }> {
   const { uid, solvedCount, cleanFirstTryCount, missedPuzzleIds } = params;
-  const prev = await getStudentProgress(uid);
+  const firestore = requireDb();
+  const ref = progressDocRef(uid);
 
-  const vaultSet = new Set(prev.vaultPuzzleIds);
-  const masteredSet = new Set(prev.masteredPuzzleIds);
-  for (const pid of missedPuzzleIds) {
-    vaultSet.add(pid);
-    masteredSet.delete(pid);
-  }
+  return runTransaction(firestore, async (tx) => {
+    const snap = await tx.get(ref);
+    const prev = snap.exists()
+      ? mapProgressDoc(snap.data() as Record<string, unknown>)
+      : emptyProgress();
 
-  const pointsAdded = Math.max(0, cleanFirstTryCount) * 2;
+    const vaultSet = new Set(prev.vaultPuzzleIds);
+    const masteredSet = new Set(prev.masteredPuzzleIds);
+    for (const pid of missedPuzzleIds) {
+      vaultSet.add(pid);
+      masteredSet.delete(pid);
+    }
 
-  await setDoc(progressDocRef(uid), {
-    totalPoints: prev.totalPoints + pointsAdded,
-    classroomStars: prev.classroomStars,
-    badgeCounts: prev.badgeCounts,
-    recentAwards: prev.recentAwards,
-    awardedSessionIds: prev.awardedSessionIds,
-    vaultPuzzleIds: Array.from(vaultSet),
-    masteredPuzzleIds: Array.from(masteredSet),
-    reviewSchedule: prev.reviewSchedule,
-    stats: {
-      ...prev.stats,
-      practiceSolved: prev.stats.practiceSolved + Math.max(0, solvedCount),
-      rushBestScore: Math.max(prev.stats.rushBestScore, solvedCount),
-    },
-    updatedAt: serverTimestamp(),
+    const pointsAdded = Math.max(0, cleanFirstTryCount) * 2;
+
+    tx.set(ref, {
+      totalPoints: prev.totalPoints + pointsAdded,
+      classroomStars: prev.classroomStars,
+      badgeCounts: prev.badgeCounts,
+      recentAwards: prev.recentAwards,
+      awardedSessionIds: prev.awardedSessionIds,
+      vaultPuzzleIds: Array.from(vaultSet),
+      masteredPuzzleIds: Array.from(masteredSet),
+      reviewSchedule: prev.reviewSchedule,
+      stats: {
+        ...prev.stats,
+        practiceSolved: prev.stats.practiceSolved + Math.max(0, solvedCount),
+        rushBestScore: Math.max(prev.stats.rushBestScore, solvedCount),
+      },
+      updatedAt: serverTimestamp(),
+    });
+
+    return { pointsAdded };
   });
-
-  return { pointsAdded };
 }
 
 /**
- * Adds one or more puzzleIds directly into the user's personal Study Vault (for SRS re-drilling).
+ * Adds one or more puzzleIds directly into the user's personal Study Vault atomically (for SRS re-drilling).
  */
 export async function addPuzzlesToStudyVault(
   uid: string,
   puzzleIds: readonly string[]
 ): Promise<number> {
   if (puzzleIds.length === 0) return 0;
-  const prev = await getStudentProgress(uid);
-  const vaultSet = new Set(prev.vaultPuzzleIds);
-  const masteredSet = new Set(prev.masteredPuzzleIds);
-  const nextSchedule = { ...prev.reviewSchedule };
+  const firestore = requireDb();
+  const ref = progressDocRef(uid);
   const nowMs = Date.now();
-  let added = 0;
 
-  for (const pid of puzzleIds) {
-    if (!pid) continue;
-    if (!vaultSet.has(pid)) added += 1;
-    vaultSet.add(pid);
-    masteredSet.delete(pid);
-    nextSchedule[pid] = {
-      intervalDays: 1,
-      nextDueMs: nowMs,
-    };
-  }
+  return runTransaction(firestore, async (tx) => {
+    const snap = await tx.get(ref);
+    const prev = snap.exists()
+      ? mapProgressDoc(snap.data() as Record<string, unknown>)
+      : emptyProgress();
+    const vaultSet = new Set(prev.vaultPuzzleIds);
+    const masteredSet = new Set(prev.masteredPuzzleIds);
+    const nextSchedule = { ...prev.reviewSchedule };
+    let added = 0;
 
-  await setDoc(progressDocRef(uid), {
-    totalPoints: prev.totalPoints,
-    classroomStars: prev.classroomStars,
-    badgeCounts: prev.badgeCounts,
-    recentAwards: prev.recentAwards,
-    awardedSessionIds: prev.awardedSessionIds,
-    vaultPuzzleIds: Array.from(vaultSet),
-    masteredPuzzleIds: Array.from(masteredSet),
-    reviewSchedule: nextSchedule,
-    stats: prev.stats,
-    updatedAt: serverTimestamp(),
+    for (const pid of puzzleIds) {
+      if (!pid) continue;
+      if (!vaultSet.has(pid)) added += 1;
+      vaultSet.add(pid);
+      masteredSet.delete(pid);
+      nextSchedule[pid] = {
+        intervalDays: 1,
+        nextDueMs: nowMs,
+      };
+    }
+
+    tx.set(ref, {
+      totalPoints: prev.totalPoints,
+      classroomStars: prev.classroomStars,
+      badgeCounts: prev.badgeCounts,
+      recentAwards: prev.recentAwards,
+      awardedSessionIds: prev.awardedSessionIds,
+      vaultPuzzleIds: Array.from(vaultSet),
+      masteredPuzzleIds: Array.from(masteredSet),
+      reviewSchedule: nextSchedule,
+      stats: prev.stats,
+      updatedAt: serverTimestamp(),
+    });
+
+    return added;
   });
-
-  return added;
 }
 
 /**

@@ -23,10 +23,16 @@ export const TIER_LABELS: Record<CurriculumTier, string> = {
 export interface UserProfile {
   uid: string;
   email: string;
+  /** Public username / nickname displayed in classrooms, games, and SGFs (never email). */
   displayName: string;
+  /** Legal / real name entered during registration; visible ONLY to teachers & admins for enrollment matching. */
+  realName?: string;
   role: UserRole;
   status: AccountStatus;
+  /** Official Go rank — editable ONLY by teachers and admins. */
   rank: string;
+  privacyAcceptedAt?: Timestamp | null;
+  privacyVersion?: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }

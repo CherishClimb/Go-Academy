@@ -49,7 +49,7 @@ export interface HomeHubConfigDoc {
 export const DEFAULT_HOME_HUB_CONFIG: HomeHubConfigDoc = {
   dailyPuzzleIds: [],
   pinnedPuzzleId: null,
-  dailyPuzzleEnabled: true,
+  dailyPuzzleEnabled: false,
   miniGameEnabled: true,
   miniGameModes: ['liberties', 'capture'],
   miniGameDifficulty: 'easy',

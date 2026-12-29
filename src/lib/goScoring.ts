@@ -100,7 +100,9 @@ export function replayPositionWithCaptures(
   blackCaptures: number;
   whiteCaptures: number;
 } {
-  const pos = replayMoves(boardSize, moves, handicap);
+  const pos = replayMoves(boardSize, moves, handicap, {
+    allowResumeAfterPasses: true,
+  });
   return {
     board: pos.board.map((row) => [...row]),
     toPlay: pos.toPlay,

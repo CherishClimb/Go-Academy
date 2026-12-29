@@ -116,6 +116,7 @@ class ScoreRequest(BaseModel):
     handicap: int = Field(default=0, ge=0, le=9)
     moves: list[MovePayload] | None = None
     maxVisits: int = Field(default=24, ge=8, le=80)
+    forEndGameJudgment: bool = False
 
 
 class StonePayload(BaseModel):
@@ -157,10 +158,16 @@ def _validate_coords(
 
 
 @app.get("/health")
-def health(check_engine: bool = Query(default=False)):
+def health(
+    check_engine: bool = Query(default=False),
+    authorization: str | None = Header(default=None),
+):
     base = {"ok": True, "service": "katago-score-cpu"}
     if not check_engine:
         return base
+
+    # Require authenticated staff token before invoking KataGo on diagnostic health probe
+    verify_academy_caller(authorization, require_staff=True)
 
     board_9: list[list[str | None]] = [[None] * 9 for _ in range(9)]
     for y in range(9):
@@ -213,13 +220,17 @@ def score_board(
             handicap=req.handicap,
             max_visits=req.maxVisits,
         )
-        # Never expose AI winrate/scoreLead on student-accessible /score endpoint
-        return {
+        # Never expose winrate on student-accessible /score endpoint;
+        # return rule-aware scoreLead only when explicitly judging an agreed game ending.
+        payload: dict[str, Any] = {
             "deadStones": res["deadStones"],
             "ownership": res["ownership"],
             "visits": res["visits"],
             "elapsedMs": res["elapsedMs"],
         }
+        if req.forEndGameJudgment:
+            payload["scoreLead"] = res["scoreLead"]
+        return payload
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

@@ -8,6 +8,11 @@ import { VariationTreeGraph } from './VariationTreeGraph';
 import { WarmupRunner } from './WarmupRunner';
 import { useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
+import {
+  formatStudentObjective,
+  formatStudentPuzzleTitle,
+  sanitizeStudentText,
+} from '../lib/localizePuzzleText';
 import type { GameMove } from '../lib/goEngine';
 import {
   playCorrectChime,
@@ -64,7 +69,7 @@ export function CleanClassWorkbook({
   allLectures,
   initialLectureId = null,
 }: CleanClassWorkbookProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const cw = t.classPage.cleanWorkbook;
 
   const [progress, setProgress] = useState<AcademyProgressDoc>(emptyProgress);
@@ -93,6 +98,9 @@ export function CleanClassWorkbook({
   const [zoomLocal, setZoomLocal] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
   const replyTimerRef = useRef<number | null>(null);
+  // Persists across Retry clicks within this session so fail -> reset -> solve or viewing solution
+  // cannot farm clean first-try credit (Claude P0-3).
+  const taintedPuzzleIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     return () => {
@@ -185,14 +193,23 @@ export function CleanClassWorkbook({
       .filter((p): p is PoolPuzzleDoc => p !== undefined);
   }, [progress, assignedPuzzles, puzzleById]);
 
+  const vaultMistakePuzzles = useMemo(
+    () =>
+      progress.vaultPuzzleIds
+        .map((id) => puzzleById.get(id))
+        .filter((p): p is PoolPuzzleDoc => p !== undefined),
+    [progress.vaultPuzzleIds, puzzleById]
+  );
+
   const lectureFilteredPuzzles = useMemo(() => {
+    if (lectureFilter === 'mistakes') return vaultMistakePuzzles;
     if (lectureFilter === 'all') return assignedPuzzles;
     const lec = assignedLectures.find((l) => l.id === lectureFilter);
     if (!lec) return assignedPuzzles;
     return lec.puzzleIds
       .map((id) => puzzleById.get(id))
       .filter((p): p is PoolPuzzleDoc => p !== undefined);
-  }, [lectureFilter, assignedLectures, assignedPuzzles, puzzleById]);
+  }, [lectureFilter, vaultMistakePuzzles, assignedLectures, assignedPuzzles, puzzleById]);
 
   const activeList = tab === 'review' ? dueReviewPuzzles : lectureFilteredPuzzles;
   const currentPoolPuzzle = activeList[puzzleIndex] ?? null;
@@ -215,7 +232,7 @@ export function CleanClassWorkbook({
     setPlayedMoves([]);
     setBranchCursor(puzzle ? fromAcademyPuzzle(puzzle).moves : []);
     setPlayState('playing');
-    setHadMistake(false);
+    setHadMistake(Boolean(puzzle && taintedPuzzleIdsRef.current.has(puzzle.id)));
     setShowSolutionTree(false);
     setSolutionPath([]);
     setFeedback(null);
@@ -303,11 +320,12 @@ export function CleanClassWorkbook({
     );
 
     if (!matched || matched.outcome === 'wrong') {
+      taintedPuzzleIdsRef.current.add(currentPoolPuzzle.id);
       setPlayedMoves(nextMoves);
-      setPlayState('wrong');
       setHadMistake(true);
-      playWrongTone();
-      setFeedback(matched?.comment || cw.wrongTryAgain);
+      const refutationReply = matched
+        ? getPreferredReply(matched.children, 'wrong')
+        : null;
       if (!isTeacherView) {
         void recordWorkbookPuzzleOutcome({
           uid: profile.uid,
@@ -316,6 +334,39 @@ export function CleanClassWorkbook({
           fromVault: progress.vaultPuzzleIds.includes(currentPoolPuzzle.id),
         });
       }
+      // Show WHY a wrong move fails by auto-playing the opponent's refutation reply (Claude P0-2)!
+      if (refutationReply) {
+        setPlayState('waiting');
+        replyTimerRef.current = window.setTimeout(() => {
+          const refMove: GameMove = refutationReply.pass
+            ? { type: 'pass', color: refutationReply.color }
+            : {
+                type: 'play',
+                color: refutationReply.color,
+                x: refutationReply.x ?? 0,
+                y: refutationReply.y ?? 0,
+              };
+          setPlayedMoves([...nextMoves, refMove]);
+          playWrongTone();
+          setPlayState('wrong');
+          const rawComment = refutationReply.comment || matched?.comment || '';
+          setFeedback(
+            rawComment
+              ? sanitizeStudentText(rawComment, locale)
+              : locale === 'de'
+                ? 'Schau, wie der Gegner jetzt antwortet! Probiere es noch einmal.'
+                : locale === 'zh'
+                  ? '看对手的反击！再试一手吧。'
+                  : 'See how the opponent refutes that! Try again.'
+          );
+        }, 280);
+        return;
+      }
+      setPlayState('wrong');
+      playWrongTone();
+      setFeedback(
+        matched?.comment ? sanitizeStudentText(matched.comment, locale) : cw.wrongTryAgain
+      );
       return;
     }
 
@@ -325,12 +376,15 @@ export function CleanClassWorkbook({
     if (!reply) {
       setPlayState('solved');
       playCorrectChime();
-      setFeedback(matched.comment || cw.solvedCleanMsg);
+      const isClean = !hadMistake && !taintedPuzzleIdsRef.current.has(currentPoolPuzzle.id);
+      setFeedback(
+        matched.comment ? sanitizeStudentText(matched.comment, locale) : cw.solvedCleanMsg
+      );
       if (!isTeacherView) {
         void recordWorkbookPuzzleOutcome({
           uid: profile.uid,
           puzzleId: currentPoolPuzzle.id,
-          solvedClean: !hadMistake,
+          solvedClean: isClean,
           fromVault: progress.vaultPuzzleIds.includes(currentPoolPuzzle.id),
         });
       }
@@ -353,12 +407,15 @@ export function CleanClassWorkbook({
       if (reply.children.length === 0) {
         setPlayState('solved');
         playCorrectChime();
-        setFeedback(reply.comment || cw.solvedCleanMsg);
+        const isClean = !hadMistake && !taintedPuzzleIdsRef.current.has(currentPoolPuzzle.id);
+        setFeedback(
+          reply.comment ? sanitizeStudentText(reply.comment, locale) : cw.solvedCleanMsg
+        );
         if (!isTeacherView) {
           void recordWorkbookPuzzleOutcome({
             uid: profile.uid,
             puzzleId: currentPoolPuzzle.id,
-            solvedClean: !hadMistake,
+            solvedClean: isClean,
             fromVault: progress.vaultPuzzleIds.includes(currentPoolPuzzle.id),
           });
         }
@@ -446,7 +503,12 @@ export function CleanClassWorkbook({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="max-w-2xl">
             <h2 className="text-sm font-extrabold text-indigo-950">
-              🌐 {cw.igsSectionTitle}
+              🌐{' '}
+              {locale === 'zh'
+                ? '课后作业：班级对弈 + IGS 刷题'
+                : locale === 'de'
+                  ? 'Hausaufgaben: Klassen-Partien + Internet Go School (IGS)'
+                  : 'Homework: Class Games + Internet Go School (IGS)'}
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-stone-600">
               {classDoc.igsHomeworkNote.trim() || cw.igsDefaultSubtitle}
@@ -538,8 +600,26 @@ export function CleanClassWorkbook({
             📚 {cw.lessonSummaryHeading} ({assignedPuzzles.length})
           </h3>
         </div>
-        {assignedLectures.length > 0 && (
+        {(assignedLectures.length > 0 || vaultMistakePuzzles.length > 0) && (
           <div className="flex flex-wrap items-center gap-1.5">
+            {vaultMistakePuzzles.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setLectureFilter('mistakes')}
+                className={`cursor-pointer rounded-full px-3 py-1 text-xs font-bold transition ${
+                  lectureFilter === 'mistakes'
+                    ? 'bg-rose-600 text-white'
+                    : 'bg-rose-50 text-rose-800 hover:bg-rose-100'
+                }`}
+              >
+                🔁{' '}
+                {locale === 'zh'
+                  ? `课堂错题复习 (${vaultMistakePuzzles.length})`
+                  : locale === 'de'
+                    ? `Fehler wiederholen (${vaultMistakePuzzles.length})`
+                    : `Class Mistakes (${vaultMistakePuzzles.length})`}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setLectureFilter('all')}
@@ -570,7 +650,13 @@ export function CleanClassWorkbook({
         {selectedLessonDoc?.teacherNotes.trim() && (
           <div className="rounded-xl border border-amber-200/80 bg-amber-50/60 px-3.5 py-2.5 text-xs text-stone-700">
             <p className="font-bold text-amber-950">
-              📝 {cw.teacherNotesLabel} · {selectedLessonDoc.title}
+              📝{' '}
+              {locale === 'zh'
+                ? '课堂要点与教案总结'
+                : locale === 'de'
+                  ? 'Merksätze der Stunde'
+                  : 'Lesson Summary & Key Takeaways'}{' '}
+              · {selectedLessonDoc.title}
             </p>
             <p className="mt-1 whitespace-pre-line leading-relaxed">
               {selectedLessonDoc.teacherNotes}
@@ -634,12 +720,12 @@ export function CleanClassWorkbook({
               </div>
               {isTeacherView && (
                 <h3 className="mt-1 truncate text-sm font-bold text-stone-800">
-                  {currentPoolPuzzle.title}
+                  {formatStudentPuzzleTitle(currentPoolPuzzle.title, locale)}
                 </h3>
               )}
               {currentPoolPuzzle.objective && (
                 <p className="mt-1 text-xs text-stone-500">
-                  {currentPoolPuzzle.objective}
+                  {formatStudentObjective(currentPoolPuzzle.objective, locale)}
                 </p>
               )}
             </div>
@@ -716,6 +802,10 @@ export function CleanClassWorkbook({
                 <button
                   type="button"
                   onClick={() => {
+                    if (!showSolutionTree && currentPoolPuzzle) {
+                      taintedPuzzleIdsRef.current.add(currentPoolPuzzle.id);
+                      setHadMistake(true);
+                    }
                     setShowSolutionTree((v) => !v);
                     setSolutionPath([]);
                   }}

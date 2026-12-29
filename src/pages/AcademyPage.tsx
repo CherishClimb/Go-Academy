@@ -139,13 +139,64 @@ export function AcademyPage() {
   return <AcademyDashboard profile={profile} />;
 }
 
+function formatAuthError(err: unknown, locale: 'en' | 'de' | 'zh', fallback: string): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const map: Record<string, { en: string; de: string; zh: string }> = {
+    'auth/invalid-credential': {
+      en: 'Incorrect email or password. Please check and try again.',
+      de: 'E-Mail oder Passwort stimmt nicht. Bitte prüfe deine Eingabe.',
+      zh: '邮箱或密码不正确，请检查后重试。',
+    },
+    'auth/wrong-password': {
+      en: 'Incorrect password. Please try again or use "Forgot password".',
+      de: 'Das Passwort ist nicht richtig. Versuche es nochmal oder nutze „Passwort vergessen“.',
+      zh: '密码不正确，请重试或点击「忘记密码」。',
+    },
+    'auth/user-not-found': {
+      en: 'No account found with this email address.',
+      de: 'Zu dieser E-Mail-Adresse wurde kein Konto gefunden.',
+      zh: '未找到该邮箱对应的账号。',
+    },
+    'auth/email-already-in-use': {
+      en: 'This email is already registered. Please sign in instead.',
+      de: 'Diese E-Mail ist bereits registriert. Bitte melde dich direkt an.',
+      zh: '该邮箱已注册，请直接登录。',
+    },
+    'auth/weak-password': {
+      en: 'Password must be at least 6 characters long.',
+      de: 'Das Passwort muss mindestens 6 Zeichen lang sein.',
+      zh: '密码至少需要 6 位字符。',
+    },
+    'auth/invalid-email': {
+      en: 'Please enter a valid email address.',
+      de: 'Bitte gib eine gültige E-Mail-Adresse ein.',
+      zh: '请输入有效的邮箱地址。',
+    },
+    'auth/too-many-requests': {
+      en: 'Too many attempts. Please wait a minute and try again.',
+      de: 'Zu viele Versuche. Bitte warte kurz und probiere es gleich noch einmal.',
+      zh: '尝试次数过多，请稍等片刻再试。',
+    },
+  };
+  if (code && map[code]) return map[code][locale];
+  if (err instanceof Error && !err.message.startsWith('Firebase:')) {
+    return err.message;
+  }
+  return fallback;
+}
+
 function AcademyAuthView() {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [mode, setMode] = useState<'login' | 'register' | 'reset'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
-  const [rank, setRank] = useState('30k');
+  const [realName, setRealName] = useState('');
+  const [privacyAccepted, setPrivacyAccepted] = useState(false);
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
@@ -165,14 +216,51 @@ function AcademyAuthView() {
         await signInWithEmail(email, password);
       } else {
         if (!displayName.trim()) {
-          throw new Error(t.academy.auth.nameRequired);
+          throw new Error(
+            locale === 'de'
+              ? 'Bitte wähle einen Benutzernamen (Spitznamen).'
+              : locale === 'zh'
+                ? '请输入公开显示的用户名（昵称）。'
+                : 'Please choose a username.'
+          );
         }
-        await registerWithEmail({ email, password, displayName, rank });
+        if (displayName.includes('@')) {
+          throw new Error(
+            locale === 'de'
+              ? 'Bitte nutze einen Benutzernamen statt deiner E-Mail-Adresse.'
+              : locale === 'zh'
+                ? '用户名请不要填写邮箱地址，请起一个昵称。'
+                : 'Please choose a username rather than an email address.'
+          );
+        }
+        if (!realName.trim()) {
+          throw new Error(
+            locale === 'de'
+              ? 'Bitte gib den echten Namen für deine Lehrkraft an.'
+              : locale === 'zh'
+                ? '请填写真实姓名（仅老师审核激活可见）。'
+                : 'Please enter the student real name (visible only to teachers).'
+          );
+        }
+        if (!privacyAccepted) {
+          throw new Error(
+            locale === 'de'
+              ? 'Bitte stimme den Datenschutzhinweisen zu, um dein Konto zu erstellen.'
+              : locale === 'zh'
+                ? '请先勾选同意隐私条款后再注册。'
+                : 'Please accept the privacy policy before registering.'
+          );
+        }
+        await registerWithEmail({
+          email,
+          password,
+          displayName,
+          realName,
+          privacyAccepted,
+        });
       }
     } catch (err: unknown) {
-      setAuthError(
-        err instanceof Error ? err.message : t.academy.auth.authFailed
-      );
+      setAuthError(formatAuthError(err, locale, t.academy.auth.authFailed));
     } finally {
       setSubmitting(false);
     }
@@ -184,9 +272,7 @@ function AcademyAuthView() {
     try {
       await signInWithGoogle();
     } catch (err: unknown) {
-      setAuthError(
-        err instanceof Error ? err.message : t.academy.auth.googleFailed
-      );
+      setAuthError(formatAuthError(err, locale, t.academy.auth.googleFailed));
     } finally {
       setSubmitting(false);
     }
@@ -283,27 +369,48 @@ function AcademyAuthView() {
             <>
               <div>
                 <label className="block text-xs font-medium text-stone-700">
-                  {t.academy.auth.nameLabel}
+                  {locale === 'de'
+                    ? 'Benutzername (öffentlich in Spielen & Unterricht)'
+                    : locale === 'zh'
+                      ? '用户名 / 昵称（课堂与棋谱公开显示，非邮箱）'
+                      : 'Username (shown in games & class)'}
                 </label>
                 <input
                   type="text"
                   required
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder={t.academy.auth.namePlaceholder}
+                  placeholder={
+                    locale === 'de'
+                      ? 'z. B. GoFuchs2026'
+                      : locale === 'zh'
+                        ? '例如：围棋小狐狸'
+                        : 'e.g. GoFox2026'
+                  }
                   className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm focus:border-stone-900 focus:outline-none"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-stone-700">
-                  {t.academy.auth.rankLabel}
+                  {locale === 'de'
+                    ? 'Echter Name (nur für Lehrkräfte sichtbar)'
+                    : locale === 'zh'
+                      ? '真实姓名（仅老师审核与点名可见）'
+                      : 'Real Name (visible only to teachers)'}
                 </label>
                 <input
                   type="text"
-                  value={rank}
-                  onChange={(e) => setRank(e.target.value)}
-                  placeholder={t.academy.auth.rankPlaceholder}
+                  required
+                  value={realName}
+                  onChange={(e) => setRealName(e.target.value)}
+                  placeholder={
+                    locale === 'de'
+                      ? 'Vor- und Nachname des Kindes'
+                      : locale === 'zh'
+                        ? '请填写报名时的真实姓名'
+                        : 'Student full name from enrollment'
+                  }
                   className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm focus:border-stone-900 focus:outline-none"
                 />
               </div>
@@ -360,6 +467,40 @@ function AcademyAuthView() {
             </div>
           )}
 
+          {mode === 'register' && (
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-stone-200 bg-stone-50 p-2.5 text-xs text-stone-700">
+              <input
+                type="checkbox"
+                checked={privacyAccepted}
+                onChange={(e) => setPrivacyAccepted(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-stone-900"
+              />
+              <span>
+                {locale === 'de'
+                  ? 'Ich habe die '
+                  : locale === 'zh'
+                    ? '我已阅读并同意 '
+                    : 'I agree to the '}
+                <button
+                  type="button"
+                  onClick={() => setShowPrivacyModal(true)}
+                  className="cursor-pointer font-bold text-emerald-800 underline"
+                >
+                  {locale === 'de'
+                    ? 'Datenschutzhinweise (DSGVO)'
+                    : locale === 'zh'
+                      ? '隐私条款（DSGVO）'
+                      : 'Privacy Policy (GDPR)'}
+                </button>
+                {locale === 'de'
+                  ? ' gelesen und bin damit einverstanden (bei Kindern unter 16 mit Zustimmung der Eltern / Kursanmeldung).'
+                  : locale === 'zh'
+                    ? '（16 岁以下学员由家长线下报名同意，注册后由老师审核激活账号）。'
+                    : ' (for children under 16, with parental course enrollment consent; accounts are activated by a teacher).'}
+              </span>
+            </label>
+          )}
+
           <button
             type="submit"
             disabled={submitting}
@@ -406,6 +547,88 @@ function AcademyAuthView() {
               {t.academy.auth.googleButton}
             </button>
           </>
+        )}
+
+        <div className="mt-5 border-t border-stone-100 pt-3 text-center text-[11px] text-stone-500">
+          <button
+            type="button"
+            onClick={() => setShowPrivacyModal(true)}
+            className="cursor-pointer font-semibold text-stone-600 hover:text-stone-900 hover:underline"
+          >
+            {locale === 'de'
+              ? 'Datenschutz & Impressum'
+              : locale === 'zh'
+                ? '隐私声明与法律信息 (Datenschutz / Impressum)'
+                : 'Privacy Policy & Legal Notice'}
+          </button>
+        </div>
+
+        {showPrivacyModal && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 p-4"
+            onClick={() => setShowPrivacyModal(false)}
+          >
+            <div
+              className="max-h-[85vh] w-full max-w-lg space-y-3 overflow-y-auto rounded-2xl border border-stone-200 bg-white p-6 text-xs leading-relaxed text-stone-700 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-stone-100 pb-2">
+                <h2 className="text-sm font-extrabold text-stone-900">
+                  {locale === 'de'
+                    ? 'Datenschutzhinweise (DSGVO) — Fun with Go Academy'
+                    : locale === 'zh'
+                      ? '隐私条款（DSGVO）— Fun with Go Academy'
+                      : 'Privacy Notice (GDPR) — Fun with Go Academy'}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowPrivacyModal(false)}
+                  className="cursor-pointer rounded px-2 py-0.5 text-stone-500 hover:bg-stone-100"
+                >
+                  ✕
+                </button>
+              </div>
+              <p>
+                {locale === 'de'
+                  ? 'Fun with Go Academy ist eine geschlossene Lernplattform für angemeldete Kursteilnehmerinnen und -teilnehmer. Konten werden erst nach Prüfung durch eine Lehrkraft freigeschaltet.'
+                  : locale === 'zh'
+                    ? 'Fun with Go Academy 是面向已报名学员的封闭教学平台，所有新注册账号需经老师核对线下报名信息后方可激活使用。'
+                    : 'Fun with Go Academy is a closed learning platform for enrolled students. Accounts are activated only after teacher verification.'}
+              </p>
+              <ul className="list-disc space-y-1.5 pl-4">
+                <li>
+                  {locale === 'de'
+                    ? 'Datensparsamkeit: Andere Schüler sehen nur deinen gewählten Benutzernamen (nicht deine E-Mail und nicht deinen echten Namen). Dein echter Name ist ausschließlich für deine Lehrkräfte sichtbar.'
+                    : locale === 'zh'
+                      ? '数据最小化：其他同学与棋谱中仅显示你设置的用户名/昵称，绝不公开邮箱；真实姓名仅限老师核对与点名使用。'
+                      : 'Data minimization: classmates and game records only display your chosen username (never your email or real name). Real names are visible only to teachers.'}
+                </li>
+                <li>
+                  {locale === 'de'
+                    ? 'Speicherort: Unterrichts- und Spielstände werden in EU-Rechenzentren (Firebase Firestore Europa & Google Cloud Run EU) gespeichert. Es werden keine Werbe-Tracker eingesetzt.'
+                    : locale === 'zh'
+                      ? '欧盟存储与零追踪：数据存储于欧洲区域（Firebase Firestore Europe 与 Cloud Run EU），不接入任何第三方广告或商业追踪器。'
+                      : 'EU hosting & zero ad trackers: data is hosted in European regions (Firebase Firestore Europe & Cloud Run EU) with zero advertising trackers.'}
+                </li>
+                <li>
+                  {locale === 'de'
+                    ? 'Rechte nach DSGVO: Eltern und Teilnehmende können jederzeit Auskunft, Berichtigung oder vollständige Löschung des Kontos über ihre Lehrkraft anfordern.'
+                    : locale === 'zh'
+                      ? '用户权利（DSGVO）：家长与学员可随时联系任课老师查询、更正或彻底删除账号与全部学习记录。'
+                      : 'GDPR rights: parents and students may request access, correction, or complete deletion of their account and records at any time via their teacher.'}
+                </li>
+              </ul>
+              <div className="flex justify-end pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPrivacyModal(false)}
+                  className="cursor-pointer rounded-lg bg-stone-900 px-4 py-1.5 text-xs font-bold text-white hover:bg-stone-800"
+                >
+                  {t.common.close}
+                </button>
+              </div>
+            </div>
+          </div>
         )}
 
         {mode === 'register' && (
@@ -549,7 +772,6 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
     try {
       await updateOwnProfile(profile.uid, {
         displayName: editName,
-        rank: editRank,
       });
       setEditingProfile(false);
       notify(t.academy.dashboard.profileUpdated);
@@ -659,10 +881,15 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
               </label>
               <input
                 type="text"
+                readOnly
+                disabled
                 value={editRank}
-                onChange={(e) => setEditRank(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                className="mt-1 w-full cursor-not-allowed rounded-lg border border-stone-200 bg-stone-100 px-3 py-2 text-sm text-stone-500"
               />
+              <p className="mt-1 text-[11px] text-stone-500">
+                {t.academy.dashboard.rankTeacherOnlyHint ??
+                  'Managed by your teacher.'}
+              </p>
             </div>
           </div>
           <div className="mt-4 flex justify-end">
@@ -699,11 +926,6 @@ function AcademyDashboard({ profile }: { profile: UserProfile }) {
                   ? t.academy.dashboard.myClassesHeading
                   : t.academy.dashboard.enrolledClassesHeading}
             </h2>
-            {isStaff && (
-              <p className="text-xs text-stone-500">
-                {t.academy.dashboard.enrollmentHint}
-              </p>
-            )}
           </div>
 
           {isStaff && (

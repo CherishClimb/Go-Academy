@@ -3,7 +3,6 @@ import {
   onSnapshot,
   runTransaction,
   serverTimestamp,
-  setDoc,
   updateDoc,
   type Timestamp,
   type Unsubscribe,
@@ -286,6 +285,8 @@ export async function publishClassroomBoard(params: {
   classId: string;
   actorUid: string;
   mode?: ClassroomMode;
+  /** Set true only when intentionally switching out of an active recap/play session. */
+  forceMode?: boolean;
   lectureId?: string | null;
   puzzleId?: string | null;
   puzzleIndex?: number;
@@ -302,37 +303,67 @@ export async function publishClassroomBoard(params: {
   preserveHandRaises?: readonly ClassroomHandRaise[];
   preserveLastStar?: ClassroomStarAnnouncement | null;
 }): Promise<void> {
-  await setDoc(liveClassroomRef(params.classId), {
-    mode: params.mode ?? 'lecture',
-    lectureId: params.lectureId ?? null,
-    puzzleId: params.puzzleId ?? null,
-    puzzleIndex: params.puzzleIndex ?? 0,
-    title: params.title.trim(),
-    objective: (params.objective ?? '').trim(),
-    sourceCategory: params.sourceCategory ?? null,
-    boardSize: params.boardSize,
-    toPlay: params.toPlay,
-    baseStones: params.baseStones.map((s) => ({
-      x: s.x,
-      y: s.y,
-      color: s.color,
-    })),
-    baseMoveNumbers: params.baseMoveNumbers
-      ? params.baseMoveNumbers.map((m) => ({ x: m.x, y: m.y, num: m.num }))
-      : [],
-    baseLastMove: params.baseLastMove ?? null,
-    cropBounds: params.cropBounds ?? null,
-    trialMoves: [],
-    markers: [],
-    moveNumberMode: params.preserveMoveNumberMode ?? 'none',
-    trialAllowedUid: null,
-    trialAllowedName: null,
-    handRaises: params.preserveHandRaises
-      ? [...params.preserveHandRaises]
-      : [],
-    lastStarAward: params.preserveLastStar ?? null,
-    updatedBy: params.actorUid,
-    updatedAt: serverTimestamp(),
+  const firestore = requireDb();
+  const ref = liveClassroomRef(params.classId);
+
+  // Atomic transaction: preserves concurrent student handRaises/stars (Codex P1-04) AND
+  // protects running recap/play sessions from being accidentally terminated by board clicks (Claude P0-4).
+  await runTransaction(firestore, async (tx) => {
+    const snap = await tx.get(ref);
+    const existing = snap.exists()
+      ? mapClassroomDoc(snap.data() as Record<string, unknown>)
+      : null;
+
+    const requestedMode = params.mode ?? 'lecture';
+    const keepRunningMode =
+      !params.forceMode &&
+      existing &&
+      (existing.mode === 'recap' || existing.mode === 'play') &&
+      requestedMode === 'lecture';
+    const nextMode: ClassroomMode = keepRunningMode
+      ? existing.mode
+      : requestedMode;
+
+    const nextHandRaises = existing
+      ? existing.handRaises
+      : params.preserveHandRaises
+        ? [...params.preserveHandRaises]
+        : [];
+    const nextLastStar = existing
+      ? existing.lastStarAward
+      : params.preserveLastStar ?? null;
+
+    tx.set(ref, {
+      mode: nextMode,
+      lectureId: params.lectureId ?? null,
+      puzzleId: params.puzzleId ?? null,
+      puzzleIndex: params.puzzleIndex ?? 0,
+      title: params.title.trim(),
+      objective: (params.objective ?? '').trim(),
+      sourceCategory: params.sourceCategory ?? null,
+      boardSize: params.boardSize,
+      toPlay: params.toPlay,
+      baseStones: params.baseStones.map((s) => ({
+        x: s.x,
+        y: s.y,
+        color: s.color,
+      })),
+      baseMoveNumbers: params.baseMoveNumbers
+        ? params.baseMoveNumbers.map((m) => ({ x: m.x, y: m.y, num: m.num }))
+        : [],
+      baseLastMove: params.baseLastMove ?? null,
+      cropBounds: params.cropBounds ?? null,
+      trialMoves: [],
+      markers: [],
+      moveNumberMode:
+        params.preserveMoveNumberMode ?? existing?.moveNumberMode ?? 'none',
+      trialAllowedUid: null,
+      trialAllowedName: null,
+      handRaises: nextHandRaises,
+      lastStarAward: nextLastStar,
+      updatedBy: params.actorUid,
+      updatedAt: serverTimestamp(),
+    });
   });
 }
 

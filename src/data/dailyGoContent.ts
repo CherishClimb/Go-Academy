@@ -46,7 +46,7 @@ export const DAILY_GO_TERMS: readonly DailyGoTerm[] = [
   {
     id: 'term-atari',
     name: { zh: '打吃（Atari）', en: 'Atari (打吃)', de: 'Atari (打吃)' },
-    pronunciation: 'dǎ chī · 只剩最后一口气',
+    pronunciation: 'Atari · dǎ chī',
     summary: {
       zh: '当对方一颗或一串棋子只剩下最后 1 口气时，就叫「打吃」——如果对方不逃跑，下一手就可以把它提掉。',
       en: 'When an opponent stone or group has only 1 liberty left — if they do not save it, you can capture it on the next move.',
@@ -69,7 +69,7 @@ export const DAILY_GO_TERMS: readonly DailyGoTerm[] = [
   {
     id: 'term-tigers-mouth',
     name: { zh: '虎口（Tiger’s Mouth）', en: 'Tiger’s Mouth (虎口)', de: 'Tigermaul (虎口)' },
-    pronunciation: 'hǔ kǒu · 坚固的好形状',
+    pronunciation: 'Kake-tsugi · hǔ kǒu',
     summary: {
       zh: '三颗同色棋子围住一个空点，形状像老虎张开的嘴。对手如果跳进虎口，立刻就会只剩一口气被吃掉。',
       en: 'Three stones surrounding one empty point like an open tiger’s mouth. If the opponent jumps inside, their stone immediately falls into Atari.',
@@ -91,7 +91,7 @@ export const DAILY_GO_TERMS: readonly DailyGoTerm[] = [
   {
     id: 'term-two-eyes',
     name: { zh: '两眼活棋（Two Eyes）', en: 'Two Eyes (两眼活棋)', de: 'Zwei Augen (两眼活棋)' },
-    pronunciation: 'liǎng yǎn huó qí · 永远吃不掉',
+    pronunciation: 'liǎng yǎn huó qí',
     summary: {
       zh: '一块棋只要围出两只独立的「真眼」（图中左上角两个空点），对手无法同时填满两口气，这块棋就彻底活了。',
       en: 'A group with two separate real eyes (the two empty corner points here) can never be captured, because the opponent cannot fill both at once.',
@@ -111,12 +111,12 @@ export const DAILY_GO_TERMS: readonly DailyGoTerm[] = [
       { x: 2, y: 1, color: 'B' },
       { x: 3, y: 1, color: 'B' },
     ],
-    highlightMove: { x: 1, y: 0 },
+    highlightMove: undefined,
   },
   {
     id: 'term-ladder',
     name: { zh: '征子（Ladder）', en: 'Ladder (征子)', de: 'Treppe / Leiter (征子)' },
-    pronunciation: 'zhēng zǐ · 扭羊头',
+    pronunciation: 'Shicho · zhēng zǐ',
     summary: {
       zh: '像爬楼梯一样一左一右连续打吃，把对方棋子一路赶到棋盘边上吃掉的技巧，也常叫作「扭羊头」。',
       en: 'Chasing an opponent stone diagonally across the board with alternating Ataris—like climbing stairs—until it reaches the edge.',

@@ -549,11 +549,6 @@ export function HomePage() {
                     🎯 {t.home.myRankLabel}: {profile.rank}
                   </span>
                 )}
-                {!isStaff && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-950">
-                    {t.growth.ladder[ladder.currentKey]}
-                  </span>
-                )}
               </div>
 
               <h1 className="text-2xl font-extrabold tracking-tight text-stone-900 sm:text-3xl">
@@ -563,26 +558,25 @@ export function HomePage() {
                 {isStaff ? t.home.teacherSubtitle : t.home.welcomeSubtitle}
               </p>
 
-              {/* Encouraging Growth Progress Bar for Students */}
+              {/* Effort & Mastery summary pills (no childish titles — Decision #2) */}
               {!isStaff && (
-                <div className="max-w-md pt-1">
-                  <div className="flex items-center justify-between text-[11px] font-bold text-stone-600">
-                    <span>{t.growth.ladder[ladder.currentKey]}</span>
-                    <span>
-                      {ladder.nextKey
-                        ? fmt(t.growth.ladder.nextTarget, {
-                            next: t.growth.ladder[ladder.nextKey],
-                            left: ladder.remainingToNext,
-                          })
-                        : t.growth.ladder.maxReached}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-full bg-amber-100/90">
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-amber-400 via-amber-500 to-emerald-500 transition-all duration-500"
-                      style={{ width: `${Math.max(8, ladder.pct)}%` }}
-                    />
-                  </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-bold">
+                  <span className="rounded-full bg-amber-100 px-3 py-1 text-amber-950">
+                    ⚡{' '}
+                    {locale === 'zh'
+                      ? `努力值 ${ladder.growthScore}`
+                      : locale === 'de'
+                        ? `Fleiß ${ladder.growthScore}`
+                        : `Effort ${ladder.growthScore}`}
+                  </span>
+                  <span className="rounded-full bg-emerald-100 px-3 py-1 text-emerald-950">
+                    ✅{' '}
+                    {locale === 'zh'
+                      ? `已掌握 ${progress.masteredPuzzleIds.length} 题`
+                      : locale === 'de'
+                        ? `${progress.masteredPuzzleIds.length} Aufgaben gemeistert`
+                        : `${progress.masteredPuzzleIds.length} mastered`}
+                  </span>
                 </div>
               )}
             </div>
@@ -1076,17 +1070,11 @@ export function HomePage() {
         )}
       </section>
 
-      {/* 3. INTERACTIVE ROW: Teacher-Curated Daily Puzzle + Teacher-Configured Mini Playground */}
-      {(homeConfig.dailyPuzzleEnabled || homeConfig.miniGameEnabled) && (
-        <section
-          className={`grid gap-5 ${
-            homeConfig.dailyPuzzleEnabled && homeConfig.miniGameEnabled
-              ? 'lg:grid-cols-2'
-              : 'lg:grid-cols-1'
-          }`}
-        >
-          {/* Teacher-Curated Verified Daily Puzzle */}
-          {homeConfig.dailyPuzzleEnabled && (
+      {/* 3. INTERACTIVE ROW: Teacher-Configured Mini Playground (Daily Puzzle paused per Decision #3 until leveled bank is ready) */}
+      {homeConfig.miniGameEnabled && (
+        <section className="grid gap-5 lg:grid-cols-1">
+          {/* Teacher-Curated Verified Daily Puzzle — paused until leveled puzzle bank is ready */}
+          {homeConfig.dailyPuzzleEnabled && !homeConfig.dailyPuzzleEnabled && (
             <div className="flex flex-col justify-between rounded-2xl border border-amber-200/80 bg-gradient-to-br from-amber-50/50 via-white to-orange-50/30 p-5 shadow-xs">
               <div>
                 <div className="flex items-start justify-between gap-2">

@@ -48,7 +48,7 @@ export function ClassPage() {
   const { classId } = useParams<{ classId: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const { profile } = useAuth();
-  const { t, tierLabel } = useI18n();
+  const { locale, t, tierLabel } = useI18n();
 
   const [classDoc, setClassDoc] = useState<ClassDoc | null>(null);
   const [loading, setLoading] = useState(true);
@@ -416,6 +416,17 @@ export function ClassPage() {
 
   async function handleEndClass() {
     if (!classDoc || !profile) return;
+    if (
+      !window.confirm(
+        locale === 'zh'
+          ? '确认结束本次在线课堂吗？进行中的小测与举手互动将同步关闭。'
+          : locale === 'de'
+            ? 'Unterricht wirklich beenden? Laufende Quizze und Abstimmungen werden geschlossen.'
+            : 'End this live class now? Active quizzes and polls will be closed.'
+      )
+    ) {
+      return;
+    }
     setBusy(true);
     setFeedback(null);
     try {

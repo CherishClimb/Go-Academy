@@ -47,15 +47,31 @@ function requireDb() {
   return db;
 }
 
+function shortHashHex(input: string): string {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0').slice(0, 6);
+}
+
 /**
  * Deterministic Firestore document ID for an original game filename.
- * Strips directory path & trailing .sgf, lowercases, and replaces forbidden '/' '#' '?' characters.
+ * Preserves legacy base-stem lookup when called without `sgfContent`; when `sgfContent`
+ * is provided during import, appends a 6-char content hash if the stem includes a path or
+ * collides with different content so distinct SGFs never silently overwrite each other (Codex P0-04).
  */
-export function toOriginalGameKey(rawName: string): string {
-  const base = rawName.replace(/^.*[/\\]/, '').trim().toLowerCase();
+export function toOriginalGameKey(rawName: string, sgfContent?: string): string {
+  const normalized = rawName.trim();
+  const base = normalized.replace(/^.*[/\\]/, '').trim().toLowerCase();
   const stem = base.endsWith('.sgf') ? base.slice(0, -4) : base;
-  const clean = stem.replace(/[/#?\\]+/g, '_').trim();
-  return clean || 'unknown_game';
+  const clean = stem.replace(/[/#?\\]+/g, '_').trim() || 'unknown_game';
+  if (sgfContent) {
+    const contentSig = shortHashHex(`${normalized.toLowerCase()}|${sgfContent.trim()}`);
+    return `${clean}_${contentSig}`;
+  }
+  return clean;
 }
 
 /**
@@ -359,12 +375,14 @@ export async function saveOriginalGamesBatch(
   const firestore = requireDb();
 
   let saved = 0;
-  const CHUNK_SIZE = 200;
+  const CHUNK_SIZE = 100;
   for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
     const chunk = entries.slice(i, i + CHUNK_SIZE);
     const batch = writeBatch(firestore);
+    const committedCacheEntries: Array<[string, OriginalGameDoc]> = [];
     for (const entry of chunk) {
-      const key = entry.gameKey || toOriginalGameKey(entry.fileName);
+      const key =
+        entry.gameKey || toOriginalGameKey(entry.fileName, entry.sgf);
       const category = normalizeCategory(entry.category);
       const payload: Record<string, unknown> = {
         gameKey: key,
@@ -384,16 +402,23 @@ export async function saveOriginalGamesBatch(
       if (entry.tags && entry.tags.length > 0) payload.tags = entry.tags;
 
       batch.set(doc(firestore, 'originalGames', key), payload, { merge: true });
-      memoryCache.set(key, {
-        ...entry,
-        gameKey: key,
-        category,
-        updatedBy: actorUid,
-        updatedAt: null,
-      });
+      committedCacheEntries.push([
+        key,
+        {
+          ...entry,
+          gameKey: key,
+          category,
+          updatedBy: actorUid,
+          updatedAt: null,
+        },
+      ]);
       saved += 1;
     }
     await batch.commit();
+    // Only populate in-memory cache AFTER Firestore commit succeeds (Codex P1-14)
+    for (const [k, v] of committedCacheEntries) {
+      memoryCache.set(k, v);
+    }
   }
   return saved;
 }

@@ -161,13 +161,11 @@ export function App() {
                     <Route path="/academy/class/:classId" element={<ClassPage />} />
                     <Route path="/academy/class/:classId/warmup" element={<WarmupPage />} />
                     <Route path="/academy/class/:classId/practice" element={<StudentWorkbookPage />} />
-                    <Route path="/academy/class/:classId/review" element={<ClassReviewPage />} />
                     <Route path="/academy/class/:classId/game/:gameId" element={<GameRoomPage />} />
                     <Route path="/academy/class/:classId/live-pick" element={<LivePickPage />} />
                     <Route path="/class/:classId" element={<ClassPage />} />
                     <Route path="/class/:classId/warmup" element={<WarmupPage />} />
                     <Route path="/class/:classId/practice" element={<StudentWorkbookPage />} />
-                    <Route path="/class/:classId/review" element={<ClassReviewPage />} />
                     <Route path="/class/:classId/game/:gameId" element={<GameRoomPage />} />
                     <Route path="/class/:classId/live-pick" element={<LivePickPage />} />
                     <Route path="/academy/*" element={<Navigate to="/academy" replace />} />
@@ -175,6 +173,8 @@ export function App() {
 
                   {/* Gated routes: active teachers & admins only */}
                   <Route element={<ProtectedRoute allowedRoles={['teacher', 'admin']} />}>
+                    <Route path="/academy/class/:classId/review" element={<ClassReviewPage />} />
+                    <Route path="/class/:classId/review" element={<ClassReviewPage />} />
                     <Route path="/curriculum" element={<CurriculumPage />} />
                     <Route path="/author" element={<AuthorPage />} />
                     <Route path="/sgf-library" element={<StudentSgfLibraryPage />} />

@@ -92,7 +92,7 @@ export function StudentGrowthCard({
   gamesWon?: number;
   lessonsCount?: number;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [progress, setProgress] = useState<AcademyProgressDoc>(emptyProgress);
 
   useEffect(() => {
@@ -107,16 +107,25 @@ export function StudentGrowthCard({
     (b) => (progress.badgeCounts[b] ?? 0) > 0
   );
 
-  const ladder = useMemo(
+  const effortScore = useMemo(
     () =>
-      computeGrowthLadder({
-        stars: progress.classroomStars,
-        gamesPlayed,
-        recaps: progress.stats.recapsCompleted,
-        points: progress.totalPoints,
-      }),
-    [progress.classroomStars, gamesPlayed, progress.stats.recapsCompleted, progress.totalPoints]
+      progress.totalPoints +
+      progress.classroomStars * 5 +
+      gamesPlayed * 12 +
+      progress.stats.recapsCompleted * 10,
+    [
+      progress.totalPoints,
+      progress.classroomStars,
+      gamesPlayed,
+      progress.stats.recapsCompleted,
+    ]
   );
+
+  const masteredCount = progress.masteredPuzzleIds.length;
+  const vaultMistakesCount = progress.vaultPuzzleIds.length;
+  const masteryDenom = masteredCount + vaultMistakesCount;
+  const masteryPct =
+    masteryDenom > 0 ? Math.round((masteredCount / masteryDenom) * 100) : 0;
 
   return (
     <section className="rounded-2xl border border-amber-200/80 bg-gradient-to-br from-amber-50/70 via-white to-emerald-50/40 p-6 shadow-xs">
@@ -131,34 +140,76 @@ export function StudentGrowthCard({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-extrabold text-amber-950">
-            {t.growth.ladder[ladder.currentKey]}
+            ⚡{' '}
+            {locale === 'zh'
+              ? `努力值 ${effortScore}`
+              : locale === 'de'
+                ? `Fleiß ${effortScore}`
+                : `Effort ${effortScore}`}
           </span>
-          <span className="rounded-full bg-stone-900 px-3 py-1 text-xs font-extrabold text-white">
-            ✨ {ladder.growthScore} {t.growth.pointsUnit}
+          <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-950">
+            ✅{' '}
+            {locale === 'zh'
+              ? `掌握度 ${masteryPct}%`
+              : locale === 'de'
+                ? `Beherrschung ${masteryPct}%`
+                : `Mastery ${masteryPct}%`}
           </span>
         </div>
       </div>
 
-      {/* Encouraging Growth Ladder Bar */}
-      <div className="mt-4 rounded-xl border border-amber-200/70 bg-white/80 px-4 py-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
-          <span className="text-amber-950">
-            {t.growth.ladder[ladder.currentKey]}
-          </span>
-          <span className="text-stone-600">
-            {ladder.nextKey
-              ? fmt(t.growth.ladder.nextTarget, {
-                  next: t.growth.ladder[ladder.nextKey],
-                  left: ladder.remainingToNext,
-                })
-              : t.growth.ladder.maxReached}
-          </span>
+      {/* Two Honest Tracks: Effort + Mastery (No childish titles — Decision #2) */}
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+        <div className="rounded-xl border border-amber-200/70 bg-white/90 px-4 py-3">
+          <div className="flex items-center justify-between text-xs font-bold text-amber-950">
+            <span>
+              ⚡{' '}
+              {locale === 'zh'
+                ? '努力值（课堂星星 · 对局 · 复盘）'
+                : locale === 'de'
+                  ? 'Fleiß (Sterne · Partien · Rückblicke)'
+                  : 'Effort (Stars · Games · Recaps)'}
+            </span>
+            <span className="font-mono">{effortScore}</span>
+          </div>
+          <p className="mt-1 text-[11px] text-stone-500">
+            ⭐ {progress.classroomStars} · ⚔️ {gamesPlayed} · 🏆{' '}
+            {progress.stats.recapsCompleted}
+          </p>
         </div>
-        <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-amber-100">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-amber-400 via-amber-500 to-emerald-500 transition-all duration-500"
-            style={{ width: `${Math.max(8, ladder.pct)}%` }}
-          />
+
+        <div className="rounded-xl border border-emerald-200/70 bg-white/90 px-4 py-3">
+          <div className="flex items-center justify-between text-xs font-bold text-emerald-950">
+            <span>
+              ✅{' '}
+              {locale === 'zh'
+                ? '知识点掌握度'
+                : locale === 'de'
+                  ? 'Beherrschung der Aufgaben'
+                  : 'Concept Mastery'}
+            </span>
+            <span className="font-mono">
+              {masteryDenom > 0
+                ? `${masteredCount}/${masteryDenom} (${masteryPct}%)`
+                : '—'}
+            </span>
+          </div>
+          <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-emerald-100">
+            <div
+              className="h-full rounded-full bg-emerald-500 transition-all duration-500"
+              style={{ width: `${masteryDenom > 0 ? Math.max(6, masteryPct) : 0}%` }}
+            />
+          </div>
+          {vaultMistakesCount > 0 && (
+            <p className="mt-1 text-[11px] text-rose-700">
+              🔁{' '}
+              {locale === 'zh'
+                ? `${vaultMistakesCount} 道课堂错题待复习`
+                : locale === 'de'
+                  ? `${vaultMistakesCount} Fehler zum Wiederholen`
+                  : `${vaultMistakesCount} class mistakes to review`}
+            </p>
+          )}
         </div>
       </div>
 

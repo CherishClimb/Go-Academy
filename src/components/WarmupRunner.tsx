@@ -5,6 +5,7 @@ import {
   type BoardPoint,
 } from './AuthorGoBoard';
 import { fmt, useI18n } from '../context/LanguageContext';
+import { formatStudentObjective } from '../lib/localizePuzzleText';
 import { replayVariationToStep } from '../lib/authorPlayback';
 import type { GameMove } from '../lib/goEngine';
 import {
@@ -96,39 +97,88 @@ export function WarmupRunner({
   displayName,
   onComplete,
 }: WarmupRunnerProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const storageKey = useMemo(() => {
+    const sig = puzzles
+      .slice(0, 6)
+      .map((p) => p.id)
+      .join(',');
+    return `fwga_warmup_${studentUid}_${durationSec}_${puzzles.length}_${sig}`;
+  }, [studentUid, durationSec, puzzles]);
+
+  const savedSession = useMemo(() => {
+    try {
+      const raw = sessionStorage.getItem(storageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        currentIdx: number;
+        deadlineMs: number;
+        solvedCount: number;
+        attemptedCount: number;
+        cleanFirstTryCount: number;
+        streak: number;
+        streakBest: number;
+        lives: number;
+        missedIds: string[];
+        countedIndices: number[];
+        startedAtMs: number;
+      };
+      if (
+        !parsed ||
+        typeof parsed.deadlineMs !== 'number' ||
+        parsed.deadlineMs <= Date.now() ||
+        parsed.currentIdx >= puzzles.length
+      ) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }, [storageKey, puzzles.length]);
+
   const [phase, setPhase] = useState<'ready' | 'playing' | 'finished'>(
-    autoStart ? 'playing' : 'ready'
+    savedSession || autoStart ? 'playing' : 'ready'
   );
-  const [currentIdx, setCurrentIdx] = useState(0);
-  const [timeLeft, setTimeLeft] = useState<number>(durationSec);
-  const [lives, setLives] = useState<number>(INITIAL_LIVES);
+  const [currentIdx, setCurrentIdx] = useState(savedSession?.currentIdx ?? 0);
+  const [timeLeft, setTimeLeft] = useState<number>(() =>
+    savedSession
+      ? Math.max(1, Math.ceil((savedSession.deadlineMs - Date.now()) / 1000))
+      : durationSec
+  );
+  const [lives, setLives] = useState<number>(savedSession?.lives ?? INITIAL_LIVES);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [zoomLocal, setZoomLocal] = useState(true);
 
   // Per-puzzle move playback state
   const [playedMoves, setPlayedMoves] = useState<GameMove[]>([]);
   const [branchCursor, setBranchCursor] = useState<WarmupMoveNode[]>(
-    () => puzzles[0]?.moves ?? []
+    () => puzzles[savedSession?.currentIdx ?? 0]?.moves ?? []
   );
   const [puzzleState, setPuzzleState] = useState<PuzzlePlayState>('playing');
   const [notice, setNotice] = useState<string | null>(null);
   const [hadMistakeOnCurrent, setHadMistakeOnCurrent] = useState(false);
 
   // Running session stats (tracked via refs + state so timer callbacks never read stale values)
-  const [solvedCount, setSolvedCount] = useState(0);
-  const [attemptedCount, setAttemptedCount] = useState(0);
-  const [cleanFirstTryCount, setCleanFirstTryCount] = useState(0);
-  const [streak, setStreak] = useState(0);
-  const [streakBest, setStreakBest] = useState(0);
+  const [solvedCount, setSolvedCount] = useState(savedSession?.solvedCount ?? 0);
+  const [attemptedCount, setAttemptedCount] = useState(savedSession?.attemptedCount ?? 0);
+  const [cleanFirstTryCount, setCleanFirstTryCount] = useState(
+    savedSession?.cleanFirstTryCount ?? 0
+  );
+  const [streak, setStreak] = useState(savedSession?.streak ?? 0);
+  const [streakBest, setStreakBest] = useState(savedSession?.streakBest ?? 0);
 
   const statsRef = useRef({
-    solvedCount: 0,
-    attemptedCount: 0,
-    cleanFirstTryCount: 0,
-    streakBest: 0,
-    missedIds: new Set<string>(),
-    startedAtMs: autoStart ? Date.now() : 0,
+    solvedCount: savedSession?.solvedCount ?? 0,
+    attemptedCount: savedSession?.attemptedCount ?? 0,
+    cleanFirstTryCount: savedSession?.cleanFirstTryCount ?? 0,
+    streakBest: savedSession?.streakBest ?? 0,
+    missedIds: new Set<string>(savedSession?.missedIds ?? []),
+    countedIndices: new Set<number>(savedSession?.countedIndices ?? []),
+    startedAtMs: savedSession?.startedAtMs ?? (autoStart ? Date.now() : 0),
+    deadlineMs:
+      savedSession?.deadlineMs ??
+      (autoStart ? Date.now() + durationSec * 1000 : 0),
     finished: false,
   });
   const timerIdsRef = useRef<number[]>([]);
@@ -147,6 +197,11 @@ export function WarmupRunner({
       if (statsRef.current.finished) return;
       statsRef.current.finished = true;
       clearScheduled();
+      try {
+        sessionStorage.removeItem(storageKey);
+      } catch {
+        // ignore storage errors
+      }
       setPhase('finished');
       if (soundEnabled) playFanfare();
 
@@ -189,21 +244,50 @@ export function WarmupRunner({
     ]
   );
 
-  // Countdown clock
+  // Persist partial recap progress so a page refresh resumes at the same puzzle & remaining deadline
+  useEffect(() => {
+    if (phase !== 'playing' || statsRef.current.finished) return;
+    try {
+      sessionStorage.setItem(
+        storageKey,
+        JSON.stringify({
+          currentIdx,
+          deadlineMs: statsRef.current.deadlineMs,
+          solvedCount: statsRef.current.solvedCount,
+          attemptedCount: statsRef.current.attemptedCount,
+          cleanFirstTryCount: statsRef.current.cleanFirstTryCount,
+          streak,
+          streakBest: statsRef.current.streakBest,
+          lives,
+          missedIds: Array.from(statsRef.current.missedIds),
+          countedIndices: Array.from(statsRef.current.countedIndices),
+          startedAtMs: statsRef.current.startedAtMs,
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [phase, storageKey, currentIdx, solvedCount, attemptedCount, streak, lives]);
+
+  // Countdown clock anchored to wall-clock deadline (immune to background tab throttling)
   useEffect(() => {
     if (phase !== 'playing') return;
+    if (!statsRef.current.deadlineMs) {
+      statsRef.current.deadlineMs = Date.now() + durationSec * 1000;
+    }
     const interval = window.setInterval(() => {
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(interval);
-          finishSession('time');
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+      const rem = Math.max(
+        0,
+        Math.ceil((statsRef.current.deadlineMs - Date.now()) / 1000)
+      );
+      setTimeLeft(rem);
+      if (rem <= 0) {
+        window.clearInterval(interval);
+        finishSession('time');
+      }
+    }, 500);
     return () => window.clearInterval(interval);
-  }, [phase, finishSession]);
+  }, [phase, durationSec, finishSession]);
 
   const loadPuzzleAt = useCallback(
     (idx: number) => {
@@ -224,13 +308,16 @@ export function WarmupRunner({
   );
 
   function handleBegin() {
+    const now = Date.now();
     statsRef.current = {
       solvedCount: 0,
       attemptedCount: 0,
       cleanFirstTryCount: 0,
       streakBest: 0,
       missedIds: new Set<string>(),
-      startedAtMs: Date.now(),
+      countedIndices: new Set<number>(),
+      startedAtMs: now,
+      deadlineMs: now + durationSec * 1000,
       finished: false,
     };
     setSolvedCount(0);
@@ -244,12 +331,14 @@ export function WarmupRunner({
     loadPuzzleAt(0);
   }
 
+  // Count strictly ONE attempt per puzzle (never per move on multi-move puzzles! — Claude P0-1)
   const recordAttemptOnce = useCallback(() => {
-    if (!hadMistakeOnCurrent && puzzleState === 'playing') {
-      statsRef.current.attemptedCount += 1;
+    if (!statsRef.current.countedIndices.has(currentIdx)) {
+      statsRef.current.countedIndices.add(currentIdx);
+      statsRef.current.attemptedCount = statsRef.current.countedIndices.size;
       setAttemptedCount(statsRef.current.attemptedCount);
     }
-  }, [hadMistakeOnCurrent, puzzleState]);
+  }, [currentIdx]);
 
   const markSolved = useCallback(
     (puzzleId: string, usedMistake: boolean) => {
@@ -617,7 +706,7 @@ export function WarmupRunner({
             </span>
             {currentPuzzle.objective && (
               <span className="text-xs text-stone-500">
-                · {currentPuzzle.objective}
+                · {formatStudentObjective(currentPuzzle.objective, locale)}
               </span>
             )}
           </div>

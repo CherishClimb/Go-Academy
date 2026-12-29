@@ -504,6 +504,7 @@ export function GameRoomPage() {
           handicap: game.handicap,
           moves: game.moves,
           maxVisits: 40,
+          forEndGameJudgment: true,
         });
         const unfinishedCheck = detectUnfinishedGame({
           boardSize: game.boardSize,

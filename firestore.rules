@@ -55,6 +55,9 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly([
           'email',
           'displayName',
+          'realName',
+          'privacyAcceptedAt',
+          'privacyVersion',
           'role',
           'status',
           'rank',
@@ -68,9 +71,9 @@ service cloud.firestore {
       );
 
       // Update permissions:
-      // 1) Self: can only edit displayName, rank, updatedAt (NEVER role or status).
-      // 2) Teacher: can only flip a student's status ('pending' <-> 'active') or rank (NEVER role).
-      // 3) Admin: can manage role ('student' | 'teacher' | 'admin') and status.
+      // 1) Self: can only edit displayName (public username) and updatedAt (NEVER rank, role, status, or realName).
+      // 2) Teacher: can flip a student's status ('pending' <-> 'active'), rank, or realName (NEVER role).
+      // 3) Admin: can manage role ('student' | 'teacher' | 'admin'), status, rank, realName.
       allow update: if (
         isSignedIn()
         && request.auth.uid == uid
@@ -78,7 +81,6 @@ service cloud.firestore {
         && request.resource.data.status == resource.data.status
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'displayName',
-          'rank',
           'updatedAt'
         ])
       ) || (
@@ -89,6 +91,7 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'status',
           'rank',
+          'realName',
           'updatedAt'
         ])
       ) || (
@@ -302,7 +305,8 @@ service cloud.firestore {
       return data.keys().hasOnly(['id', 'classId', 'boardSize', 'ruleset', 'handicap', 'komi',
           'timeControl', 'clock', 'scoring', 'status', 'sessionType', 'scheduledTime', 'pairedByTeacher',
           'blackUid', 'blackName', 'whiteUid', 'whiteName', 'toPlay', 'moves',
-          'consecutivePasses', 'endRequestedBy', 'result', 'sgf', 'reviewRequested', 'reviewedAt',
+          'consecutivePasses', 'endRequestedBy', 'endRequestUnfinished', 'endedEarlyUnfinished',
+          'judgedSummary', 'result', 'sgf', 'reviewRequested', 'reviewedAt',
           'version', 'createdAt', 'updatedAt', 'finishedAt'])
         && data.id == gameId && data.classId is string
         && data.boardSize in [9, 13, 19] && validHandicap(data.boardSize, data.handicap)
@@ -318,6 +322,9 @@ service cloud.firestore {
         && data.toPlay in ['B', 'W'] && data.moves is list && data.moves.size() <= 1500
         && data.consecutivePasses is int && data.consecutivePasses >= 0 && data.consecutivePasses <= 2
         && (!('endRequestedBy' in data) || data.endRequestedBy == null || data.endRequestedBy in ['B', 'W'])
+        && (!('endRequestUnfinished' in data) || data.endRequestUnfinished == null || data.endRequestUnfinished is bool)
+        && (!('endedEarlyUnfinished' in data) || data.endedEarlyUnfinished == null || data.endedEarlyUnfinished is bool)
+        && (!('judgedSummary' in data) || data.judgedSummary == null || data.judgedSummary is map)
         && (data.result == null || data.result is string)
         && (data.sgf == null || (data.sgf is string && data.sgf.size() <= 750000))
         && data.reviewRequested is bool
@@ -378,7 +385,7 @@ service cloud.firestore {
           || (after.consecutivePasses < 2 && after.status == 'active'
             && after.result == null && after.sgf == null && after.finishedAt == null))
         && after.diff(before).affectedKeys().hasOnly(['moves', 'toPlay', 'consecutivePasses',
-          'endRequestedBy', 'status', 'clock', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
+          'endRequestedBy', 'endRequestUnfinished', 'status', 'clock', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
     }
 
     function endGameMutual(before, after) {
@@ -386,18 +393,19 @@ service cloud.firestore {
         && gameParticipant(before)
         && (
           (after.status == before.status
-            && after.diff(before).affectedKeys().hasOnly(['endRequestedBy', 'version', 'updatedAt'])
+            && after.diff(before).affectedKeys().hasOnly(['endRequestedBy', 'endRequestUnfinished', 'version', 'updatedAt'])
             && (after.get('endRequestedBy', null) == null
               || after.get('endRequestedBy', null) == (request.auth.uid == before.blackUid ? 'B' : 'W')))
           || (after.status == 'finished'
             && before.get('endRequestedBy', null) in ['B', 'W']
             && request.auth.uid == (before.get('endRequestedBy', null) == 'B' ? before.whiteUid : before.blackUid)
             && after.get('endRequestedBy', null) == null
-            && after.result == 'Pending'
+            && after.result is string && after.result.size() > 0
             && after.reviewRequested == true
             && after.sgf is string && after.finishedAt == request.time
             && after.diff(before).affectedKeys().hasOnly([
-              'status', 'endRequestedBy', 'scoring', 'clock', 'result', 'sgf',
+              'status', 'endRequestedBy', 'endRequestUnfinished', 'endedEarlyUnfinished',
+              'judgedSummary', 'scoring', 'clock', 'result', 'sgf',
               'reviewRequested', 'finishedAt', 'version', 'updatedAt'
             ]))
         );
@@ -407,7 +415,7 @@ service cloud.firestore {
       return before.status in ['active', 'scoring'] && after.status == 'finished' && gameParticipant(before)
         && after.result == (request.auth.uid == before.blackUid ? 'W+R' : 'B+R')
         && after.sgf is string && after.finishedAt == request.time
-        && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'clock', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
+        && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'endRequestUnfinished', 'clock', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
     }
 
     function scoringPhaseUpdate(before, after) {
@@ -425,15 +433,15 @@ service cloud.firestore {
 
     function teacherAdjudicateGame(before, after) {
       return (before.status in ['active', 'scoring']
-          || (before.status == 'finished' && before.result == 'Pending'))
+          || (before.status == 'finished' && (before.result == 'Pending' || before.get('endedEarlyUnfinished', false) == true)))
         && phase3Teacher(before.classId)
         && (
           (after.status == 'scoring' && after.scoring is map
-            && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'scoring', 'clock', 'version', 'updatedAt']))
+            && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'endRequestUnfinished', 'scoring', 'clock', 'version', 'updatedAt']))
           || (after.status == 'finished' && after.result is string && after.result.size() > 0
             && after.sgf is string
             && (after.finishedAt == request.time || (before.status == 'finished' && after.finishedAt == before.finishedAt))
-            && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'scoring', 'result', 'sgf', 'clock', 'reviewRequested', 'finishedAt', 'version', 'updatedAt']))
+            && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'endRequestUnfinished', 'scoring', 'result', 'sgf', 'clock', 'reviewRequested', 'finishedAt', 'version', 'updatedAt']))
         );
     }
 
@@ -541,14 +549,14 @@ service cloud.firestore {
       allow create: if isTeacherOrAdmin()
         && request.resource.data.title is string
         && request.resource.data.title.size() > 0
-        && request.resource.data.level in ['beginner', '15k-9k', '8k-4k', '3k-1k', '1d-3d']
+        && request.resource.data.level in ['beginner', '15k-9k', '8k-4k', '3k-1k', '1d-3d', '4d+']
         && request.resource.data.puzzleIds is list
         && request.resource.data.published is bool
         && (request.resource.data.get('isTemplate', false) == false || isAdmin());
       allow update: if isTeacherOrAdmin()
         && request.resource.data.title is string
         && request.resource.data.title.size() > 0
-        && request.resource.data.level in ['beginner', '15k-9k', '8k-4k', '3k-1k', '1d-3d']
+        && request.resource.data.level in ['beginner', '15k-9k', '8k-4k', '3k-1k', '1d-3d', '4d+']
         && request.resource.data.puzzleIds is list
         && request.resource.data.published is bool
         && (resource.data.get('isTemplate', false) == false || isAdmin())
@@ -560,11 +568,10 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // originalGames/{gameKey} (1 compact SGF doc per source game, auto-loaded in Author & Lectures)
+    // originalGames/{gameKey} (Staff-only SGF Library; students only see games teachers display in class)
     // ---------------------------------------------------------
     match /originalGames/{gameKey} {
-      allow get: if isActive();
-      allow list: if isTeacherOrAdmin();
+      allow read: if isTeacherOrAdmin();
       allow create, update: if isTeacherOrAdmin()
         && request.resource.data.fileName is string
         && request.resource.data.fileName.size() > 0

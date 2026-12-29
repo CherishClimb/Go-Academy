@@ -9,8 +9,8 @@ import {
 export interface CpuScoreResponse {
   deadStones: string[];
   ownership: number[][];
-  scoreLead: number;
-  blackWinrate: number;
+  scoreLead?: number;
+  blackWinrate?: number;
   visits: number;
   elapsedMs: number;
   model?: string;
@@ -47,6 +47,7 @@ export async function requestCpuScore(params: {
   handicap?: number;
   moves?: readonly GameMove[];
   maxVisits?: number;
+  forEndGameJudgment?: boolean;
   timeoutMs?: number;
 }): Promise<CpuScoreResponse | null> {
   const baseUrl = getScoreApiBaseUrl();
@@ -83,6 +84,7 @@ export async function requestCpuScore(params: {
         handicap: params.handicap ?? 0,
         moves: serializedMoves,
         maxVisits: params.maxVisits ?? 24,
+        ...(params.forEndGameJudgment ? { forEndGameJudgment: true } : {}),
       }),
     });
 
@@ -97,11 +99,20 @@ export async function requestCpuScore(params: {
       return null;
     }
 
+    const scoreLead =
+      typeof data.scoreLead === 'number' && Number.isFinite(data.scoreLead)
+        ? data.scoreLead
+        : undefined;
+    const blackWinrate =
+      typeof data.blackWinrate === 'number' && Number.isFinite(data.blackWinrate)
+        ? data.blackWinrate
+        : undefined;
+
     return {
       deadStones: data.deadStones.filter((k): k is string => typeof k === 'string'),
       ownership: data.ownership,
-      scoreLead: typeof data.scoreLead === 'number' ? data.scoreLead : 0,
-      blackWinrate: typeof data.blackWinrate === 'number' ? data.blackWinrate : 0.5,
+      ...(scoreLead !== undefined ? { scoreLead } : {}),
+      ...(blackWinrate !== undefined ? { blackWinrate } : {}),
       visits: typeof data.visits === 'number' ? data.visits : 24,
       elapsedMs: typeof data.elapsedMs === 'number' ? data.elapsedMs : 0,
       model: data.model,
@@ -127,6 +138,7 @@ export async function estimateBoardWithCpuFallback(params: {
   handicap?: number;
   moves?: readonly GameMove[];
   maxVisits?: number;
+  forEndGameJudgment?: boolean;
   timeoutMs?: number;
 }): Promise<PrecisionEstimateResult> {
   const cpu = await requestCpuScore(params);
@@ -137,8 +149,8 @@ export async function estimateBoardWithCpuFallback(params: {
         ownership: cpu.ownership,
         suggestedDeadStones: cpu.deadStones,
         iterations: cpu.visits,
-        scoreLead: cpu.scoreLead,
-        blackWinrate: cpu.blackWinrate,
+        ...(cpu.scoreLead !== undefined ? { scoreLead: cpu.scoreLead } : {}),
+        ...(cpu.blackWinrate !== undefined ? { blackWinrate: cpu.blackWinrate } : {}),
       },
     };
   }

@@ -15,6 +15,7 @@ import { VariationTreeGraph } from './VariationTreeGraph';
 import { WarmupLeaderboard } from './WarmupLeaderboard';
 import { WarmupRunner } from './WarmupRunner';
 import { fmt, useI18n } from '../context/LanguageContext';
+import { formatStudentObjective } from '../lib/localizePuzzleText';
 import { replayVariationToStep } from '../lib/authorPlayback';
 import {
   defaultKomiFor,
@@ -360,7 +361,7 @@ export function LiveClassroomStage({
   onClearIncomingLectureId,
   onLecturesChanged,
 }: LiveClassroomStageProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const ls = t.classPage.liveStage;
 
   // Real-time Firestore state
@@ -2431,7 +2432,7 @@ export function LiveClassroomStage({
                 </div>
                 {classroom.objective && (
                   <p className="mt-1 text-xs text-stone-500">
-                    {classroom.objective}
+                    {formatStudentObjective(classroom.objective, locale)}
                   </p>
                 )}
               </div>

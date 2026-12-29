@@ -298,4 +298,30 @@ test('judgePositionFromEstimate prefers cloud rule-aware scoreLead and snaps to 
   assert.equal(intDraw.winner, 'Draw');
   assert.equal(intDraw.margin, 0);
   assert.equal(intDraw.resultText, 'Draw');
+
+  // Regression guard (Codex P0-03): absent scoreLead must NOT be fabricated as 0 -> B+0.5!
+  const allBlackBoard = boardFromStrings([
+    '.........',
+    '....B....',
+    '.........',
+    '.........',
+    '.........',
+    '.........',
+    '.........',
+    '.........',
+    '.........',
+  ]);
+  const allBlackOwn = Array.from({ length: 9 }, () => Array.from({ length: 9 }, () => 1.0));
+  const noScalar = judgePositionFromEstimate({
+    board: allBlackBoard,
+    toPlay: 'W',
+    ruleset: 'chinese',
+    komi: 7.5,
+    capturedByBlack: 0,
+    capturedByWhite: 0,
+    estimate: { ownership: allBlackOwn, suggestedDeadStones: [], iterations: 24 },
+  });
+  assert.equal(noScalar.winner, 'B');
+  assert.equal(noScalar.margin, 73.5);
+  assert.equal(noScalar.resultText, 'B+73.5');
 });

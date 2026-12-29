@@ -593,7 +593,22 @@ export function submitGameMove(
         'Game move limit is 1500; resign or export for teacher review.'
       );
     }
-    const position = replayMoves(game.boardSize, game.moves, game.handicap);
+    const rawPosition = replayMoves(game.boardSize, game.moves, game.handicap, {
+      allowResumeAfterPasses: true,
+    });
+    // After resuming from scoring (following 2 passes), game.consecutivePasses is reset to 0 while history keeps the passes.
+    const resumedAfterPasses =
+      rawPosition.finished &&
+      rawPosition.consecutivePasses >= 2 &&
+      game.consecutivePasses === 0;
+    const position = resumedAfterPasses
+      ? {
+          ...rawPosition,
+          consecutivePasses: 0,
+          finished: false,
+          previousBoardKey: null,
+        }
+      : rawPosition;
     if (
       position.toPlay !== game.toPlay ||
       position.consecutivePasses !== game.consecutivePasses
@@ -623,7 +638,7 @@ export function submitGameMove(
       };
     }
 
-    const next = applyMove(position, move);
+    const next = applyMove(position, move, { allowResumeAfterPasses: true });
     const canonicalMove: GameMove =
       move.type === 'pass'
         ? { type: 'pass', color: move.color }

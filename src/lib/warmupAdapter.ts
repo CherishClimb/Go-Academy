@@ -405,8 +405,8 @@ export function parseUploadedWarmupJson(rawJson: string): WarmupPuzzle[] {
 }
 
 /**
- * Ranks class recap / Term Grand Challenge results strictly by highest accuracy first,
- * then solved count desc, then elapsed time asc — and awards virtual prizes!
+ * Ranks class recap / Term Grand Challenge results by total puzzles solved first,
+ * then clean first-try solves, then accuracy %, then fastest elapsed time (Claude P0-1).
  */
 export function rankWarmupResults(
   entries: readonly WarmupResultEntry[],
@@ -414,8 +414,11 @@ export function rankWarmupResults(
   sessionKind: WarmupSessionKind = 'recap'
 ): RankedWarmupEntry[] {
   const sorted = [...entries].sort((a, b) => {
-    if (b.accuracyPct !== a.accuracyPct) return b.accuracyPct - a.accuracyPct;
     if (b.solvedCount !== a.solvedCount) return b.solvedCount - a.solvedCount;
+    if (b.cleanFirstTryCount !== a.cleanFirstTryCount) {
+      return b.cleanFirstTryCount - a.cleanFirstTryCount;
+    }
+    if (b.accuracyPct !== a.accuracyPct) return b.accuracyPct - a.accuracyPct;
     if (a.elapsedSec !== b.elapsedSec) return a.elapsedSec - b.elapsedSec;
     return a.displayName.localeCompare(b.displayName);
   });

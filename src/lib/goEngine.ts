@@ -111,39 +111,55 @@ function group(board: BoardPosition['board'], start: Point, size: BoardSize) {
   return { stones, liberties };
 }
 
-export function applyMove(position: BoardPosition, move: GameMove): BoardPosition {
-  if (position.finished) throw new Error('Normal play has ended after two passes.');
+export function applyMove(
+  position: BoardPosition,
+  move: GameMove,
+  options?: { allowResumeAfterPasses?: boolean }
+): BoardPosition {
+  const effectivePosition =
+    position.finished && options?.allowResumeAfterPasses
+      ? { ...position, consecutivePasses: 0, finished: false, previousBoardKey: null }
+      : position;
+  if (effectivePosition.finished) throw new Error('Normal play has ended after two passes.');
   if (!move || !['play', 'pass'].includes(move.type)) throw new Error('Invalid move type.');
   opposite(move.color);
-  if (move.color !== position.toPlay) throw new Error('Wrong player to move.');
-  const previousBoardKey = key(position.board);
+  if (move.color !== effectivePosition.toPlay) throw new Error('Wrong player to move.');
+  const previousBoardKey = key(effectivePosition.board);
   if (move.type === 'pass') {
-    const consecutivePasses = position.consecutivePasses + 1;
-    return { ...position, board: position.board.map(row => [...row]), captures: { ...position.captures },
+    const consecutivePasses = effectivePosition.consecutivePasses + 1;
+    return { ...effectivePosition, board: effectivePosition.board.map(row => [...row]), captures: { ...effectivePosition.captures },
       toPlay: opposite(move.color), previousBoardKey, consecutivePasses, finished: consecutivePasses >= 2 };
   }
-  assertPoint(move, position.boardSize);
-  if (position.board[move.y][move.x] !== null) throw new Error('Point is occupied.');
-  const board = position.board.map(row => [...row]);
+  assertPoint(move, effectivePosition.boardSize);
+  if (effectivePosition.board[move.y][move.x] !== null) throw new Error('Point is occupied.');
+  const board = effectivePosition.board.map(row => [...row]);
   board[move.y][move.x] = move.color;
   let captured = 0;
-  for (const p of neighbors(move, position.boardSize)) {
+  for (const p of neighbors(move, effectivePosition.boardSize)) {
     if (board[p.y][p.x] !== opposite(move.color)) continue;
-    const adjacent = group(board, p, position.boardSize);
+    const adjacent = group(board, p, effectivePosition.boardSize);
     if (adjacent.liberties.size === 0) {
       captured += adjacent.stones.length;
       for (const stone of adjacent.stones) board[stone.y][stone.x] = null;
     }
   }
-  if (group(board, move, position.boardSize).liberties.size === 0) throw new Error('Suicide is illegal.');
-  if (key(board) === position.previousBoardKey) throw new Error('Simple ko: immediate repetition is illegal.');
-  return { ...position, board, toPlay: opposite(move.color), previousBoardKey,
-    captures: { ...position.captures, [move.color]: position.captures[move.color] + captured },
+  if (group(board, move, effectivePosition.boardSize).liberties.size === 0) throw new Error('Suicide is illegal.');
+  if (key(board) === effectivePosition.previousBoardKey) throw new Error('Simple ko: immediate repetition is illegal.');
+  return { ...effectivePosition, board, toPlay: opposite(move.color), previousBoardKey,
+    captures: { ...effectivePosition.captures, [move.color]: effectivePosition.captures[move.color] + captured },
     consecutivePasses: 0, finished: false };
 }
 
-export function replayMoves(boardSize: BoardSize, moves: readonly GameMove[], handicap = 0): BoardPosition {
-  return moves.reduce(applyMove, createPosition(boardSize, handicap));
+export function replayMoves(
+  boardSize: BoardSize,
+  moves: readonly GameMove[],
+  handicap = 0,
+  options?: { allowResumeAfterPasses?: boolean }
+): BoardPosition {
+  return moves.reduce(
+    (pos, mv) => applyMove(pos, mv, options),
+    createPosition(boardSize, handicap)
+  );
 }
 
 export function createRoot(boardSize: BoardSize, handicap = 0): GameTreeState {

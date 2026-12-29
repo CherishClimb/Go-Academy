@@ -658,14 +658,21 @@ export function AdminPage() {
                               className="w-40 rounded border border-stone-300 px-2 py-1 text-xs"
                             />
                           ) : (
-                            <span className="font-medium text-stone-900">
-                              {u.displayName}
-                              {isSelf && (
-                                <span className="ml-1.5 rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-stone-600">
-                                  {t.common.you}
-                                </span>
+                            <div>
+                              <span className="font-medium text-stone-900">
+                                {u.displayName}
+                                {isSelf && (
+                                  <span className="ml-1.5 rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-stone-600">
+                                    {t.common.you}
+                                  </span>
+                                )}
+                              </span>
+                              {u.realName && (
+                                <p className="text-[11px] text-stone-500">
+                                  🪪 {u.realName}
+                                </p>
                               )}
-                            </span>
+                            </div>
                           )}
                         </td>
                         <td className="px-4 py-3 text-xs text-stone-600">
