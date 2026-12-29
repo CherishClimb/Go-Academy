@@ -17,6 +17,8 @@ import time
 import uuid
 from typing import Any, Literal
 
+from tsumego_frame import build_tsumego_frame_stones
+
 GTP_COLS = "ABCDEFGHJKLMNOPQRST"
 StoneColor = Literal["B", "W"]
 
@@ -400,6 +402,8 @@ class PersistentKataGoScorer:
         local_depth: int = 12,
         expand_tree: bool = False,
         wrong_refutation_count: int = 3,
+        use_tsumego_frame: bool = False,
+        wall_color: str = "auto",
     ) -> dict[str, Any]:
         """Fast (~1-2s, free-tier CPU) single-position check with optional local Tsumego box lock & tree expansion."""
         visits = max(12, min(int(max_visits), 120))
@@ -417,6 +421,8 @@ class PersistentKataGoScorer:
             "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
         }
 
+        frame_applied = False
+        detected_wall: str | None = None
         if can_replay_clean_moves(moves, to_play, board_size, handicap):
             assert moves is not None
             if handicap >= 2:
@@ -434,7 +440,17 @@ class PersistentKataGoScorer:
                 for mv in moves
             ]
         else:
-            query["initialStones"] = deduplicate_initial_stones(stones, board_size)
+            effective_stones = stones
+            if use_tsumego_frame and board_size >= 13:
+                wall_override = wall_color if wall_color in ("B", "W") else "auto"
+                effective_stones, detected_wall, frame_applied = build_tsumego_frame_stones(
+                    stones,
+                    board_size,
+                    to_play,
+                    focus_box=focus_box,
+                    wall_color_override=wall_override,
+                )
+            query["initialStones"] = deduplicate_initial_stones(effective_stones, board_size)
             query["initialPlayer"] = to_play
             query["moves"] = []
 
@@ -616,4 +632,6 @@ class PersistentKataGoScorer:
             "engine": "cpu",
             "localRestricted": local_restricted,
             "treeExpanded": tree_expanded,
+            "tsumegoFrameApplied": frame_applied,
+            "wallColor": detected_wall,
         }

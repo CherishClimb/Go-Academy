@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from tsumego_frame import build_tsumego_frame_stones
+
 from sgf_core import (
     build_board_snapshots,
     gtp_to_xy,
@@ -193,12 +195,27 @@ class KataGoGpuEngine:
         local_depth: int = 12,
         expand_tree: bool = False,
         wrong_refutation_count: int = 3,
+        use_tsumego_frame: bool = False,
+        wall_color: str = "auto",
     ) -> dict[str, Any]:
         """Stateless single-position deep check (0 Firestore writes) for What-If & local Tsumego."""
         visits = max(24, min(600, int(max_visits)))
         t0 = time.monotonic()
 
+        frame_applied = False
+        detected_wall: str | None = None
+        effective_stones = stones
         use_moves = _can_replay_clean_moves(moves, to_play, board_size, handicap)
+        if not use_moves and use_tsumego_frame and board_size >= 13:
+            wall_override = wall_color if wall_color in ("B", "W") else "auto"
+            effective_stones, detected_wall, frame_applied = build_tsumego_frame_stones(
+                stones,
+                board_size,
+                "W" if to_play == "W" else "B",
+                focus_box=focus_box,
+                wall_color_override=wall_override,
+            )
+
         if use_moves:
             assert moves is not None
             initial_stones_gtp = [
@@ -218,7 +235,7 @@ class KataGoGpuEngine:
         else:
             seen_pts: set[tuple[int, int]] = set()
             initial_stones_gtp = []
-            for s in stones:
+            for s in effective_stones:
                 sx, sy = int(s["x"]), int(s["y"])
                 if sx < 0 or sy < 0 or sx >= board_size or sy >= board_size or (sx, sy) in seen_pts:
                     continue
@@ -507,6 +524,8 @@ class KataGoGpuEngine:
             "engine": "gpu",
             "localRestricted": local_restricted,
             "treeExpanded": tree_expanded,
+            "tsumegoFrameApplied": frame_applied,
+            "wallColor": detected_wall,
         }
 
 

@@ -96,7 +96,10 @@ export function SgfAutoSolveView() {
   const [gpuVisits, setGpuVisits] = useState<220 | 450>(220);
   // Lock KataGo strictly inside the local tsumego box (prevents tenuki to empty corners on 19x19!)
   const [lockLocal, setLockLocal] = useState(true);
-  const [localPadding, setLocalPadding] = useState<2 | 3 | 4>(2);
+  const [localPadding, setLocalPadding] = useState<1 | 2 | 3>(1);
+  // Liberty-safe Tsumego Frame: makes the outer enclosing wall 100% alive so KataGo won't attack outer cuts!
+  const [useTsumegoFrame, setUseTsumegoFrame] = useState(true);
+  const [wallColor, setWallColor] = useState<'auto' | 'B' | 'W'>('auto');
   // Stage-2 Deep Tsumego Tree: refutes top 2-4 tempting wrong moves + extracts dual opponent defenses
   const [expandTree, setExpandTree] = useState(() => gpuReady);
   const [wrongRefutationCount, setWrongRefutationCount] = useState<2 | 3 | 4>(3);
@@ -735,6 +738,8 @@ export function SgfAutoSolveView() {
         localDepth: 12,
         expandTree,
         wrongRefutationCount,
+        useTsumegoFrame: lockLocal && useTsumegoFrame,
+        wallColor,
         signal,
       });
 
@@ -1574,7 +1579,7 @@ export function SgfAutoSolveView() {
               </label>
               {lockLocal && (
                 <div className="flex items-center gap-1">
-                  {([2, 3, 4] as const).map((pad) => (
+                  {([1, 2, 3] as const).map((pad) => (
                     <button
                       key={pad}
                       type="button"
@@ -1592,6 +1597,53 @@ export function SgfAutoSolveView() {
                 </div>
               )}
             </div>
+
+            {/* Tsumego Frame Switch (makes outer enclosing wall alive so KataGo never attacks outer cuts!) */}
+            {lockLocal && (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50/70 px-2.5 py-1">
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-bold text-teal-950">
+                  <input
+                    type="checkbox"
+                    checked={useTsumegoFrame}
+                    disabled={batchRunning}
+                    onChange={(e) => setUseTsumegoFrame(e.target.checked)}
+                    className="accent-teal-700"
+                  />
+                  <span>
+                    {locale === 'de'
+                      ? '🧱 Tsumego-Rahmen (Außenwand sichern)'
+                      : locale === 'en'
+                        ? '🧱 Tsumego Frame (Safe Outer Wall)'
+                        : '🧱 死活外围封墙（防攻外墙/断点）'}
+                  </span>
+                </label>
+                {useTsumegoFrame && (
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        ['auto', locale === 'zh' ? '自动' : 'Auto'],
+                        ['B', locale === 'zh' ? '黑墙' : 'B'],
+                        ['W', locale === 'zh' ? '白墙' : 'W'],
+                      ] as const
+                    ).map(([val, lbl]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        disabled={batchRunning}
+                        onClick={() => setWallColor(val)}
+                        className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                          wallColor === val
+                            ? 'bg-teal-700 text-white'
+                            : 'bg-white text-teal-900 hover:bg-teal-100'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Stage-2 Deep Tsumego Tree Switch (refutes tempting wrongs + dual opponent defense) */}
             <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1">
@@ -2271,6 +2323,9 @@ export function SgfAutoSolveView() {
                     {activeItem.kataResult && (
                       <span className="text-[11px] font-medium text-stone-500">
                         {activeItem.kataResult.localRestricted ? '🔒 局部 · ' : ''}
+                        {activeItem.kataResult.tsumegoFrameApplied
+                          ? `🧱 ${activeItem.kataResult.wallColor === 'W' ? '白墙' : '黑墙'} · `
+                          : ''}
                         {activeItem.kataResult.treeExpanded ? '🌳 深度树 · ' : ''}
                         {activeItem.kataResult.engine.toUpperCase()} ·{' '}
                         {activeItem.kataResult.visits}v ·{' '}

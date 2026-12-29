@@ -31,6 +31,9 @@ export interface LivePositionCheckResult {
   localRestricted?: boolean;
   /** True when the backend expanded dual-defense + deep wrong-move refutations. */
   treeExpanded?: boolean;
+  /** True when a liberty-safe Tsumego Frame was placed outside the local box to make the outer wall alive. */
+  tsumegoFrameApplied?: boolean;
+  wallColor?: StoneColor | null;
 }
 
 function getCpuBaseUrl(): string {
@@ -72,6 +75,10 @@ export async function checkPositionWhatIf(params: {
   expandTree?: boolean;
   /** Number of tempting wrong moves to deeply refute when `expandTree` is true (default 3). */
   wrongRefutationCount?: number;
+  /** When true, wraps the empty outside board with a liberty-safe Tsumego Frame so the outer wall is alive. */
+  useTsumegoFrame?: boolean;
+  /** Outer enclosing wall color for the Tsumego Frame ('auto' detects automatically). */
+  wallColor?: 'auto' | 'B' | 'W';
   signal?: AbortSignal;
 }): Promise<LivePositionCheckResult> {
   const isGpu = params.mode === 'gpu';
@@ -142,6 +149,12 @@ export async function checkPositionWhatIf(params: {
           ? {
               expandTree: true,
               wrongRefutationCount: params.wrongRefutationCount ?? 3,
+            }
+          : {}),
+        ...(params.useTsumegoFrame
+          ? {
+              useTsumegoFrame: true,
+              wallColor: params.wallColor ?? 'auto',
             }
           : {}),
       }),

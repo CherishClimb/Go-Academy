@@ -100,6 +100,8 @@ class PositionCheckRequest(BaseModel):
     localDepth: int = Field(default=12, ge=1, le=20)
     expandTree: bool = False
     wrongRefutationCount: int = Field(default=3, ge=0, le=5)
+    useTsumegoFrame: bool = False
+    wallColor: Literal["auto", "B", "W"] = "auto"
 
 
 def verify_staff_caller(authorization: str | None) -> str:
@@ -284,6 +286,8 @@ def analyze_position_endpoint(
             local_depth=payload.localDepth,
             expand_tree=payload.expandTree,
             wrong_refutation_count=payload.wrongRefutationCount,
+            use_tsumego_frame=payload.useTsumegoFrame,
+            wall_color=payload.wallColor,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Position check failed: {exc}") from exc

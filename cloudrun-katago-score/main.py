@@ -145,6 +145,8 @@ class PositionCheckRequest(BaseModel):
     localDepth: int = Field(default=12, ge=1, le=20)
     expandTree: bool = False
     wrongRefutationCount: int = Field(default=3, ge=0, le=5)
+    useTsumegoFrame: bool = False
+    wallColor: Literal["auto", "B", "W"] = "auto"
 
 
 def _validate_coords(
@@ -271,6 +273,8 @@ def analyze_position_cpu(
             local_depth=req.localDepth,
             expand_tree=req.expandTree,
             wrong_refutation_count=req.wrongRefutationCount,
+            use_tsumego_frame=req.useTsumegoFrame,
+            wall_color=req.wallColor,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
