@@ -189,9 +189,11 @@ class KataGoGpuEngine:
         moves: list[dict[str, Any]] | None = None,
         handicap: int = 0,
         max_visits: int = 180,
+        focus_box: dict[str, int] | None = None,
+        local_depth: int = 12,
     ) -> dict[str, Any]:
-        """Stateless single-position deep check (0 Firestore writes) for interactive What-If study."""
-        visits = max(24, min(250, int(max_visits)))
+        """Stateless single-position deep check (0 Firestore writes) for What-If & local Tsumego."""
+        visits = max(24, min(600, int(max_visits)))
         t0 = time.monotonic()
 
         use_moves = _can_replay_clean_moves(moves, to_play, board_size, handicap)
@@ -246,6 +248,27 @@ class KataGoGpuEngine:
                 "includeOwnership": True,
                 "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
             }
+            local_restricted = False
+            if focus_box is not None:
+                min_x = max(0, min(board_size - 1, int(focus_box.get("minX", 0))))
+                max_x = max(min_x, min(board_size - 1, int(focus_box.get("maxX", board_size - 1))))
+                min_y = max(0, min(board_size - 1, int(focus_box.get("minY", 0))))
+                max_y = max(min_y, min(board_size - 1, int(focus_box.get("maxY", board_size - 1))))
+                outside_gtps = [
+                    xy_to_gtp(x, y, board_size)
+                    for y in range(board_size)
+                    for x in range(board_size)
+                    if not (min_x <= x <= max_x and min_y <= y <= max_y)
+                ]
+                if outside_gtps and len(outside_gtps) < board_size * board_size:
+                    depth = max(1, min(20, int(local_depth)))
+                    req["avoidMoves"] = [
+                        {"player": "B", "moves": outside_gtps, "untilDepth": depth},
+                        {"player": "W", "moves": outside_gtps, "untilDepth": depth},
+                        {"player": to_play, "moves": ["pass"], "untilDepth": 1},
+                    ]
+                    req["overrideSettings"]["ignorePreRootHistory"] = True
+                    local_restricted = True
             self.proc.stdin.write(json.dumps(req) + "\n")
             self.proc.stdin.flush()
 
@@ -313,6 +336,7 @@ class KataGoGpuEngine:
             "visits": int(root.get("visits", visits)),
             "elapsedMs": elapsed_ms,
             "engine": "gpu",
+            "localRestricted": local_restricted,
         }
 
 

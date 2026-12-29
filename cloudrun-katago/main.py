@@ -80,6 +80,13 @@ class MoveItem(BaseModel):
     isPass: bool = False
 
 
+class FocusBoxItem(BaseModel):
+    minX: int = Field(..., ge=0, le=18)
+    maxX: int = Field(..., ge=0, le=18)
+    minY: int = Field(..., ge=0, le=18)
+    maxY: int = Field(..., ge=0, le=18)
+
+
 class PositionCheckRequest(BaseModel):
     boardSize: Literal[9, 13, 19] = 19
     stones: list[StoneItem] = Field(default_factory=list, max_length=361)
@@ -88,7 +95,9 @@ class PositionCheckRequest(BaseModel):
     komi: float = Field(default=7.5, ge=-50.0, le=50.0)
     handicap: int = Field(default=0, ge=0, le=9)
     moves: list[MoveItem] | None = None
-    maxVisits: int = Field(default=180, ge=24, le=250)
+    maxVisits: int = Field(default=180, ge=24, le=600)
+    focusBox: FocusBoxItem | None = None
+    localDepth: int = Field(default=12, ge=1, le=20)
 
 
 def verify_staff_caller(authorization: str | None) -> str:
@@ -269,6 +278,8 @@ def analyze_position_endpoint(
             moves=[m.model_dump() for m in payload.moves] if payload.moves is not None else None,
             handicap=payload.handicap,
             max_visits=payload.maxVisits,
+            focus_box=payload.focusBox.model_dump() if payload.focusBox is not None else None,
+            local_depth=payload.localDepth,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Position check failed: {exc}") from exc

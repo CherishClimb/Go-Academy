@@ -32,6 +32,7 @@ import {
   type LivePositionCheckResult,
 } from '../services/positionCheckService';
 import type {
+  FocusBox,
   PuzzleLevel,
   PuzzleStage,
   PuzzleTopic,
@@ -46,6 +47,8 @@ interface AutoSolveQueueItem {
   levels: PuzzleLevel[];
   stage: PuzzleStage;
   topics: PuzzleTopic[];
+  /** Optional admin-drawn local focus box override; when null, auto-computed around stones. */
+  customFocusBox: FocusBox | null;
   status: SolveStatus;
   errorMsg: string | null;
   kataResult: LivePositionCheckResult | null;
@@ -79,6 +82,13 @@ export function SgfAutoSolveView() {
   const [engineMode, setEngineMode] = useState<'cpu' | 'gpu'>(() =>
     gpuReady ? 'gpu' : 'cpu'
   );
+  const [gpuVisits, setGpuVisits] = useState<220 | 450>(220);
+  // Lock KataGo strictly inside the local tsumego box (prevents tenuki to empty corners on 19x19!)
+  const [lockLocal, setLockLocal] = useState(true);
+  const [localPadding, setLocalPadding] = useState<2 | 3 | 4>(2);
+  const [pickingBox, setPickingBox] = useState(false);
+  const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
 
   // Collection-level metadata (non-original books stay grouped as a collection!)
   const [collectionTitle, setCollectionTitle] = useState('');
@@ -114,6 +124,8 @@ export function SgfAutoSolveView() {
   useEffect(() => {
     setActiveCandIdx(null);
     setPlayStep(0);
+    setPickingBox(false);
+    setBoxAnchor(null);
   }, [activeItem?.parsed.id]);
 
   useEffect(() => {
@@ -334,6 +346,7 @@ export function SgfAutoSolveView() {
       levels: ['1d-3d'],
       stage: '中盘',
       topics: ['死活'],
+      customFocusBox: null,
       status: 'pending',
       errorMsg: null,
       kataResult: null,
@@ -453,6 +466,7 @@ export function SgfAutoSolveView() {
         levels: p.levels,
         stage: p.stage,
         topics: p.topics,
+        customFocusBox: p.focusBox ?? null,
         status: p.status === 'solved' && p.candidates.length > 0 ? 'solved' : 'pending',
         errorMsg: null,
         kataResult: p.engine
@@ -517,11 +531,23 @@ export function SgfAutoSolveView() {
     );
   }
 
+  function resolveLocalBoxForItem(item: AutoSolveQueueItem): FocusBox | undefined {
+    if (!lockLocal) return undefined;
+    if (item.customFocusBox) return item.customFocusBox;
+    return computeAutoFocusBox(
+      item.parsed.boardSize,
+      item.parsed.stones,
+      [],
+      localPadding
+    );
+  }
+
   async function solveSingleItem(
     item: AutoSolveQueueItem,
     signal?: AbortSignal
   ): Promise<boolean> {
     const itemId = item.parsed.id;
+    const localBox = resolveLocalBoxForItem(item);
     updateItem(itemId, (cur) => ({
       ...cur,
       status: 'solving',
@@ -536,9 +562,17 @@ export function SgfAutoSolveView() {
         ruleset: 'chinese',
         komi: 7.5,
         mode: engineMode,
-        maxVisits: engineMode === 'gpu' ? 220 : 60,
+        maxVisits: engineMode === 'gpu' ? gpuVisits : 60,
+        focusBox: localBox,
+        localDepth: 12,
         signal,
       });
+
+      if (localBox && res.localRestricted !== true) {
+        setBackendMissingLocalLock(true);
+      } else if (res.localRestricted === true) {
+        setBackendMissingLocalLock(false);
+      }
 
       const candidates = extractCandidatesFromKataGo(
         item.parsed.boardSize,
@@ -761,28 +795,33 @@ export function SgfAutoSolveView() {
     }));
   }, [activeItem, playStep]);
 
+  const activeFocusBox = useMemo(() => {
+    if (!activeItem) return undefined;
+    if (activeItem.customFocusBox) return activeItem.customFocusBox;
+    return computeAutoFocusBox(
+      activeItem.parsed.boardSize,
+      activeItem.parsed.stones,
+      [],
+      localPadding
+    );
+  }, [activeItem, localPadding]);
+
   const cropBounds = useMemo(() => {
     if (!activeItem || showFullBoard || activeItem.parsed.boardSize <= 9) {
       return undefined;
     }
-    const extraPts = activeItem.candidates.flatMap((c) =>
-      c.moves.map((m) => ({ x: m.x, y: m.y }))
-    );
-    const box = computeAutoFocusBox(
-      activeItem.parsed.boardSize,
-      activeItem.parsed.stones,
-      extraPts
-    );
-    if (!box) return undefined;
-    return computeCropBounds(
-      activeItem.parsed.boardSize,
-      [
-        ...activeItem.parsed.stones.map((s) => ({ x: s.x, y: s.y })),
-        ...extraPts,
-      ],
-      2
-    );
-  }, [activeItem, showFullBoard]);
+    if (activeFocusBox) {
+      return computeCropBounds(
+        activeItem.parsed.boardSize,
+        [
+          { x: activeFocusBox.minX, y: activeFocusBox.minY },
+          { x: activeFocusBox.maxX, y: activeFocusBox.maxY },
+        ],
+        1
+      );
+    }
+    return undefined;
+  }, [activeItem, showFullBoard, activeFocusBox]);
 
   const pendingCount = items.filter(
     (it) => it.status === 'pending' || it.status === 'error'
@@ -959,6 +998,73 @@ export function SgfAutoSolveView() {
             >
               {L.gpuLabel}
             </button>
+            {engineMode === 'gpu' && gpuReady && (
+              <div className="inline-flex rounded-lg border border-amber-200 bg-amber-50/70 p-0.5 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  disabled={batchRunning}
+                  onClick={() => setGpuVisits(220)}
+                  className={`cursor-pointer rounded-md px-2 py-1 ${
+                    gpuVisits === 220
+                      ? 'bg-amber-600 text-white'
+                      : 'text-amber-900 hover:bg-amber-100'
+                  }`}
+                >
+                  220v
+                </button>
+                <button
+                  type="button"
+                  disabled={batchRunning}
+                  onClick={() => setGpuVisits(450)}
+                  className={`cursor-pointer rounded-md px-2 py-1 ${
+                    gpuVisits === 450
+                      ? 'bg-amber-600 text-white'
+                      : 'text-amber-900 hover:bg-amber-100'
+                  }`}
+                >
+                  {locale === 'zh' ? '450v 精算古谱' : '450v Deep'}
+                </button>
+              </div>
+            )}
+
+            {/* Local Tsumego Search Lock (prevents KataGo from tenuki-ing!) */}
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1">
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-bold text-emerald-950">
+                <input
+                  type="checkbox"
+                  checked={lockLocal}
+                  disabled={batchRunning}
+                  onChange={(e) => setLockLocal(e.target.checked)}
+                  className="accent-emerald-700"
+                />
+                <span>
+                  {locale === 'de'
+                    ? '🔒 Lokal sperren (kein Tenuki)'
+                    : locale === 'en'
+                      ? '🔒 Lock Local Box (no tenuki)'
+                      : '🔒 锁定局部区域（防脱先）'}
+                </span>
+              </label>
+              {lockLocal && (
+                <div className="flex items-center gap-1">
+                  {([2, 3, 4] as const).map((pad) => (
+                    <button
+                      key={pad}
+                      type="button"
+                      disabled={batchRunning}
+                      onClick={() => setLocalPadding(pad)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                        localPadding === pad
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-white text-emerald-900 hover:bg-emerald-100'
+                      }`}
+                    >
+                      ±{pad}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1021,6 +1127,14 @@ export function SgfAutoSolveView() {
         {!cpuReady && !gpuReady && (
           <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
             {L.noEngineWarn}
+          </div>
+        )}
+
+        {backendMissingLocalLock && (
+          <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-950">
+            {locale === 'zh'
+              ? '⚠️ 当前线上 Cloud Run KataGo 还是旧版本，尚未启用局部区域防脱先锁！请先在 Cloud Shell 重新部署一次 GPU/CPU 服务，再批量跑《官子谱》等局部死活题。'
+              : '⚠️ Your deployed Cloud Run KataGo revision is older and did not enforce the local search box yet. Redeploy the Cloud Run GPU/CPU service so KataGo stays strictly inside the local region.'}
           </div>
         )}
 
@@ -1174,13 +1288,50 @@ export function SgfAutoSolveView() {
                       ⇄ {L.flipTurnBtn}
                     </button>
                     {activeItem.parsed.boardSize > 9 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowFullBoard((v) => !v)}
-                        className="cursor-pointer rounded-md border border-stone-200 bg-stone-50 px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
-                      >
-                        {showFullBoard ? L.autoCrop : L.fullBoard}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPickingBox((v) => !v);
+                            setBoxAnchor(null);
+                            if (!pickingBox) setShowFullBoard(true);
+                          }}
+                          className={`cursor-pointer rounded-md border px-2 py-1 text-[11px] font-semibold ${
+                            pickingBox
+                              ? 'border-emerald-700 bg-emerald-700 text-white'
+                              : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+                          }`}
+                        >
+                          {pickingBox
+                            ? locale === 'zh'
+                              ? '点两角框选…'
+                              : 'Click 2 corners…'
+                            : locale === 'zh'
+                              ? '📐 手动框局部'
+                              : '📐 Draw Box'}
+                        </button>
+                        {activeItem.customFocusBox && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateItem(activeItem.parsed.id, (cur) => ({
+                                ...cur,
+                                customFocusBox: null,
+                              }))
+                            }
+                            className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100"
+                          >
+                            {locale === 'zh' ? '重置框' : 'Reset Box'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowFullBoard((v) => !v)}
+                          className="cursor-pointer rounded-md border border-stone-200 bg-stone-50 px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                        >
+                          {showFullBoard ? L.autoCrop : L.fullBoard}
+                        </button>
+                      </>
                     )}
                     <button
                       type="button"
@@ -1207,11 +1358,34 @@ export function SgfAutoSolveView() {
                     boardSize={activeItem.parsed.boardSize}
                     stones={playbackSnapshot?.stones ?? activeItem.parsed.stones}
                     cropBounds={cropBounds}
-                    branchMarkers={branchMarkers}
+                    focusBox={lockLocal ? activeFocusBox ?? null : null}
+                    focusAnchor={pickingBox ? boxAnchor : null}
+                    branchMarkers={pickingBox ? [] : branchMarkers}
                     moveNumbers={playbackSnapshot?.moveNumbers ?? []}
                     lastMove={playbackSnapshot?.lastMove ?? null}
-                    interactive={activeItem.candidates.length > 0}
+                    interactive={pickingBox || activeItem.candidates.length > 0}
+                    activeTool={pickingBox ? 'box' : undefined}
                     onPointAction={(x, y) => {
+                      if (pickingBox) {
+                        if (!boxAnchor) {
+                          setBoxAnchor({ x, y });
+                        } else {
+                          const nextBox: FocusBox = {
+                            minX: Math.min(boxAnchor.x, x),
+                            maxX: Math.max(boxAnchor.x, x),
+                            minY: Math.min(boxAnchor.y, y),
+                            maxY: Math.max(boxAnchor.y, y),
+                          };
+                          updateItem(activeItem.parsed.id, (cur) => ({
+                            ...cur,
+                            customFocusBox: nextBox,
+                          }));
+                          setPickingBox(false);
+                          setBoxAnchor(null);
+                          setShowFullBoard(false);
+                        }
+                        return;
+                      }
                       const idx = activeItem.candidates.findIndex(
                         (c) => c.x === x && c.y === y
                       );
@@ -1307,6 +1481,7 @@ export function SgfAutoSolveView() {
                     </h3>
                     {activeItem.kataResult && (
                       <span className="text-[11px] font-medium text-stone-500">
+                        {activeItem.kataResult.localRestricted ? '🔒 局部 · ' : ''}
                         {activeItem.kataResult.engine.toUpperCase()} ·{' '}
                         {activeItem.kataResult.visits}v ·{' '}
                         {(activeItem.kataResult.elapsedMs / 1000).toFixed(1)}s

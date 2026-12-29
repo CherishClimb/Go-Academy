@@ -243,7 +243,8 @@ export function parseUnansweredSgfItem(
 export function computeAutoFocusBox(
   boardSize: number,
   stones: ReadonlyArray<{ x: number; y: number }>,
-  extraPoints: ReadonlyArray<{ x: number; y: number }> = []
+  extraPoints: ReadonlyArray<{ x: number; y: number }> = [],
+  pad = 2
 ): FocusBox | undefined {
   if (boardSize <= 9) return undefined;
   const pts = [
@@ -261,11 +262,15 @@ export function computeAutoFocusBox(
     if (p.y < minY) minY = p.y;
     if (p.y > maxY) maxY = p.y;
   }
-  const pad = 2;
-  const minXClamped = Math.max(0, minX - pad);
-  const minYClamped = Math.max(0, minY - pad);
-  const maxXClamped = Math.min(boardSize - 1, maxX + pad);
-  const maxYClamped = Math.min(boardSize - 1, maxY + pad);
+  let minXClamped = Math.max(0, minX - pad);
+  let minYClamped = Math.max(0, minY - pad);
+  let maxXClamped = Math.min(boardSize - 1, maxX + pad);
+  let maxYClamped = Math.min(boardSize - 1, maxY + pad);
+  // Snap close-to-edge boxes all the way to the board border so corner/side 1st-line tesuji is never clipped
+  if (minXClamped <= 2) minXClamped = 0;
+  if (minYClamped <= 2) minYClamped = 0;
+  if (maxXClamped >= boardSize - 3) maxXClamped = boardSize - 1;
+  if (maxYClamped >= boardSize - 3) maxYClamped = boardSize - 1;
   if (
     maxXClamped - minXClamped + 1 >= boardSize * 0.78 &&
     maxYClamped - minYClamped + 1 >= boardSize * 0.78
@@ -509,6 +514,7 @@ export interface CollectionBuildItemInput {
   levels: readonly PuzzleLevel[];
   stage: PuzzleStage;
   topics: readonly PuzzleTopic[];
+  customFocusBox?: FocusBox | null;
   kataResult: LivePositionCheckResult | null;
   candidates: readonly AutoSolvedCandidate[];
 }
@@ -574,11 +580,9 @@ export function buildCollectionExport(params: {
     const extraPts = it.candidates.flatMap((c) =>
       c.moves.map((m) => ({ x: m.x, y: m.y }))
     );
-    const focusBox = computeAutoFocusBox(
-      it.parsed.boardSize,
-      it.parsed.stones,
-      extraPts
-    );
+    const focusBox =
+      it.customFocusBox ??
+      computeAutoFocusBox(it.parsed.boardSize, it.parsed.stones, extraPts);
 
     const turnLabel =
       it.parsed.toPlay === 'B'

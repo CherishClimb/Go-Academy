@@ -125,6 +125,13 @@ class StonePayload(BaseModel):
     color: Literal["B", "W"]
 
 
+class FocusBoxPayload(BaseModel):
+    minX: int = Field(..., ge=0, le=18)
+    maxX: int = Field(..., ge=0, le=18)
+    minY: int = Field(..., ge=0, le=18)
+    maxY: int = Field(..., ge=0, le=18)
+
+
 class PositionCheckRequest(BaseModel):
     boardSize: Literal[9, 13, 19] = 19
     stones: list[StonePayload] = Field(default_factory=list, max_length=361)
@@ -133,7 +140,9 @@ class PositionCheckRequest(BaseModel):
     komi: float = Field(default=7.5, ge=-50.0, le=50.0)
     handicap: int = Field(default=0, ge=0, le=9)
     moves: list[MovePayload] | None = None
-    maxVisits: int = Field(default=36, ge=12, le=80)
+    maxVisits: int = Field(default=36, ge=12, le=120)
+    focusBox: FocusBoxPayload | None = None
+    localDepth: int = Field(default=12, ge=1, le=20)
 
 
 def _validate_coords(
@@ -256,6 +265,8 @@ def analyze_position_cpu(
             moves=moves_list,
             handicap=req.handicap,
             max_visits=req.maxVisits,
+            focus_box=req.focusBox.model_dump() if req.focusBox is not None else None,
+            local_depth=req.localDepth,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

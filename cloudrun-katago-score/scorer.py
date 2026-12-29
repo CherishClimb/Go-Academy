@@ -396,9 +396,11 @@ class PersistentKataGoScorer:
         moves: list[dict[str, Any]] | None = None,
         handicap: int = 0,
         max_visits: int = 36,
+        focus_box: dict[str, int] | None = None,
+        local_depth: int = 12,
     ) -> dict[str, Any]:
-        """Fast (~1-2s, free-tier CPU) single-position What-If check with top 4 moves + 10-move PVs."""
-        visits = max(12, min(int(max_visits), 80))
+        """Fast (~1-2s, free-tier CPU) single-position check with optional local Tsumego box lock."""
+        visits = max(12, min(int(max_visits), 120))
         query_id = f"pos-{uuid.uuid4().hex[:10]}"
 
         query: dict[str, Any] = {
@@ -433,6 +435,28 @@ class PersistentKataGoScorer:
             query["initialStones"] = deduplicate_initial_stones(stones, board_size)
             query["initialPlayer"] = to_play
             query["moves"] = []
+
+        local_restricted = False
+        if focus_box is not None:
+            min_x = max(0, min(board_size - 1, int(focus_box.get("minX", 0))))
+            max_x = max(min_x, min(board_size - 1, int(focus_box.get("maxX", board_size - 1))))
+            min_y = max(0, min(board_size - 1, int(focus_box.get("minY", 0))))
+            max_y = max(min_y, min(board_size - 1, int(focus_box.get("maxY", board_size - 1))))
+            outside_gtps = [
+                to_gtp_coord(x, y, board_size)
+                for y in range(board_size)
+                for x in range(board_size)
+                if not (min_x <= x <= max_x and min_y <= y <= max_y)
+            ]
+            if outside_gtps and len(outside_gtps) < board_size * board_size:
+                depth = max(1, min(20, int(local_depth)))
+                query["avoidMoves"] = [
+                    {"player": "B", "moves": outside_gtps, "untilDepth": depth},
+                    {"player": "W", "moves": outside_gtps, "untilDepth": depth},
+                    {"player": to_play, "moves": ["pass"], "untilDepth": 1},
+                ]
+                query["overrideSettings"]["ignorePreRootHistory"] = True
+                local_restricted = True
 
         t0 = time.perf_counter()
         resp = self._send_query(query, timeout_sec=22.0)
@@ -472,4 +496,5 @@ class PersistentKataGoScorer:
             "visits": int(root_info.get("visits", visits)),
             "elapsedMs": elapsed_ms,
             "engine": "cpu",
+            "localRestricted": local_restricted,
         }

@@ -2,6 +2,7 @@ import { auth } from '../config/firebase';
 import type { BoardStone } from '../components/AuthorGoBoard';
 import type { BoardSize, GameMove, StoneColor } from '../lib/goEngine';
 import type { GoRuleset } from '../lib/goScoring';
+import type { FocusBox } from '../types/puzzle';
 
 export interface LivePositionBestMove {
   gtp: string;
@@ -21,6 +22,8 @@ export interface LivePositionCheckResult {
   visits: number;
   elapsedMs: number;
   engine: 'cpu' | 'gpu';
+  /** True when the Cloud Run backend enforced KataGo `avoidMoves` strictly inside `focusBox`. */
+  localRestricted?: boolean;
 }
 
 function getCpuBaseUrl(): string {
@@ -54,6 +57,10 @@ export async function checkPositionWhatIf(params: {
   moves?: readonly GameMove[];
   mode: 'cpu' | 'gpu';
   maxVisits?: number;
+  /** Optional local search region (prevents KataGo from tenuki-ing on 13x13 / 19x19 tsumego). */
+  focusBox?: FocusBox;
+  /** Number of plies both players are kept inside `focusBox` (default 12). */
+  localDepth?: number;
   signal?: AbortSignal;
 }): Promise<LivePositionCheckResult> {
   const isGpu = params.mode === 'gpu';
@@ -108,6 +115,12 @@ export async function checkPositionWhatIf(params: {
         moves: serializedMoves,
         maxVisits:
           params.maxVisits ?? (isGpu ? 180 : 36),
+        ...(params.focusBox
+          ? {
+              focusBox: params.focusBox,
+              localDepth: params.localDepth ?? 12,
+            }
+          : {}),
       }),
     });
 
