@@ -109,6 +109,7 @@ export function SgfAutoSolveView() {
   const [rangeStart, setRangeStart] = useState(1);
   const [rangeEnd, setRangeEnd] = useState(100);
   const [rangeLevel, setRangeLevel] = useState<PuzzleLevel>('15k-9k');
+  const [levelAppliedNotice, setLevelAppliedNotice] = useState<string | null>(null);
   const [pickingBox, setPickingBox] = useState(false);
   const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
@@ -982,6 +983,18 @@ export function SgfAutoSolveView() {
     });
   }, [detectedVolumes]);
 
+  const levelDistribution = useMemo(() => {
+    const counts = new Map<PuzzleLevel, number>();
+    for (const it of items) {
+      const lvl = it.levels[0] ?? '1d-3d';
+      counts.set(lvl, (counts.get(lvl) ?? 0) + 1);
+    }
+    return PUZZLE_LEVELS.map((lvl) => ({
+      level: lvl,
+      count: counts.get(lvl) ?? 0,
+    })).filter((x) => x.count > 0);
+  }, [items]);
+
   function handleApplyVolumeLevels() {
     if (detectedVolumes.length === 0) return;
     let updated = 0;
@@ -995,11 +1008,12 @@ export function SgfAutoSolveView() {
       })
     );
     setAutoEstimateLevel(false);
-    setFeedback(
+    const msg =
       locale === 'zh'
-        ? `已按卷号为全部 ${detectedVolumes.length} 卷（共 ${updated} 题）完成定级，并自动关闭 AI 自动覆盖！`
-        : `Applied per-volume levels across ${detectedVolumes.length} volumes (${updated} problems).`
-    );
+        ? `✓ 已按卷号为全部 ${detectedVolumes.length} 卷（共 ${updated} 题）完成定级`
+        : `✓ Applied across ${detectedVolumes.length} volumes (${updated} problems)`;
+    setLevelAppliedNotice(msg);
+    setFeedback(msg);
   }
 
   function handleApplyRangeLevel() {
@@ -1015,11 +1029,12 @@ export function SgfAutoSolveView() {
       })
     );
     setAutoEstimateLevel(false);
-    setFeedback(
+    const msg =
       locale === 'zh'
-        ? `已将第 #${s} ～ #${e} 题（共 ${e - s + 1} 题）设为「${t.common.puzzleLevels[rangeLevel]}」！`
-        : `Set #${s}–#${e} (${e - s + 1} problems) to ${t.common.puzzleLevels[rangeLevel]}.`
-    );
+        ? `✓ 已将第 #${s} ～ #${e} 题（共 ${e - s + 1} 题）设为「${t.common.puzzleLevels[rangeLevel]}」`
+        : `✓ Set #${s}–#${e} (${e - s + 1}) to ${t.common.puzzleLevels[rangeLevel]}`;
+    setLevelAppliedNotice(msg);
+    setFeedback(msg);
   }
 
   function handleApplyProgressiveSixBands() {
@@ -1043,11 +1058,12 @@ export function SgfAutoSolveView() {
       })
     );
     setAutoEstimateLevel(false);
-    setFeedback(
+    const msg =
       locale === 'zh'
-        ? `已按题序将全部 ${total} 题均分成 6 档渐进定级（15k-9k → 8k-4k → 3k-1k → 1d-3d → 4d+）！`
-        : `Applied progressive 6-band levels across all ${total} problems.`
-    );
+        ? `✓ 已按题序将全部 ${total} 题均分成 6 档渐进定级！`
+        : `✓ Applied progressive 6-band levels across all ${total} problems!`;
+    setLevelAppliedNotice(msg);
+    setFeedback(msg);
   }
 
   const activeCandidate =
@@ -1500,6 +1516,26 @@ export function SgfAutoSolveView() {
                 </button>
               </div>
             )}
+
+            {/* Live Level Distribution Summary (gives instant visual confirmation on click!) */}
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-amber-200/70 pt-2 text-[11px]">
+              <span className="font-bold text-amber-950">
+                {locale === 'zh' ? '当前级别分布：' : 'Current levels:'}
+              </span>
+              {levelDistribution.map(({ level, count }) => (
+                <span
+                  key={level}
+                  className="rounded-full border border-amber-300 bg-white px-2 py-0.5 font-semibold text-stone-800"
+                >
+                  {t.common.puzzleLevels[level]}: <strong>{count}</strong>
+                </span>
+              ))}
+              {levelAppliedNotice && (
+                <span className="ml-auto rounded-full bg-emerald-100 px-2.5 py-0.5 font-bold text-emerald-800">
+                  {levelAppliedNotice}
+                </span>
+              )}
+            </div>
           </div>
         )}
 
