@@ -5,7 +5,6 @@ import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/LanguageContext';
 import { subscribeToClassesForUser } from '../services/classService';
 import { listLectures, type LectureDoc } from '../services/lectureService';
-import type { AuthorDraftPuzzle } from '../types/curriculum';
 import type { ClassDoc } from '../types/models';
 import type { PuzzleLevel } from '../types/puzzle';
 import { AuthorPage } from './AuthorPage';
@@ -13,8 +12,9 @@ import { ProblemPoolView } from './CurriculumPage';
 
 type ProblemBankTab = 'pool' | 'author' | 'solve';
 
-function parseTab(raw: string | null): ProblemBankTab {
-  if (raw === 'author' || raw === 'solve' || raw === 'pool') return raw;
+function parseTab(raw: string | null, isAdmin: boolean): ProblemBankTab {
+  if (raw === 'author') return 'author';
+  if (raw === 'solve' && isAdmin) return 'solve';
   return 'pool';
 }
 
@@ -22,17 +22,16 @@ export function ProblemBankPage() {
   const { profile } = useAuth();
   const { locale } = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = parseTab(searchParams.get('tab'));
-
-  const [lectures, setLectures] = useState<LectureDoc[]>([]);
-  const [classes, setClasses] = useState<ClassDoc[]>([]);
-  const [poolRefreshKey, setPoolRefreshKey] = useState(0);
-  const [incomingAuthorDraft, setIncomingAuthorDraft] =
-    useState<AuthorDraftPuzzle | null>(null);
 
   const isStaff =
     profile?.status === 'active' &&
     (profile.role === 'teacher' || profile.role === 'admin');
+  const isAdmin = profile?.status === 'active' && profile.role === 'admin';
+
+  const activeTab = parseTab(searchParams.get('tab'), isAdmin);
+
+  const [lectures, setLectures] = useState<LectureDoc[]>([]);
+  const [classes, setClasses] = useState<ClassDoc[]>([]);
 
   const initialLevelRaw = searchParams.get('level');
   const initialLevel: 'all' | PuzzleLevel =
@@ -44,6 +43,15 @@ export function ProblemBankPage() {
     initialLevelRaw === '4d+'
       ? initialLevelRaw
       : 'all';
+
+  // Ensure non-admin teachers visiting ?tab=solve cleanly fall back to pool
+  useEffect(() => {
+    if (searchParams.get('tab') === 'solve' && !isAdmin) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set('tab', 'pool');
+      setSearchParams(nextParams, { replace: true });
+    }
+  }, [searchParams, isAdmin, setSearchParams]);
 
   const loadLecturesList = useCallback(async () => {
     if (!isStaff) return;
@@ -69,6 +77,7 @@ export function ProblemBankPage() {
   }, [profile, isStaff]);
 
   function setActiveTab(next: ProblemBankTab) {
+    if (next === 'solve' && !isAdmin) return;
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set('tab', next);
     setSearchParams(nextParams, { replace: true });
@@ -79,31 +88,56 @@ export function ProblemBankPage() {
       ? {
           title: 'Aufgabenbank',
           poolTab: '1. Aufgabenpool',
-          poolDesc: 'Fertige Aufgaben verwalten & Kursen zuordnen',
+          poolDesc: 'Fertige Original-Aufgaben verwalten & Kursen zuordnen',
           authorTab: '2. Aufgaben erstellen',
           authorDesc: 'Eigene Stellung bauen, Varianten & Tags pflegen',
-          solveTab: '3. Antworten generieren',
-          solveDesc: 'SGF hochladen & mit KataGo automatisch lösen',
+          solveTab: '3. Sammlung lösen (Admin)',
+          solveDesc: 'Klassiker-SGF-Bände mit KataGo lösen & JSON exportieren',
         }
       : locale === 'en'
         ? {
             title: 'Problem Bank',
             poolTab: '1. Problem Pool',
-            poolDesc: 'Browse ready puzzles & assign to lectures',
+            poolDesc: 'Browse ready original puzzles & assign to lectures',
             authorTab: '2. Author Mode',
             authorDesc: 'Create puzzles, edit variation trees & tag',
-            solveTab: '3. Auto-Solve Answers',
-            solveDesc: 'Upload SGFs & run KataGo to generate answers',
+            solveTab: '3. Solve Collection (Admin)',
+            solveDesc: 'Run KataGo on classical SGF books & export JSON',
           }
         : {
             title: '练习题库',
             poolTab: '1. 题库池',
-            poolDesc: '管理已做好的题目并一键加入讲义',
+            poolDesc: '管理已做好的原创题目并一键加入讲义',
             authorTab: '2. 出题模式',
             authorDesc: '老师自己摆棋、建变化树并打标签',
-            solveTab: '3. 标注答案',
-            solveDesc: '上传无答案 SGF，用 KataGo 自动跑答案',
+            solveTab: '3. 题集标注答案（Admin）',
+            solveDesc: '上传官子谱等无答案题集 · KataGo 跑答案并导出 JSON',
           };
+
+  const visibleTabs = [
+    {
+      id: 'pool' as const,
+      label: labels.poolTab,
+      desc: labels.poolDesc,
+      activeCls: 'bg-stone-900 text-white border-stone-900',
+    },
+    {
+      id: 'author' as const,
+      label: labels.authorTab,
+      desc: labels.authorDesc,
+      activeCls: 'bg-amber-600 text-white border-amber-600',
+    },
+    ...(isAdmin
+      ? [
+          {
+            id: 'solve' as const,
+            label: labels.solveTab,
+            desc: labels.solveDesc,
+            activeCls: 'bg-emerald-700 text-white border-emerald-700',
+          },
+        ]
+      : []),
+  ];
 
   return (
     <main
@@ -111,33 +145,12 @@ export function ProblemBankPage() {
         activeTab === 'author' ? 'max-w-[1440px]' : 'max-w-6xl'
       }`}
     >
-      {/* Unified 3-Tab Header */}
+      {/* Unified Sub-Tab Header */}
       <section className="rounded-2xl border border-stone-200 bg-white px-5 py-4 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-lg font-bold text-stone-900">{labels.title}</h1>
           <div className="flex flex-wrap items-center gap-2">
-            {(
-              [
-                {
-                  id: 'pool' as const,
-                  label: labels.poolTab,
-                  desc: labels.poolDesc,
-                  activeCls: 'bg-stone-900 text-white border-stone-900',
-                },
-                {
-                  id: 'author' as const,
-                  label: labels.authorTab,
-                  desc: labels.authorDesc,
-                  activeCls: 'bg-amber-600 text-white border-amber-600',
-                },
-                {
-                  id: 'solve' as const,
-                  label: labels.solveTab,
-                  desc: labels.solveDesc,
-                  activeCls: 'bg-emerald-700 text-white border-emerald-700',
-                },
-              ] as const
-            ).map((tab) => {
+            {visibleTabs.map((tab) => {
               const isActive = activeTab === tab.id;
               return (
                 <button
@@ -168,7 +181,6 @@ export function ProblemBankPage() {
 
       {activeTab === 'pool' && isStaff && (
         <ProblemPoolView
-          key={poolRefreshKey}
           kind="puzzle"
           uid={profile?.uid ?? ''}
           lectures={lectures}
@@ -179,24 +191,9 @@ export function ProblemBankPage() {
         />
       )}
 
-      {activeTab === 'author' && isStaff && (
-        <AuthorPage
-          embedded
-          incomingDraft={incomingAuthorDraft}
-          onIncomingDraftConsumed={() => setIncomingAuthorDraft(null)}
-        />
-      )}
+      {activeTab === 'author' && isStaff && <AuthorPage embedded />}
 
-      {activeTab === 'solve' && isStaff && (
-        <SgfAutoSolveView
-          uid={profile?.uid ?? ''}
-          onSavedToPool={() => setPoolRefreshKey((k) => k + 1)}
-          onSendToAuthor={(draft) => {
-            setIncomingAuthorDraft(draft);
-            setActiveTab('author');
-          }}
-        />
-      )}
+      {activeTab === 'solve' && isAdmin && <SgfAutoSolveView />}
     </main>
   );
 }

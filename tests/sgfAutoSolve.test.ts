@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildCollectionExport,
   buildDraftFromSolvedCandidates,
+  compareSgfFileNames,
   computeAutoFocusBox,
   extractCandidatesFromKataGo,
+  parseCollectionExportJson,
   parseUnansweredSgfItem,
+  slugifyCollectionId,
   validatePvMoves,
 } from '../src/lib/sgfAutoSolve.ts';
 import type { LivePositionCheckResult } from '../src/services/positionCheckService.ts';
@@ -94,4 +98,114 @@ test('buildDraftFromSolvedCandidates builds moves tree + rightMoves/wrongMoves +
   assert.ok(draft.focusBox);
   assert.ok(draft.focusBox!.minX >= 10);
   assert.equal(computeAutoFocusBox(9, item.stones), undefined);
+});
+
+test('compareSgfFileNames naturally orders numbered classical book SGFs', () => {
+  const files = ['guanzipu_100.sgf', 'guanzipu_2.sgf', 'guanzipu_10.sgf', 'guanzipu_1.sgf'];
+  files.sort(compareSgfFileNames);
+  assert.deepEqual(files, [
+    'guanzipu_1.sgf',
+    'guanzipu_2.sgf',
+    'guanzipu_10.sgf',
+    'guanzipu_100.sgf',
+  ]);
+  assert.equal(slugifyCollectionId('官子谱 Vol.1'), '官子谱-vol-1');
+});
+
+test('buildCollectionExport and parseCollectionExportJson round-trip non-original collection cleanly', () => {
+  const sgf1 = '(;FF[4]GM[1]CA[UTF-8]SZ[19]PL[B]AB[qd][pe][qe]AW[pd][pc][qc])';
+  const sgf2 = '(;FF[4]GM[1]CA[UTF-8]SZ[19]PL[W]AB[dd][dp]AW[pd][pp])';
+  const item1 = parseUnansweredSgfItem('001.sgf', sgf1);
+  const item2 = parseUnansweredSgfItem('002.sgf', sgf2);
+  const kataResult: LivePositionCheckResult = {
+    blackWinrate: 88.5,
+    blackScoreLead: 9.2,
+    toPlay: 'B',
+    bestMoves: [
+      { gtp: 'S17', x: 17, y: 2, winrate: 92.4, scoreLead: 11.5, pv: ['S17', 'S18', 'R18'] },
+      { gtp: 'O17', x: 13, y: 2, winrate: 55.0, scoreLead: 1.0, pv: ['O17', 'S17'] },
+    ],
+    ownershipMap: null,
+    visits: 220,
+    elapsedMs: 420,
+    engine: 'gpu',
+  };
+  const cands1 = extractCandidatesFromKataGo(19, item1.stones, 'B', kataResult.bestMoves);
+
+  const exported = buildCollectionExport({
+    meta: {
+      id: 'guanzipu',
+      title: '官子谱',
+      author: '过百龄',
+      description: '清代古典名谱',
+      licenseScope: 'public_domain_classical',
+    },
+    items: [
+      {
+        parsed: item1,
+        title: '官子谱 第1题',
+        objective: '黑先',
+        levels: ['1d-3d'],
+        stage: '中盘',
+        topics: ['手筋'],
+        kataResult,
+        candidates: cands1,
+      },
+      {
+        parsed: item2,
+        title: '官子谱 第2题',
+        objective: '白先',
+        levels: ['1d-3d'],
+        stage: '中盘',
+        topics: ['手筋'],
+        kataResult: null,
+        candidates: [],
+      },
+    ],
+    onlySolved: false,
+  });
+
+  assert.equal(exported.isOriginal, false);
+  assert.equal(exported.format, 'fun-with-tsumego-collection');
+  assert.equal(exported.licenseScope, 'public_domain_classical');
+  assert.equal(exported.collection.totalProblems, 2);
+  assert.equal(exported.collection.solvedCount, 1);
+  assert.equal(exported.problems[0].id, 'guanzipu-001');
+  assert.equal(exported.problems[0].status, 'solved');
+  assert.equal(exported.problems[1].status, 'pending');
+
+  const reimported = parseCollectionExportJson(JSON.stringify(exported));
+  assert.equal(reimported.meta.title, '官子谱');
+  assert.equal(reimported.meta.author, '过百龄');
+  assert.equal(reimported.problems.length, 2);
+  assert.equal(reimported.problems[0].candidates.length, 2);
+  assert.equal(reimported.problems[1].status, 'pending');
+
+  const solvedOnly = buildCollectionExport({
+    meta: reimported.meta,
+    items: [
+      {
+        parsed: item1,
+        title: '官子谱 第1题',
+        objective: '黑先',
+        levels: ['1d-3d'],
+        stage: '中盘',
+        topics: ['手筋'],
+        kataResult,
+        candidates: cands1,
+      },
+      {
+        parsed: item2,
+        title: '官子谱 第2题',
+        objective: '白先',
+        levels: ['1d-3d'],
+        stage: '中盘',
+        topics: ['手筋'],
+        kataResult: null,
+        candidates: [],
+      },
+    ],
+    onlySolved: true,
+  });
+  assert.equal(solvedOnly.problems.length, 1);
 });

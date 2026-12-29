@@ -17,12 +17,89 @@ import type {
   PuzzleLevel,
   PuzzleStage,
   PuzzleTopic,
+  VariationMoveNode,
   VariationOutcome,
 } from '../types/puzzle.ts';
 import type {
   LivePositionBestMove,
   LivePositionCheckResult,
 } from '../services/positionCheckService.ts';
+
+export type CollectionLicenseScope =
+  | 'public_domain_classical'
+  | 'external_non_original';
+
+export interface CollectionMetaInput {
+  id: string;
+  title: string;
+  author: string;
+  description: string;
+  licenseScope: CollectionLicenseScope;
+}
+
+export interface TsumegoCollectionProblemEntry {
+  index: number;
+  id: string;
+  fileName: string;
+  title: string;
+  boardSize: BoardSize;
+  toPlay: StoneColor;
+  objective: string;
+  stones: Array<{ x: number; y: number; color: StoneColor }>;
+  focusBox?: FocusBox;
+  levels: PuzzleLevel[];
+  stage: PuzzleStage;
+  topics: PuzzleTopic[];
+  status: 'pending' | 'solved';
+  engine?: {
+    mode: 'cpu' | 'gpu';
+    visits: number;
+    elapsedMs: number;
+    blackWinrate: number;
+    blackScoreLead: number;
+  };
+  rightMoves: PuzzleAnswer[];
+  wrongMoves: PuzzleAnswer[];
+  moves: VariationMoveNode[];
+  candidates: AutoSolvedCandidate[];
+  rawSgf: string;
+}
+
+export interface TsumegoCollectionExport {
+  schemaVersion: 1;
+  format: 'fun-with-tsumego-collection';
+  isOriginal: false;
+  licenseScope: CollectionLicenseScope;
+  collection: {
+    id: string;
+    title: string;
+    author: string;
+    description: string;
+    exportedAt: string;
+    totalProblems: number;
+    solvedCount: number;
+  };
+  problems: TsumegoCollectionProblemEntry[];
+}
+
+export function slugifyCollectionId(raw: string): string {
+  const clean = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '');
+  return clean || 'tsumego-collection';
+}
+
+const naturalCollator = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: 'base',
+});
+
+/** Natural numeric filename ordering so `2.sgf` precedes `10.sgf` and `001.sgf` precedes `010.sgf`. */
+export function compareSgfFileNames(a: string, b: string): number {
+  return naturalCollator.compare(a, b);
+}
 
 const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
 
@@ -423,4 +500,264 @@ export function buildDraftFromSolvedCandidates(params: {
     sourceCategory: 'teacher',
     status: 'ready',
   };
+}
+
+export interface CollectionBuildItemInput {
+  parsed: ParsedSgfSolveItem;
+  title: string;
+  objective: string;
+  levels: readonly PuzzleLevel[];
+  stage: PuzzleStage;
+  topics: readonly PuzzleTopic[];
+  kataResult: LivePositionCheckResult | null;
+  candidates: readonly AutoSolvedCandidate[];
+}
+
+/**
+ * Exports an entire classical/non-original SGF collection (e.g. 官子谱, 玄玄棋经)
+ * as a single ordered JSON bundle for the Fun with Tsumego app (`isOriginal: false`).
+ * Never scatters into Academy's proprietary original problemPool.
+ */
+export function buildCollectionExport(params: {
+  meta: CollectionMetaInput;
+  items: readonly CollectionBuildItemInput[];
+  onlySolved?: boolean;
+  locale?: 'zh' | 'en' | 'de';
+}): TsumegoCollectionExport {
+  const { meta, items, onlySolved = false, locale = 'zh' } = params;
+  const colId = slugifyCollectionId(meta.id || meta.title);
+  const colTitle = meta.title.trim() || colId;
+
+  const filtered = onlySolved
+    ? items.filter((it) => it.candidates.length > 0)
+    : items;
+
+  const problems: TsumegoCollectionProblemEntry[] = filtered.map((it, idx) => {
+    const seq = idx + 1;
+    const padded = String(seq).padStart(3, '0');
+    const isSolved = it.candidates.length > 0;
+
+    const rightMoves: PuzzleAnswer[] = [];
+    const wrongMoves: PuzzleAnswer[] = [];
+    it.candidates.forEach((c, cIdx) => {
+      const label = String.fromCharCode(65 + cIdx);
+      const note =
+        c.outcome === 'right'
+          ? cIdx === 0
+            ? `正解 ${label}（胜率 ${c.winrate.toFixed(1)}%，目数 ${c.scoreLead >= 0 ? '+' : ''}${c.scoreLead.toFixed(1)}）`
+            : `同样可行 ${label}（胜率 ${c.winrate.toFixed(1)}%，仅差 ${c.scoreDrop.toFixed(1)} 目）`
+          : `常见错解 ${label}（胜率 ${c.winrate.toFixed(1)}%，亏 ${c.scoreDrop.toFixed(1)} 目）`;
+
+      const ans: PuzzleAnswer = {
+        x: c.x,
+        y: c.y,
+        gtp: c.gtp,
+        pv: c.pv.filter(Boolean),
+        winrate: Number(c.winrate.toFixed(1)),
+        scoreLead: c.scoreLead,
+        scoreDrop: c.scoreDrop,
+        note,
+      };
+      if (c.outcome === 'right') rightMoves.push(ans);
+      else wrongMoves.push(ans);
+    });
+
+    const moves = isSolved
+      ? buildUnifiedMoveTree({
+          boardSize: it.parsed.boardSize,
+          toPlay: it.parsed.toPlay,
+          rightMoves,
+          wrongMoves,
+        })
+      : [];
+
+    const extraPts = it.candidates.flatMap((c) =>
+      c.moves.map((m) => ({ x: m.x, y: m.y }))
+    );
+    const focusBox = computeAutoFocusBox(
+      it.parsed.boardSize,
+      it.parsed.stones,
+      extraPts
+    );
+
+    const turnLabel =
+      it.parsed.toPlay === 'B'
+        ? locale === 'de'
+          ? 'Schwarz am Zug'
+          : locale === 'en'
+            ? 'Black to play'
+            : '黑先'
+        : locale === 'de'
+          ? 'Weiß am Zug'
+          : locale === 'en'
+            ? 'White to play'
+            : '白先';
+
+    return {
+      index: seq,
+      id: `${colId}-${padded}`,
+      fileName: it.parsed.fileName,
+      title: it.title.trim() || `${colTitle} #${seq}`,
+      boardSize: it.parsed.boardSize,
+      toPlay: it.parsed.toPlay,
+      objective: it.objective.trim() || turnLabel,
+      stones: it.parsed.stones.map((s) => ({ x: s.x, y: s.y, color: s.color })),
+      ...(focusBox ? { focusBox } : {}),
+      levels: it.levels.length > 0 ? [...it.levels] : ['1d-3d'],
+      stage: it.stage,
+      topics: it.topics.length > 0 ? [...it.topics] : ['死活'],
+      status: isSolved ? 'solved' : 'pending',
+      ...(it.kataResult
+        ? {
+            engine: {
+              mode: it.kataResult.engine,
+              visits: it.kataResult.visits,
+              elapsedMs: it.kataResult.elapsedMs,
+              blackWinrate: it.kataResult.blackWinrate,
+              blackScoreLead: it.kataResult.blackScoreLead,
+            },
+          }
+        : {}),
+      rightMoves,
+      wrongMoves,
+      moves,
+      candidates: it.candidates.map((c) => ({
+        ...c,
+        pv: [...c.pv],
+        moves: c.moves.map((m) => ({ ...m })),
+      })),
+      rawSgf: it.parsed.rawSgf,
+    };
+  });
+
+  const solvedCount = problems.filter((p) => p.status === 'solved').length;
+
+  return {
+    schemaVersion: 1,
+    format: 'fun-with-tsumego-collection',
+    isOriginal: false,
+    licenseScope: meta.licenseScope,
+    collection: {
+      id: colId,
+      title: colTitle,
+      author: meta.author.trim(),
+      description: meta.description.trim(),
+      exportedAt: new Date().toISOString(),
+      totalProblems: problems.length,
+      solvedCount,
+    },
+    problems,
+  };
+}
+
+/**
+ * Parses a previously exported `fun-with-tsumego-collection` JSON file so an admin
+ * can resume solving a large classical book (e.g. 官子谱) across sessions without losing work.
+ */
+export function parseCollectionExportJson(rawText: string): {
+  meta: CollectionMetaInput;
+  problems: TsumegoCollectionProblemEntry[];
+} {
+  const parsed: unknown = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid collection JSON: expected a root object.');
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.format !== 'fun-with-tsumego-collection' || !Array.isArray(obj.problems)) {
+    throw new Error(
+      'Unsupported JSON format: expected a Fun with Tsumego collection export.'
+    );
+  }
+  const col = (obj.collection as Record<string, unknown> | undefined) ?? {};
+  const licenseScope: CollectionLicenseScope =
+    obj.licenseScope === 'external_non_original'
+      ? 'external_non_original'
+      : 'public_domain_classical';
+
+  const meta: CollectionMetaInput = {
+    id: typeof col.id === 'string' && col.id.trim() ? col.id.trim() : 'collection',
+    title:
+      typeof col.title === 'string' && col.title.trim()
+        ? col.title.trim()
+        : 'Untitled Collection',
+    author: typeof col.author === 'string' ? col.author.trim() : '',
+    description:
+      typeof col.description === 'string' ? col.description.trim() : '',
+    licenseScope,
+  };
+
+  const problems: TsumegoCollectionProblemEntry[] = [];
+  for (const rawEntry of obj.problems) {
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+      continue;
+    }
+    const p = rawEntry as Record<string, unknown>;
+    const boardSize =
+      p.boardSize === 9 || p.boardSize === 13 || p.boardSize === 19
+        ? p.boardSize
+        : 19;
+    const toPlay: StoneColor = p.toPlay === 'W' ? 'W' : 'B';
+    const stones = Array.isArray(p.stones)
+      ? p.stones
+          .filter(
+            (s): s is { x: number; y: number; color: StoneColor } =>
+              Boolean(s) &&
+              typeof s === 'object' &&
+              typeof (s as { x?: unknown }).x === 'number' &&
+              typeof (s as { y?: unknown }).y === 'number' &&
+              ((s as { color?: unknown }).color === 'B' ||
+                (s as { color?: unknown }).color === 'W')
+          )
+          .map((s) => ({ x: s.x, y: s.y, color: s.color }))
+      : [];
+
+    const candidates: AutoSolvedCandidate[] = Array.isArray(p.candidates)
+      ? (p.candidates as AutoSolvedCandidate[])
+      : [];
+
+    problems.push({
+      index: typeof p.index === 'number' ? p.index : problems.length + 1,
+      id: typeof p.id === 'string' ? p.id : `${meta.id}-${problems.length + 1}`,
+      fileName:
+        typeof p.fileName === 'string'
+          ? p.fileName
+          : `${String(problems.length + 1).padStart(3, '0')}.sgf`,
+      title:
+        typeof p.title === 'string' && p.title.trim()
+          ? p.title.trim()
+          : `${meta.title} #${problems.length + 1}`,
+      boardSize,
+      toPlay,
+      objective: typeof p.objective === 'string' ? p.objective : '',
+      stones,
+      focusBox:
+        p.focusBox && typeof p.focusBox === 'object'
+          ? (p.focusBox as FocusBox)
+          : undefined,
+      levels: Array.isArray(p.levels)
+        ? (p.levels as PuzzleLevel[])
+        : ['1d-3d'],
+      stage:
+        p.stage === '布局' || p.stage === '中盘' || p.stage === '收官'
+          ? p.stage
+          : '中盘',
+      topics: Array.isArray(p.topics) ? (p.topics as PuzzleTopic[]) : ['死活'],
+      status: candidates.length > 0 || p.status === 'solved' ? 'solved' : 'pending',
+      engine:
+        p.engine && typeof p.engine === 'object'
+          ? (p.engine as TsumegoCollectionProblemEntry['engine'])
+          : undefined,
+      rightMoves: Array.isArray(p.rightMoves)
+        ? (p.rightMoves as PuzzleAnswer[])
+        : [],
+      wrongMoves: Array.isArray(p.wrongMoves)
+        ? (p.wrongMoves as PuzzleAnswer[])
+        : [],
+      moves: Array.isArray(p.moves) ? (p.moves as VariationMoveNode[]) : [],
+      candidates,
+      rawSgf: typeof p.rawSgf === 'string' ? p.rawSgf : '',
+    });
+  }
+
+  return { meta, problems };
 }

@@ -13,11 +13,15 @@ import {
   PUZZLE_TOPICS,
 } from '../lib/puzzleTags';
 import {
-  buildDraftFromSolvedCandidates,
+  buildCollectionExport,
+  compareSgfFileNames,
   computeAutoFocusBox,
   extractCandidatesFromKataGo,
+  parseCollectionExportJson,
   parseUnansweredSgfItem,
+  slugifyCollectionId,
   type AutoSolvedCandidate,
+  type CollectionLicenseScope,
   type ParsedSgfSolveItem,
 } from '../lib/sgfAutoSolve';
 import { playStoneClick } from '../lib/stoneSound';
@@ -27,15 +31,13 @@ import {
   isGpuWhatIfConfigured,
   type LivePositionCheckResult,
 } from '../services/positionCheckService';
-import { saveBatchToPool, savePuzzleToPool } from '../services/poolService';
-import type { AuthorDraftPuzzle } from '../types/curriculum';
 import type {
   PuzzleLevel,
   PuzzleStage,
   PuzzleTopic,
 } from '../types/puzzle';
 
-type SolveStatus = 'pending' | 'solving' | 'solved' | 'saved' | 'error';
+type SolveStatus = 'pending' | 'solving' | 'solved' | 'error';
 
 interface AutoSolveQueueItem {
   parsed: ParsedSgfSolveItem;
@@ -48,26 +50,43 @@ interface AutoSolveQueueItem {
   errorMsg: string | null;
   kataResult: LivePositionCheckResult | null;
   candidates: AutoSolvedCandidate[];
-  savedPoolId: string | null;
 }
 
-export function SgfAutoSolveView({
-  uid,
-  onSavedToPool,
-  onSendToAuthor,
-}: {
-  uid: string;
-  onSavedToPool: () => void;
-  onSendToAuthor: (draft: AuthorDraftPuzzle) => void;
-}) {
+function downloadJsonFile(data: unknown, fileName: string) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export function SgfAutoSolveView() {
   const { locale, t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonResumeInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const cpuReady = isCpuWhatIfConfigured();
   const gpuReady = isGpuWhatIfConfigured();
+  // Classical books (官子谱, 玄玄棋经) benefit from GPU deep reading when available
   const [engineMode, setEngineMode] = useState<'cpu' | 'gpu'>(() =>
-    cpuReady ? 'cpu' : 'gpu'
+    gpuReady ? 'gpu' : 'cpu'
+  );
+
+  // Collection-level metadata (non-original books stay grouped as a collection!)
+  const [collectionTitle, setCollectionTitle] = useState('');
+  const [collectionId, setCollectionId] = useState('');
+  const [collectionAuthor, setCollectionAuthor] = useState('');
+  const [collectionDesc, setCollectionDesc] = useState('');
+  const [licenseScope, setLicenseScope] = useState<CollectionLicenseScope>(
+    'public_domain_classical'
   );
 
   const [items, setItems] = useState<AutoSolveQueueItem[]>([]);
@@ -79,8 +98,6 @@ export function SgfAutoSolveView({
     done: number;
     total: number;
   } | null>(null);
-  const [savingBatch, setSavingBatch] = useState(false);
-  const [savingSingle, setSavingSingle] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   // Active item playback state
@@ -108,104 +125,120 @@ export function SgfAutoSolveView({
   const L = useMemo(() => {
     if (locale === 'de') {
       return {
-        heading: 'SGF hochladen & Antworten mit KataGo generieren',
+        adminBadge: 'Nur Admin · Klassische / externe Sammlung (nicht original)',
+        heading: 'Aufgabensammlung mit KataGo lösen & für Fun with Tsumego exportieren',
         subtitle:
-          'Lade eine oder mehrere SGF-Aufgaben ohne Antworten hoch. KataGo berechnet den besten Zug, Gegenvarianten und häufige Fehler – danach kurz prüfen, taggen und direkt in den Aufgabenpool speichern.',
-        uploadBtn: 'SGF hochladen (Mehrfachauswahl)',
+          'Lade eine komplette klassische SGF-Sammlung (z. B. Guanzipu / Gokyo Shumyo) als geordneten Band hoch, lasse KataGo die Lösungen berechnen und exportiere eine fertige JSON-Datei für die Fun-with-Tsumego-App. Wird niemals in den eigenen Original-Pool gestreut.',
+        colTitleLabel: 'Sammlungsname (z. B. Guanzipu)',
+        colIdLabel: 'Sammlungs-ID (Dateiname)',
+        colAuthorLabel: 'Autor / Epoche (optional)',
+        colDescLabel: 'Kurzbeschreibung (optional)',
+        licenseLabel: 'Herkunft / Lizenz',
+        licenseClassical: 'Klassisch gemeinfrei (nicht original)',
+        licenseExternal: 'Externe Sammlung (nicht original)',
+        uploadFolderBtn: 'Ordner hochladen',
+        uploadFilesBtn: 'SGF-Dateien (Mehrfach)',
+        resumeJsonBtn: 'JSON fortsetzen',
         pasteBtn: 'SGF einfügen',
-        pastePlaceholder: 'SGF-Text hier einfügen, z. B. (;FF[4]GM[1]SZ[9]AB[...]AW[...]PL[B])',
-        pasteConfirm: 'Zur Warteschlange hinzufügen',
+        pastePlaceholder: 'SGF-Text einfügen, z. B. (;FF[4]GM[1]SZ[19]AB[...]AW[...]PL[B])',
+        pasteConfirm: 'Zur Sammlung hinzufügen',
         cancel: 'Abbrechen',
         cpuLabel: 'CPU schnell (60v · ~1–2s)',
-        gpuLabel: 'GPU tief (220v · Tsumego)',
-        solveAllBtn: 'Alle offenen lösen',
+        gpuLabel: 'GPU tief (220v · Klassiker-Tsumego)',
+        solveAllBtn: 'Alle offenen mit KataGo lösen',
         stopBtn: 'Stoppen',
-        saveAllBtn: 'Alle gelösten in Pool speichern',
-        clearBtn: 'Liste leeren',
-        queueTitle: 'Warteschlange',
+        exportSolvedBtn: 'Gelöste Sammlung als JSON exportieren (Fun with Tsumego)',
+        exportAllBtn: 'Fortschritt-JSON speichern (zum Fortsetzen)',
+        clearBtn: 'Sammlung leeren',
+        queueTitle: 'Aufgaben im Band',
         emptyQueue:
-          'Noch keine SGF-Dateien hochgeladen. Klicke oben auf „SGF hochladen“ oder füge SGF-Text ein.',
-        statusPending: 'Wartet',
-        statusSolving: 'Berechnet…',
+          'Noch keine SGF-Sammlung geladen. Wähle oben „Ordner hochladen“ (behält Nummerierung bei) oder „JSON fortsetzen“.',
+        statusPending: 'Offen',
+        statusSolving: 'Läuft…',
         statusSolved: 'Gelöst ✓',
-        statusSaved: 'Im Pool ✓',
         statusError: 'Fehler',
-        solveOneBtn: 'Antwort mit KataGo berechnen',
+        solveOneBtn: 'Diese Aufgabe mit KataGo lösen',
         reSolveOneBtn: 'Neu berechnen',
         solvingBtn: 'KataGo rechnet…',
-        saveOneBtn: 'In Aufgabenpool speichern',
-        sendToAuthorBtn: 'Im Autor-Modus verfeinern',
         flipTurnBtn: 'Zugrecht wechseln',
         fullBoard: 'Ganzes Brett',
         autoCrop: 'Ausschnitt',
         moveNums: 'Zugnr.',
-        candidatesHeading: 'KataGo-Antwortvorschläge (Klick = Abspielen)',
+        candidatesHeading: 'KataGo-Antworten (Klick = Abspielen)',
         noCandidatesYet:
-          'Klicke auf „Antwort mit KataGo berechnen“, um Bestzug, Varianten und Fehler automatisch zu erzeugen.',
+          'Klicke auf „Diese Aufgabe mit KataGo lösen“ oder oben auf „Alle offenen lösen“.',
         markRight: 'Richtig ✓',
         markWrong: 'Falsch ✕',
         deleteCand: 'Entfernen',
         backToStart: 'Ausgangsstellung',
         titleLabel: 'Aufgabentitel',
         objectiveLabel: 'Aufgabenstellung',
-        levelsLabel: 'Stufe (Mehrfachauswahl)',
+        levelsLabel: 'Stufe',
         stageLabel: 'Phase',
         topicsLabel: 'Themen',
-        applyTagsAllBtn: 'Aktuelle Tags auf alle anwenden',
+        applyTagsAllBtn: 'Tags auf ganze Sammlung anwenden',
         noEngineWarn:
           'Weder CPU- noch GPU-KataGo-Dienst ist konfiguriert. Bitte VITE_SCORE_API_URL oder VITE_ANALYSIS_API_URL prüfen.',
         hasBranchesNote:
-          'Hinweis: Diese SGF enthält bereits Züge; KataGo berechnet neue Antworten ab der Ausgangsstellung.',
+          'Hinweis: Diese SGF enthält bereits Züge; KataGo berechnet frische Antworten ab der Ausgangsstellung.',
         blackToPlay: 'Schwarz am Zug',
         whiteToPlay: 'Weiß am Zug',
       };
     }
     if (locale === 'en') {
       return {
-        heading: 'Upload SGF & Auto-Generate Answers with KataGo',
+        adminBadge: 'Admin Only · Non-Original Book Collection',
+        heading: 'Auto-Solve Classical SGF Collections & Export JSON (Fun with Tsumego)',
         subtitle:
-          'Upload one or multiple unanswered SGF puzzles. KataGo computes the best move, alternative solutions, and common wrong refutations — review, tag, and save straight to the Problem Pool.',
-        uploadBtn: 'Upload SGFs (multi-select)',
+          'Upload an entire unanswered SGF book (e.g. Guanzipu, Xuanxuan Qijing, Gokyo Shumyo) as one ordered collection, run KataGo to generate answers & variations, and export a structured JSON file for the Fun with Tsumego app. Kept strictly separate from Academy original puzzles.',
+        colTitleLabel: 'Collection Title (e.g. Guanzipu)',
+        colIdLabel: 'Collection ID (export slug)',
+        colAuthorLabel: 'Author / Era (optional)',
+        colDescLabel: 'Short Description (optional)',
+        licenseLabel: 'Provenance / License',
+        licenseClassical: 'Public Domain Classical (non-original)',
+        licenseExternal: 'External Collection (non-original)',
+        uploadFolderBtn: 'Upload SGF Folder',
+        uploadFilesBtn: 'Upload SGFs (multi)',
+        resumeJsonBtn: 'Resume from JSON',
         pasteBtn: 'Paste SGF',
-        pastePlaceholder: 'Paste SGF text here, e.g. (;FF[4]GM[1]SZ[9]AB[...]AW[...]PL[B])',
-        pasteConfirm: 'Add to Queue',
+        pastePlaceholder: 'Paste SGF text, e.g. (;FF[4]GM[1]SZ[19]AB[...]AW[...]PL[B])',
+        pasteConfirm: 'Add to Collection',
         cancel: 'Cancel',
         cpuLabel: 'Fast CPU (60v · ~1–2s)',
-        gpuLabel: 'Deep GPU (220v · Tsumego)',
-        solveAllBtn: 'Solve All Pending',
-        stopBtn: 'Stop',
-        saveAllBtn: 'Save All Solved to Pool',
-        clearBtn: 'Clear Queue',
-        queueTitle: 'Upload Queue',
+        gpuLabel: 'Deep GPU (220v · Classical Tsumego)',
+        solveAllBtn: 'Run KataGo on All Pending',
+        stopBtn: 'Stop Batch',
+        exportSolvedBtn: 'Export Solved Collection JSON (Fun with Tsumego)',
+        exportAllBtn: 'Save Progress JSON (Resume Later)',
+        clearBtn: 'Clear',
+        queueTitle: 'Problems in Collection',
         emptyQueue:
-          'No SGF files uploaded yet. Click "Upload SGFs" above or paste raw SGF text to start.',
+          'No SGF collection loaded yet. Click "Upload SGF Folder" (auto-sorted in book order) or "Resume from JSON".',
         statusPending: 'Pending',
         statusSolving: 'Solving…',
         statusSolved: 'Solved ✓',
-        statusSaved: 'Saved ✓',
         statusError: 'Error',
-        solveOneBtn: 'Run KataGo Answer',
+        solveOneBtn: 'Solve This Problem with KataGo',
         reSolveOneBtn: 'Re-run KataGo',
         solvingBtn: 'KataGo solving…',
-        saveOneBtn: 'Save to Problem Pool',
-        sendToAuthorBtn: 'Refine in Author Mode',
         flipTurnBtn: 'Flip Turn',
         fullBoard: 'Full Board',
         autoCrop: 'Auto Crop',
         moveNums: 'Moves #',
         candidatesHeading: 'KataGo Candidate Answers (click to replay)',
         noCandidatesYet:
-          'Click "Run KataGo Answer" to generate the best move, refutation variations, and wrong moves.',
+          'Click "Solve This Problem with KataGo" or "Run KataGo on All Pending" above.',
         markRight: 'Correct ✓',
         markWrong: 'Wrong ✕',
         deleteCand: 'Remove',
         backToStart: 'Initial Position',
-        titleLabel: 'Puzzle Title',
+        titleLabel: 'Problem Title',
         objectiveLabel: 'Prompt / Objective',
-        levelsLabel: 'Levels (multi-select)',
+        levelsLabel: 'Levels',
         stageLabel: 'Stage',
         topicsLabel: 'Topics',
-        applyTagsAllBtn: 'Apply tags to all queued items',
+        applyTagsAllBtn: 'Apply tags to entire collection',
         noEngineWarn:
           'Neither CPU nor GPU KataGo endpoint is configured. Check VITE_SCORE_API_URL or VITE_ANALYSIS_API_URL.',
         hasBranchesNote:
@@ -215,65 +248,82 @@ export function SgfAutoSolveView({
       };
     }
     return {
-      heading: '上传 SGF 题目 · KataGo 自动标注答案',
+      adminBadge: '仅管理员 · 整本题集模式（非原创 · 不散入学院题库池）',
+      heading: '无答案题集 · KataGo 批量标注并导出 JSON（用于 Fun with Tsumego）',
       subtitle:
-        '支持单个或批量上传没有答案的 SGF 死活 / 手筋 / 吃子题。一键调用 KataGo 自动跑出正解、变化图与常见错解，审阅打标后直接入「题库池」，也可送进「出题模式」精修。',
-      uploadBtn: '上传 SGF 题目（可多选）',
-      pasteBtn: '粘贴 SGF 文本',
-      pastePlaceholder: '粘贴 SGF 内容，例如 (;FF[4]GM[1]SZ[9]AB[...]AW[...]PL[B])',
-      pasteConfirm: '加入待标注列表',
+        '专为《官子谱》《玄玄棋经》《碁经众妙》等整本无答案题集设计：以完整题集形式按序管理（绝不打散、不混入学院原创题库），仅管理员可调用 KataGo 批量跑出正解与变化树，审阅后直接导出标准 JSON 文件供 Fun with Tsumego App 使用。',
+      colTitleLabel: '题集名称（如：官子谱）',
+      colIdLabel: '题集编号（用于导出文件名与 ID）',
+      colAuthorLabel: '作者 / 朝代（选填，如：过百龄·清）',
+      colDescLabel: '题集简介（选填）',
+      licenseLabel: '版权与来源属性',
+      licenseClassical: '古典公版名谱（非原创）',
+      licenseExternal: '外部题集（非原创）',
+      uploadFolderBtn: '📁 上传整个题集文件夹',
+      uploadFilesBtn: '📂 上传 SGF（多选）',
+      resumeJsonBtn: '📥 导入进度 JSON 续跑',
+      pasteBtn: '📋 粘贴单题 SGF',
+      pastePlaceholder: '粘贴 SGF 内容，例如 (;FF[4]GM[1]SZ[19]AB[...]AW[...]PL[B])',
+      pasteConfirm: '加入当前题集',
       cancel: '取消',
       cpuLabel: '⚡ 免费 CPU（60v · ~1–2秒/题）',
-      gpuLabel: '🔥 深度 GPU（220v · 高精度死活）',
-      solveAllBtn: '⚡ 一键批量跑全部答案',
+      gpuLabel: '🔥 深度 GPU（220v · 推荐古谱死活）',
+      solveAllBtn: '⚡ 批量跑剩余未标注题目',
       stopBtn: '停止批量',
-      saveAllBtn: '💾 全部已跑完入题库池',
-      clearBtn: '清空列表',
-      queueTitle: '待标注题目列表',
+      exportSolvedBtn: '📦 导出已标注题集 JSON（Fun with Tsumego）',
+      exportAllBtn: '💾 导出完整进度 JSON（断点续跑）',
+      clearBtn: '清空题集',
+      queueTitle: '本题集目录',
       emptyQueue:
-        '还没有上传 SGF 题目。点击上方「上传 SGF 题目」选择文件，或点击「粘贴 SGF 文本」。',
-      statusPending: '待跑答案',
+        '还没有载入题集。点击上方「上传整个题集文件夹」（自动按 1, 2, …, 100 顺序排列）或「导入进度 JSON 续跑」。',
+      statusPending: '待标注',
       statusSolving: '计算中…',
-      statusSolved: '已生成答案 ✓',
-      statusSaved: '已入题库 ✓',
+      statusSolved: '已标注 ✓',
       statusError: '失败',
       solveOneBtn: '⚡ 用 KataGo 跑这一题答案',
-      reSolveOneBtn: '🔄 重跑答案',
+      reSolveOneBtn: '🔄 重跑这一题',
       solvingBtn: 'KataGo 正在计算…',
-      saveOneBtn: '💾 保存到题库池',
-      sendToAuthorBtn: '✏️ 送入出题模式精修',
       flipTurnBtn: '切换黑白先手',
       fullBoard: '全盘',
       autoCrop: '局部缩放',
       moveNums: '手数',
-      candidatesHeading: 'KataGo 候选答案（点击在棋盘演示变化）',
+      candidatesHeading: 'KataGo 标注结果（点击在棋盘演示变化）',
       noCandidatesYet:
-        '点击上方「用 KataGo 跑这一题答案」，自动生成正解 A、可行变化和常见错解反击图。',
+        '点击下方「用 KataGo 跑这一题答案」或上方「批量跑剩余未标注题目」生成答案与变化图。',
       markRight: '✓ 正解',
       markWrong: '✕ 错解',
       deleteCand: '删除',
       backToStart: '回到初始局面',
-      titleLabel: '题目标题',
+      titleLabel: '单题标题',
       objectiveLabel: '题干提示',
       levelsLabel: '适用级别（可多选）',
       stageLabel: '阶段',
       topicsLabel: '知识点标签',
-      applyTagsAllBtn: '套用当前级别/阶段/知识点到全部题目',
+      applyTagsAllBtn: '套用当前级别/阶段/知识点到整本题集',
       noEngineWarn:
         '尚未配置 CPU 或 GPU KataGo 服务地址（VITE_SCORE_API_URL / VITE_ANALYSIS_API_URL）。',
       hasBranchesNote:
-        '提示：该 SGF 文件原本已有分支或手数，KataGo 将以初始局面重新生成答案。',
+        '提示：该 SGF 原本带有分支或手数，KataGo 将从初始局面重新生成标准答案。',
       blackToPlay: '黑先',
       whiteToPlay: '白先',
     };
   }, [locale]);
 
-  function createQueueItem(parsed: ParsedSgfSolveItem): AutoSolveQueueItem {
-    const turnText =
-      parsed.toPlay === 'B' ? L.blackToPlay : L.whiteToPlay;
+  function createQueueItem(
+    parsed: ParsedSgfSolveItem,
+    bookTitle: string,
+    seqIndex: number
+  ): AutoSolveQueueItem {
+    const turnText = parsed.toPlay === 'B' ? L.blackToPlay : L.whiteToPlay;
+    const cleanTitle =
+      parsed.title && parsed.title !== 'Untitled SGF'
+        ? parsed.title
+        : bookTitle
+          ? `${bookTitle} #${seqIndex}`
+          : `#${seqIndex}`;
     return {
       parsed,
-      title: parsed.title,
+      title: cleanTitle,
       objective:
         parsed.comment ||
         (locale === 'de'
@@ -281,30 +331,66 @@ export function SgfAutoSolveView({
           : locale === 'en'
             ? `${turnText}: Find the best move.`
             : `${turnText}：请找出最佳一手。`),
-      levels: ['beginner'],
+      levels: ['1d-3d'],
       stage: '中盘',
       topics: ['死活'],
       status: 'pending',
       errorMsg: null,
       kataResult: null,
       candidates: [],
-      savedPoolId: null,
     };
   }
 
-  async function handleFilesChange(e: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = '';
-    if (files.length === 0) return;
+  async function ingestSgfFileList(files: File[]) {
+    const sgfFiles = files
+      .filter((f) => /\.sgf$/i.test(f.name) || /\.txt$/i.test(f.name))
+      .sort((a, b) => {
+        const pathA =
+          (a as File & { webkitRelativePath?: string }).webkitRelativePath ||
+          a.name;
+        const pathB =
+          (b as File & { webkitRelativePath?: string }).webkitRelativePath ||
+          b.name;
+        return compareSgfFileNames(pathA, pathB);
+      });
+
+    if (sgfFiles.length === 0) {
+      setFeedback(
+        locale === 'zh'
+          ? '所选文件中未找到 .sgf 文件。'
+          : 'No .sgf files found in selection.'
+      );
+      return;
+    }
+
+    // Auto-fill collection title from folder name if empty
+    let effectiveTitle = collectionTitle.trim();
+    if (!effectiveTitle) {
+      const rel = (
+        sgfFiles[0] as File & { webkitRelativePath?: string }
+      ).webkitRelativePath;
+      if (rel && rel.includes('/')) {
+        effectiveTitle = rel.split('/')[0].trim();
+        setCollectionTitle(effectiveTitle);
+        if (!collectionId.trim()) {
+          setCollectionId(slugifyCollectionId(effectiveTitle));
+        }
+      }
+    }
 
     const added: AutoSolveQueueItem[] = [];
     const errors: string[] = [];
+    const baseCount = items.length;
 
-    for (const file of files) {
+    for (let i = 0; i < sgfFiles.length; i += 1) {
+      const file = sgfFiles[i];
+      const relName =
+        (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+        file.name;
       try {
         const text = await file.text();
-        const parsed = parseUnansweredSgfItem(file.name, text);
-        added.push(createQueueItem(parsed));
+        const parsed = parseUnansweredSgfItem(relName, text);
+        added.push(createQueueItem(parsed, effectiveTitle, baseCount + added.length + 1));
       } catch (err: unknown) {
         errors.push(
           `${file.name}: ${err instanceof Error ? err.message : 'Invalid SGF'}`
@@ -316,6 +402,7 @@ export function SgfAutoSolveView({
       setItems((prev) => [...prev, ...added]);
       setSelectedId((prev) => prev ?? added[0].parsed.id);
     }
+
     if (errors.length > 0) {
       setFeedback(
         `${added.length > 0 ? `+${added.length} SGF · ` : ''}${errors.slice(0, 3).join(' | ')}`
@@ -323,8 +410,78 @@ export function SgfAutoSolveView({
     } else if (added.length > 0) {
       setFeedback(
         locale === 'zh'
-          ? `已载入 ${added.length} 份 SGF 题目，可点击「一键批量跑全部答案」或逐题运行 KataGo。`
-          : `Loaded ${added.length} SGF puzzle(s). Ready to run KataGo.`
+          ? `已按编号顺序载入 ${added.length} 题到当前题集（共 ${baseCount + added.length} 题）。`
+          : `Loaded ${added.length} SGF problem(s) in numeric order.`
+      );
+    }
+  }
+
+  async function handleFilesChange(e: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length > 0) await ingestSgfFileList(files);
+  }
+
+  async function handleResumeJsonChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const { meta, problems } = parseCollectionExportJson(text);
+      setCollectionTitle(meta.title);
+      setCollectionId(meta.id);
+      setCollectionAuthor(meta.author);
+      setCollectionDesc(meta.description);
+      setLicenseScope(meta.licenseScope);
+
+      const restored: AutoSolveQueueItem[] = problems.map((p) => ({
+        parsed: {
+          id: p.id,
+          fileName: p.fileName,
+          title: p.title,
+          boardSize: p.boardSize,
+          stones: p.stones,
+          toPlay: p.toPlay,
+          comment: p.objective,
+          hasExistingBranches: false,
+          existingMoveCount: 0,
+          rawSgf: p.rawSgf,
+        },
+        title: p.title,
+        objective: p.objective,
+        levels: p.levels,
+        stage: p.stage,
+        topics: p.topics,
+        status: p.status === 'solved' && p.candidates.length > 0 ? 'solved' : 'pending',
+        errorMsg: null,
+        kataResult: p.engine
+          ? {
+              blackWinrate: p.engine.blackWinrate,
+              blackScoreLead: p.engine.blackScoreLead,
+              toPlay: p.toPlay,
+              bestMoves: [],
+              ownershipMap: null,
+              visits: p.engine.visits,
+              elapsedMs: p.engine.elapsedMs,
+              engine: p.engine.mode,
+            }
+          : null,
+        candidates: p.candidates,
+      }));
+
+      setItems(restored);
+      const firstPending = restored.find((x) => x.status === 'pending');
+      setSelectedId((firstPending ?? restored[0])?.parsed.id ?? null);
+      const solvedCnt = restored.filter((x) => x.status === 'solved').length;
+      setFeedback(
+        locale === 'zh'
+          ? `已恢复题集「${meta.title}」：共 ${restored.length} 题（已标注 ${solvedCnt} 题，待跑 ${restored.length - solvedCnt} 题）。`
+          : `Resumed collection "${meta.title}": ${solvedCnt}/${restored.length} already solved.`
+      );
+    } catch (err: unknown) {
+      setFeedback(
+        err instanceof Error ? err.message : 'Failed to parse collection JSON.'
       );
     }
   }
@@ -333,8 +490,12 @@ export function SgfAutoSolveView({
     const raw = pasteText.trim();
     if (!raw) return;
     try {
-      const parsed = parseUnansweredSgfItem(`pasted_${items.length + 1}.sgf`, raw);
-      const next = createQueueItem(parsed);
+      const seq = items.length + 1;
+      const parsed = parseUnansweredSgfItem(
+        `${String(seq).padStart(3, '0')}.sgf`,
+        raw
+      );
+      const next = createQueueItem(parsed, collectionTitle.trim(), seq);
       setItems((prev) => [...prev, next]);
       setSelectedId(parsed.id);
       setPasteText('');
@@ -449,8 +610,8 @@ export function SgfAutoSolveView({
     abortRef.current = null;
     setFeedback(
       locale === 'zh'
-        ? `批量标注完成：成功生成 ${okCount} / ${targets.length} 题答案。审阅无误后可点「全部已跑完入题库池」。`
-        : `Batch complete: solved ${okCount} / ${targets.length} puzzles.`
+        ? `批量标注完成：本次成功 ${okCount} / ${targets.length} 题。现在可以点击「导出已标注题集 JSON」直接用于 Fun with Tsumego App！`
+        : `Batch complete: solved ${okCount} / ${targets.length} problems. Ready to export JSON.`
     );
   }
 
@@ -458,107 +619,37 @@ export function SgfAutoSolveView({
     abortRef.current?.abort();
   }
 
-  function buildDraftForItem(item: AutoSolveQueueItem): AuthorDraftPuzzle | null {
-    if (!item.kataResult || item.candidates.length === 0) return null;
-    return buildDraftFromSolvedCandidates({
-      item: item.parsed,
-      candidates: item.candidates,
-      kataResult: item.kataResult,
-      title: item.title,
-      objective: item.objective,
-      levels: item.levels,
-      stage: item.stage,
-      topics: item.topics,
+  function handleExportCollection(onlySolved: boolean) {
+    const cleanTitle = collectionTitle.trim() || 'Classical Tsumego Collection';
+    const cleanId = slugifyCollectionId(collectionId || cleanTitle);
+    const payload = buildCollectionExport({
+      meta: {
+        id: cleanId,
+        title: cleanTitle,
+        author: collectionAuthor,
+        description: collectionDesc,
+        licenseScope,
+      },
+      items,
+      onlySolved,
       locale,
     });
-  }
-
-  async function handleSaveSingle(item: AutoSolveQueueItem) {
-    const draft = buildDraftForItem(item);
-    if (!draft || !uid) return;
-    setSavingSingle(true);
-    setFeedback(null);
-    try {
-      const savedId = await savePuzzleToPool(draft, uid);
-      updateItem(item.parsed.id, (cur) => ({
-        ...cur,
-        status: 'saved',
-        savedPoolId: savedId,
-      }));
-      onSavedToPool();
+    if (payload.problems.length === 0) {
       setFeedback(
         locale === 'zh'
-          ? `已将「${draft.title}」保存到题库池！`
-          : `Saved "${draft.title}" to the Problem Pool!`
+          ? '还没有可导出的题目，请先运行 KataGo 标注答案。'
+          : 'No problems available to export yet.'
       );
-    } catch (err: unknown) {
-      setFeedback(
-        err instanceof Error ? err.message : 'Failed to save puzzle to pool.'
-      );
-    } finally {
-      setSavingSingle(false);
+      return;
     }
-  }
-
-  async function handleSaveAllSolved() {
-    const solvedItems = items.filter(
-      (it) => it.status === 'solved' && it.candidates.length > 0 && it.kataResult
+    const suffix = onlySolved ? 'solved' : 'progress';
+    const fileName = `${cleanId}_${suffix}.json`;
+    downloadJsonFile(payload, fileName);
+    setFeedback(
+      locale === 'zh'
+        ? `已导出「${fileName}」（共 ${payload.problems.length} 题，已标注 ${payload.collection.solvedCount} 题，isOriginal: false）。`
+        : `Exported "${fileName}" (${payload.problems.length} problems, ${payload.collection.solvedCount} solved).`
     );
-    if (solvedItems.length === 0 || !uid || savingBatch) return;
-
-    const drafts = solvedItems
-      .map((it) => buildDraftForItem(it))
-      .filter((d): d is AuthorDraftPuzzle => d !== null);
-    if (drafts.length === 0) return;
-
-    setSavingBatch(true);
-    setFeedback(null);
-    try {
-      const count = await saveBatchToPool(drafts, uid);
-      const savedIds = new Set(solvedItems.map((it) => it.parsed.id));
-      setItems((prev) =>
-        prev.map((it) =>
-          savedIds.has(it.parsed.id) ? { ...it, status: 'saved' } : it
-        )
-      );
-      onSavedToPool();
-      setFeedback(
-        locale === 'zh'
-          ? `已批量将 ${count} 道题目存入「题库池」！`
-          : `Saved ${count} puzzle(s) to the Problem Pool!`
-      );
-    } catch (err: unknown) {
-      setFeedback(
-        err instanceof Error ? err.message : 'Failed to batch save puzzles.'
-      );
-    } finally {
-      setSavingBatch(false);
-    }
-  }
-
-  function handleSendToAuthor(item: AutoSolveQueueItem) {
-    const draft =
-      buildDraftForItem(item) ?? {
-        id: `sgfsolve-${item.parsed.id}`,
-        title: item.title,
-        kind: 'puzzle' as const,
-        boardSize: item.parsed.boardSize,
-        stones: item.parsed.stones,
-        toPlay: item.parsed.toPlay,
-        objective: item.objective,
-        rightMoves: [],
-        wrongMoves: [],
-        focusBox: computeAutoFocusBox(item.parsed.boardSize, item.parsed.stones),
-        level: item.levels[0] ?? 'beginner',
-        levels: item.levels,
-        stage: item.stage,
-        topic: item.topics,
-        aiHighlight: [],
-        sourceGame: item.parsed.fileName,
-        sourceCategory: 'teacher' as const,
-        status: 'draft' as const,
-      };
-    onSendToAuthor(draft);
   }
 
   function handleFlipTurn(item: AutoSolveQueueItem) {
@@ -575,10 +666,7 @@ export function SgfAutoSolveView({
     setPlayStep(0);
   }
 
-  function handleToggleCandidateOutcome(
-    itemId: string,
-    candIdx: number
-  ) {
+  function handleToggleCandidateOutcome(itemId: string, candIdx: number) {
     updateItem(itemId, (cur) => {
       const next = cur.candidates.map((c, idx) => {
         if (idx !== candIdx) return c;
@@ -591,11 +679,7 @@ export function SgfAutoSolveView({
             nextOutcome === 'right' ? ('good' as const) : ('bad' as const),
         };
       });
-      return {
-        ...cur,
-        candidates: next,
-        status: cur.status === 'saved' ? 'solved' : cur.status,
-      };
+      return { ...cur, candidates: next };
     });
   }
 
@@ -603,7 +687,6 @@ export function SgfAutoSolveView({
     updateItem(itemId, (cur) => ({
       ...cur,
       candidates: cur.candidates.filter((_, idx) => idx !== candIdx),
-      status: cur.status === 'saved' ? 'solved' : cur.status,
     }));
     setActiveCandIdx(null);
     setPlayStep(0);
@@ -622,12 +705,11 @@ export function SgfAutoSolveView({
     );
     setFeedback(
       locale === 'zh'
-        ? `已将当前级别、阶段与知识点标签同步到全部 ${items.length} 道题目。`
-        : `Applied current tags to all ${items.length} queued items.`
+        ? `已将当前级别、阶段与知识点标签同步到整本题集（共 ${items.length} 题）。`
+        : `Applied tags to all ${items.length} problems in this collection.`
     );
   }
 
-  // Board rendering for active item
   const activeCandidate =
     activeItem && activeCandIdx !== null
       ? activeItem.candidates[activeCandIdx] ?? null
@@ -705,23 +787,35 @@ export function SgfAutoSolveView({
   const pendingCount = items.filter(
     (it) => it.status === 'pending' || it.status === 'error'
   ).length;
-  const solvedUnsavedCount = items.filter(
+  const solvedCount = items.filter(
     (it) => it.status === 'solved' && it.candidates.length > 0
   ).length;
 
   return (
     <div className="space-y-4">
-      {/* Top Toolbar */}
+      {/* Collection Metadata & Controls */}
       <section className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="max-w-2xl">
+          <div className="max-w-2xl space-y-1">
+            <span className="inline-block rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
+              {L.adminBadge}
+            </span>
             <h2 className="text-base font-bold text-stone-900">{L.heading}</h2>
-            <p className="mt-1 text-xs leading-relaxed text-stone-600">
+            <p className="text-xs leading-relaxed text-stone-600">
               {L.subtitle}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Folder upload (non-standard webkitdirectory passed safely via spread) */}
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+              onChange={(e) => void handleFilesChange(e)}
+              className="hidden"
+            />
             <input
               ref={fileInputRef}
               type="file"
@@ -730,24 +824,115 @@ export function SgfAutoSolveView({
               onChange={(e) => void handleFilesChange(e)}
               className="hidden"
             />
+            <input
+              ref={jsonResumeInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => void handleResumeJsonChange(e)}
+              className="hidden"
+            />
+
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="cursor-pointer rounded-lg bg-stone-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-stone-800"
+              disabled={batchRunning}
+              onClick={() => folderInputRef.current?.click()}
+              className="cursor-pointer rounded-lg bg-stone-900 px-3 py-2 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
             >
-              📂 {L.uploadBtn}
+              {L.uploadFolderBtn}
             </button>
             <button
               type="button"
-              onClick={() => setShowPasteBox((v) => !v)}
-              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+              disabled={batchRunning}
+              onClick={() => fileInputRef.current?.click()}
+              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
             >
-              📋 {L.pasteBtn}
+              {L.uploadFilesBtn}
+            </button>
+            <button
+              type="button"
+              disabled={batchRunning}
+              onClick={() => jsonResumeInputRef.current?.click()}
+              className="cursor-pointer rounded-lg border border-sky-300 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-900 hover:bg-sky-100 disabled:opacity-40"
+            >
+              {L.resumeJsonBtn}
+            </button>
+            <button
+              type="button"
+              disabled={batchRunning}
+              onClick={() => setShowPasteBox((v) => !v)}
+              className="cursor-pointer rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 disabled:opacity-40"
+            >
+              {L.pasteBtn}
             </button>
           </div>
         </div>
 
-        {/* Engine Mode + Batch Actions */}
+        {/* Collection Info Row */}
+        <div className="mt-4 grid gap-2.5 rounded-xl border border-stone-200 bg-stone-50 p-3 sm:grid-cols-2 lg:grid-cols-4">
+          <label className="block space-y-1">
+            <span className="text-[11px] font-bold text-stone-600">
+              {L.colTitleLabel}
+            </span>
+            <input
+              type="text"
+              value={collectionTitle}
+              onChange={(e) => {
+                const v = e.target.value;
+                setCollectionTitle(v);
+                if (!collectionId || collectionId === slugifyCollectionId(collectionTitle)) {
+                  setCollectionId(slugifyCollectionId(v));
+                }
+              }}
+              placeholder="官子谱 / 玄玄棋经"
+              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-900"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-[11px] font-bold text-stone-600">
+              {L.colIdLabel}
+            </span>
+            <input
+              type="text"
+              value={collectionId}
+              onChange={(e) => setCollectionId(e.target.value)}
+              placeholder="guanzipu"
+              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 font-mono text-xs text-stone-900"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-[11px] font-bold text-stone-600">
+              {L.colAuthorLabel}
+            </span>
+            <input
+              type="text"
+              value={collectionAuthor}
+              onChange={(e) => setCollectionAuthor(e.target.value)}
+              placeholder="过百龄（清）"
+              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-900"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-[11px] font-bold text-stone-600">
+              {L.licenseLabel}
+            </span>
+            <select
+              value={licenseScope}
+              onChange={(e) =>
+                setLicenseScope(e.target.value as CollectionLicenseScope)
+              }
+              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-900"
+            >
+              <option value="public_domain_classical">
+                {L.licenseClassical}
+              </option>
+              <option value="external_non_original">
+                {L.licenseExternal}
+              </option>
+            </select>
+          </label>
+        </div>
+
+        {/* Engine Mode + Batch Run + JSON Export */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-stone-100 pt-3">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
@@ -801,13 +986,20 @@ export function SgfAutoSolveView({
 
             <button
               type="button"
-              disabled={solvedUnsavedCount === 0 || savingBatch || batchRunning}
-              onClick={() => void handleSaveAllSolved()}
-              className="cursor-pointer rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
+              disabled={solvedCount === 0 || batchRunning}
+              onClick={() => handleExportCollection(true)}
+              className="cursor-pointer rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-40"
             >
-              {savingBatch
-                ? '…'
-                : `${L.saveAllBtn} (${solvedUnsavedCount})`}
+              {L.exportSolvedBtn} ({solvedCount})
+            </button>
+
+            <button
+              type="button"
+              disabled={items.length === 0 || batchRunning}
+              onClick={() => handleExportCollection(false)}
+              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+            >
+              {L.exportAllBtn}
             </button>
 
             {items.length > 0 && !batchRunning && (
@@ -868,43 +1060,39 @@ export function SgfAutoSolveView({
         )}
       </section>
 
-      {/* Main 2-Column Workspace */}
+      {/* Main 2-Column Collection Workspace */}
       {items.length === 0 ? (
         <section className="rounded-2xl border border-dashed border-stone-300 bg-white px-6 py-14 text-center">
           <p className="text-sm font-medium text-stone-600">{L.emptyQueue}</p>
         </section>
       ) : (
         <div className="grid gap-4 lg:grid-cols-[290px_minmax(0,1fr)]">
-          {/* Left Queue */}
+          {/* Left Book Chapter / Problem Index */}
           <aside className="rounded-2xl border border-stone-200 bg-white p-3 shadow-xs">
             <div className="mb-2 flex items-center justify-between px-1">
               <h3 className="text-xs font-bold uppercase tracking-wide text-stone-500">
-                {L.queueTitle} ({items.length})
+                {L.queueTitle} ({solvedCount}/{items.length})
               </h3>
             </div>
             <div className="max-h-[680px] space-y-1.5 overflow-y-auto pr-1">
               {items.map((it, idx) => {
                 const isSelected = activeItem?.parsed.id === it.parsed.id;
                 const badgeClass =
-                  it.status === 'saved'
+                  it.status === 'solved'
                     ? 'bg-emerald-100 text-emerald-800'
-                    : it.status === 'solved'
-                      ? 'bg-sky-100 text-sky-800'
-                      : it.status === 'solving'
-                        ? 'bg-amber-100 text-amber-800 animate-pulse'
-                        : it.status === 'error'
-                          ? 'bg-red-100 text-red-800'
-                          : 'bg-stone-100 text-stone-600';
+                    : it.status === 'solving'
+                      ? 'bg-amber-100 text-amber-800 animate-pulse'
+                      : it.status === 'error'
+                        ? 'bg-red-100 text-red-800'
+                        : 'bg-stone-100 text-stone-600';
                 const badgeText =
-                  it.status === 'saved'
-                    ? L.statusSaved
-                    : it.status === 'solved'
-                      ? L.statusSolved
-                      : it.status === 'solving'
-                        ? L.statusSolving
-                        : it.status === 'error'
-                          ? L.statusError
-                          : L.statusPending;
+                  it.status === 'solved'
+                    ? L.statusSolved
+                    : it.status === 'solving'
+                      ? L.statusSolving
+                      : it.status === 'error'
+                        ? L.statusError
+                        : L.statusPending;
 
                 return (
                   <div
@@ -918,7 +1106,7 @@ export function SgfAutoSolveView({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <p className="truncate text-xs font-semibold text-stone-900">
-                        {idx + 1}. {it.title}
+                        #{idx + 1} · {it.title}
                       </p>
                       <span
                         className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${badgeClass}`}
@@ -960,7 +1148,7 @@ export function SgfAutoSolveView({
             </div>
           </aside>
 
-          {/* Right Workspace: Board + KataGo Answers + Tags */}
+          {/* Right Workspace: Board + KataGo Answers + Metadata */}
           {activeItem && (
             <section className="grid gap-4 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs xl:grid-cols-[minmax(320px,460px)_minmax(0,1fr)]">
               {/* Board Column */}
@@ -1036,7 +1224,6 @@ export function SgfAutoSolveView({
                   />
                 </div>
 
-                {/* Playback slider when previewing a candidate variation */}
                 {activeCandidate && (
                   <div className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50 p-2.5">
                     <div className="flex items-center justify-between gap-2 text-xs">
@@ -1093,49 +1280,26 @@ export function SgfAutoSolveView({
                   </div>
                 )}
 
-                {/* Primary Solve / Save Buttons */}
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={
-                      batchRunning ||
-                      activeItem.status === 'solving' ||
-                      (!cpuReady && !gpuReady)
-                    }
-                    onClick={() => void solveSingleItem(activeItem)}
-                    className="flex-1 cursor-pointer rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-40"
-                  >
-                    {activeItem.status === 'solving'
-                      ? L.solvingBtn
-                      : activeItem.candidates.length > 0
-                        ? L.reSolveOneBtn
-                        : L.solveOneBtn}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={
-                      activeItem.candidates.length === 0 ||
-                      savingSingle ||
-                      batchRunning
-                    }
-                    onClick={() => void handleSaveSingle(activeItem)}
-                    className="cursor-pointer rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-40"
-                  >
-                    {savingSingle ? '…' : L.saveOneBtn}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSendToAuthor(activeItem)}
-                    className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50"
-                  >
-                    {L.sendToAuthorBtn}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  disabled={
+                    batchRunning ||
+                    activeItem.status === 'solving' ||
+                    (!cpuReady && !gpuReady)
+                  }
+                  onClick={() => void solveSingleItem(activeItem)}
+                  className="w-full cursor-pointer rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-40"
+                >
+                  {activeItem.status === 'solving'
+                    ? L.solvingBtn
+                    : activeItem.candidates.length > 0
+                      ? L.reSolveOneBtn
+                      : L.solveOneBtn}
+                </button>
               </div>
 
-              {/* Right Details Column: Candidates + Metadata & Tags */}
+              {/* Right Details Column: Candidates + Tags */}
               <div className="space-y-4">
-                {/* Candidates */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <h3 className="text-xs font-bold text-stone-800">
@@ -1286,7 +1450,6 @@ export function SgfAutoSolveView({
                     </label>
                   </div>
 
-                  {/* Levels */}
                   <div className="space-y-1">
                     <span className="text-[11px] font-bold text-stone-600">
                       {L.levelsLabel}
@@ -1322,7 +1485,6 @@ export function SgfAutoSolveView({
                     </div>
                   </div>
 
-                  {/* Stage */}
                   <div className="space-y-1">
                     <span className="text-[11px] font-bold text-stone-600">
                       {L.stageLabel}
@@ -1353,7 +1515,6 @@ export function SgfAutoSolveView({
                     </div>
                   </div>
 
-                  {/* Topics */}
                   <div className="space-y-1">
                     <span className="text-[11px] font-bold text-stone-600">
                       {L.topicsLabel}
