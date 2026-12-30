@@ -8,6 +8,8 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
+import { pointToGtp } from '../lib/candidateImport';
+import { applyMove, createPosition, opposite, type StoneColor } from '../lib/goEngine';
 import {
   PUZZLE_LEVELS,
   PUZZLE_STAGES,
@@ -131,6 +133,12 @@ export function SgfAutoSolveView() {
   const [showBatchLevelDrawer, setShowBatchLevelDrawer] = useState(false);
   const [detailTab, setDetailTab] = useState<'answers' | 'meta'>('answers');
   const [importingToPool, setImportingToPool] = useState(false);
+
+  // Manual teacher variation recording (for adding/overriding answers when KataGo misses a move)
+  const [recordingManual, setRecordingManual] = useState(false);
+  const [manualMoves, setManualMoves] = useState<
+    Array<{ x: number; y: number; color: StoneColor }>
+  >([]);
 
   // Multi-select state for batch solving (supports re-running already solved items!)
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
@@ -268,6 +276,8 @@ export function SgfAutoSolveView() {
     setPlayStep(0);
     setPickingBox(false);
     setBoxAnchor(null);
+    setRecordingManual(false);
+    setManualMoves([]);
   }, [activeItem?.parsed.id]);
 
   useEffect(() => {
@@ -1123,11 +1133,13 @@ export function SgfAutoSolveView() {
   }
 
   function handleToggleCandidateOutcome(itemId: string, candIdx: number) {
+    const targetItem = items.find((x) => x.parsed.id === itemId);
+    const targetCand = targetItem?.candidates[candIdx];
+    const nextOutcome: 'right' | 'wrong' =
+      targetCand?.outcome === 'right' ? 'wrong' : 'right';
     updateItem(itemId, (cur) => {
       const next = cur.candidates.map((c, idx) => {
         if (idx !== candIdx) return c;
-        const nextOutcome: 'right' | 'wrong' =
-          c.outcome === 'right' ? 'wrong' : 'right';
         return {
           ...c,
           outcome: nextOutcome,
@@ -1137,15 +1149,140 @@ export function SgfAutoSolveView() {
       });
       return { ...cur, candidates: next };
     });
+    if (targetCand) {
+      setFeedback(
+        locale === 'zh'
+          ? `✓ 已将「${targetCand.gtp}」改为${nextOutcome === 'right' ? '正解' : '错解'}并自动保存。`
+          : `✓ Marked ${targetCand.gtp} as ${nextOutcome} (auto-saved).`
+      );
+    }
+  }
+
+  function handlePromoteCandidate(itemId: string, candIdx: number) {
+    if (candIdx <= 0) return;
+    const targetItem = items.find((x) => x.parsed.id === itemId);
+    const targetCand = targetItem?.candidates[candIdx];
+    updateItem(itemId, (cur) => {
+      const picked = cur.candidates[candIdx];
+      if (!picked) return cur;
+      const promoted: AutoSolvedCandidate = {
+        ...picked,
+        outcome: 'right',
+        annotation: 'best',
+      };
+      const rest = cur.candidates.filter((_, idx) => idx !== candIdx);
+      return { ...cur, candidates: [promoted, ...rest], status: 'solved' };
+    });
+    setActiveCandIdx(0);
+    if (targetCand) {
+      setFeedback(
+        locale === 'zh'
+          ? `✓ 已将「${targetCand.gtp}」设为第 1 正解并自动保存。`
+          : `✓ Promoted ${targetCand.gtp} to #1 right move (auto-saved).`
+      );
+    }
   }
 
   function handleRemoveCandidate(itemId: string, candIdx: number) {
-    updateItem(itemId, (cur) => ({
-      ...cur,
-      candidates: cur.candidates.filter((_, idx) => idx !== candIdx),
-    }));
+    const targetItem = items.find((x) => x.parsed.id === itemId);
+    const removed = targetItem?.candidates[candIdx];
+    updateItem(itemId, (cur) => {
+      const remaining = cur.candidates.filter((_, idx) => idx !== candIdx);
+      return {
+        ...cur,
+        candidates: remaining,
+        status: remaining.length > 0 ? cur.status : 'pending',
+      };
+    });
     setActiveCandIdx(null);
     setPlayStep(0);
+    if (removed) {
+      setFeedback(
+        locale === 'zh'
+          ? `✓ 已删除答案「${removed.gtp}」并自动保存（导出 JSON / SGF 时已同步生效）。`
+          : `✓ Deleted answer ${removed.gtp} (auto-saved).`
+      );
+    }
+  }
+
+  function handleManualBoardClick(x: number, y: number) {
+    if (!activeItem) return;
+    let pos = createPosition(activeItem.parsed.boardSize, 0);
+    for (const s of activeItem.parsed.stones) {
+      pos.board[s.y][s.x] = s.color;
+    }
+    pos = { ...pos, toPlay: activeItem.parsed.toPlay };
+    let nextColor: StoneColor = activeItem.parsed.toPlay;
+    for (const mv of manualMoves) {
+      try {
+        pos = applyMove(
+          pos,
+          { type: 'play', x: mv.x, y: mv.y, color: mv.color },
+          { allowResumeAfterPasses: true }
+        );
+        nextColor = opposite(mv.color);
+      } catch {
+        return;
+      }
+    }
+    try {
+      applyMove(
+        pos,
+        { type: 'play', x, y, color: nextColor },
+        { allowResumeAfterPasses: true }
+      );
+      playStoneClick();
+      setManualMoves((prev) => [...prev, { x, y, color: nextColor }]);
+    } catch {
+      // ignore occupied/suicide/ko click
+    }
+  }
+
+  function handleSaveManualVariation(outcome: 'right' | 'wrong') {
+    if (!activeItem || manualMoves.length === 0) return;
+    const first = manualMoves[0];
+    const pv = manualMoves.map((m) =>
+      pointToGtp(m.x, m.y, activeItem.parsed.boardSize)
+    );
+    const manualCand: AutoSolvedCandidate = {
+      id: `manual-${Date.now().toString(36)}-${pv[0]}`,
+      gtp: pv[0],
+      x: first.x,
+      y: first.y,
+      winrate: outcome === 'right' ? 99.0 : 5.0,
+      scoreLead: outcome === 'right' ? 12.0 : -12.0,
+      winrateDrop: outcome === 'right' ? 0 : 94.0,
+      scoreDrop: outcome === 'right' ? 0 : 24.0,
+      outcome,
+      annotation: outcome === 'right' ? 'best' : 'bad',
+      pv,
+      moves: manualMoves.map((m) => ({ ...m })),
+    };
+
+    updateItem(activeItem.parsed.id, (cur) => {
+      // Replace existing candidate on the exact same first coordinate if present
+      const filtered = cur.candidates.filter(
+        (c) => !(c.x === first.x && c.y === first.y)
+      );
+      const next =
+        outcome === 'right' ? [manualCand, ...filtered] : [...filtered, manualCand];
+      return {
+        ...cur,
+        status: 'solved',
+        errorMsg: null,
+        candidates: next,
+      };
+    });
+
+    setRecordingManual(false);
+    setManualMoves([]);
+    setActiveCandIdx(null);
+    setPlayStep(0);
+    setFeedback(
+      locale === 'zh'
+        ? `✓ 已人工录入${outcome === 'right' ? '正解' : '错解'}「${pv.join(' → ')}」并自动保存。`
+        : `✓ Saved manual ${outcome} variation ${pv.join(' → ')} (auto-saved).`
+    );
   }
 
   function handleApplyTagsToScope(scope: 'all' | 'checked' | 'filtered') {
@@ -1332,6 +1469,30 @@ export function SgfAutoSolveView() {
 
   const playbackSnapshot = useMemo(() => {
     if (!activeItem) return null;
+    if (recordingManual && manualMoves.length > 0) {
+      const replayed = replayVariationToStep(
+        activeItem.parsed.boardSize,
+        activeItem.parsed.stones,
+        activeItem.parsed.toPlay,
+        manualMoves.map((m) => ({
+          type: 'play' as const,
+          x: m.x,
+          y: m.y,
+          color: m.color,
+        })),
+        manualMoves.length
+      );
+      const moveNumbers: BoardMoveNumber[] = manualMoves.map((m, idx) => ({
+        x: m.x,
+        y: m.y,
+        num: idx + 1,
+      }));
+      return {
+        stones: replayed.stones,
+        lastMove: replayed.lastMove,
+        moveNumbers,
+      };
+    }
     if ((!activeCandidate && !activeOrigBranch) || playStep <= 0) {
       return {
         stones: activeItem.parsed.stones,
@@ -1374,14 +1535,14 @@ export function SgfAutoSolveView() {
   ]);
 
   const branchMarkers: BoardBranchMarker[] = useMemo(() => {
-    if (!activeItem || playStep > 0) return [];
+    if (!activeItem || playStep > 0 || recordingManual) return [];
     return activeItem.candidates.map((c, idx) => ({
       x: c.x,
       y: c.y,
       label: String.fromCharCode(65 + idx),
       outcome: c.outcome,
     }));
-  }, [activeItem, playStep]);
+  }, [activeItem, playStep, recordingManual]);
 
   const activeFocusBox = useMemo(() => {
     if (!activeItem) return undefined;
@@ -2694,10 +2855,12 @@ export function SgfAutoSolveView() {
                     cropBounds={cropBounds}
                     focusBox={lockLocal ? activeFocusBox ?? null : null}
                     focusAnchor={pickingBox ? boxAnchor : null}
-                    branchMarkers={pickingBox ? [] : branchMarkers}
+                    branchMarkers={pickingBox || recordingManual ? [] : branchMarkers}
                     moveNumbers={playbackSnapshot?.moveNumbers ?? []}
                     lastMove={playbackSnapshot?.lastMove ?? null}
-                    interactive={pickingBox || activeItem.candidates.length > 0}
+                    interactive={
+                      pickingBox || recordingManual || activeItem.candidates.length > 0
+                    }
                     activeTool={pickingBox ? 'box' : undefined}
                     onPointAction={(x, y) => {
                       if (pickingBox) {
@@ -2720,6 +2883,10 @@ export function SgfAutoSolveView() {
                         }
                         return;
                       }
+                      if (recordingManual) {
+                        handleManualBoardClick(x, y);
+                        return;
+                      }
                       const idx = activeItem.candidates.findIndex(
                         (c) => c.x === x && c.y === y
                       );
@@ -2734,8 +2901,74 @@ export function SgfAutoSolveView() {
                   />
                 </div>
 
+                {/* Manual Teacher Variation Recording Bar */}
+                {recordingManual && (
+                  <div className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-amber-950">
+                        {locale === 'zh'
+                          ? '✏️ 人工摆答案模式（直接在棋盘交替落子）'
+                          : '✏️ Manual Recording (click board to play moves)'}
+                      </span>
+                      <span className="font-mono text-[11px] font-semibold text-amber-900">
+                        {manualMoves.length > 0
+                          ? manualMoves
+                              .map((m) =>
+                                pointToGtp(m.x, m.y, activeItem.parsed.boardSize)
+                              )
+                              .join(' → ')
+                          : locale === 'zh'
+                            ? '请落第 1 手…'
+                            : 'Play move 1…'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={manualMoves.length === 0}
+                          onClick={() =>
+                            setManualMoves((prev) => prev.slice(0, -1))
+                          }
+                          className="cursor-pointer rounded border border-amber-300 bg-white px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+                        >
+                          ↩ {locale === 'zh' ? '悔一手' : 'Undo'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRecordingManual(false);
+                            setManualMoves([]);
+                          }}
+                          className="cursor-pointer rounded border border-stone-300 bg-white px-2 py-1 text-[11px] font-medium text-stone-600 hover:bg-stone-100"
+                        >
+                          {L.cancel}
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={manualMoves.length === 0}
+                          onClick={() => handleSaveManualVariation('wrong')}
+                          className="cursor-pointer rounded-md bg-rose-500 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-600 disabled:opacity-40"
+                        >
+                          ✕ {locale === 'zh' ? '存为错解' : 'Save Wrong'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={manualMoves.length === 0}
+                          onClick={() => handleSaveManualVariation('right')}
+                          className="cursor-pointer rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-40"
+                        >
+                          ✓ {locale === 'zh' ? '存为正解' : 'Save Right'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {/* Branch Playback Slider (only shown while replaying a variation) */}
-                {(activeCandidate || activeOrigBranch) && (
+                {!recordingManual && (activeCandidate || activeOrigBranch) && (
                   <div className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50 p-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-bold text-stone-800">
@@ -2870,15 +3103,38 @@ export function SgfAutoSolveView() {
                     </button>
                   </div>
 
-                  {activeItem.kataResult && detailTab === 'answers' && (
-                    <span className="truncate text-[11px] font-medium text-stone-400">
-                      {activeItem.kataResult.tsumegoFrameApplied
-                        ? `🧱${activeItem.kataResult.wallColor === 'W' ? '白墙' : '黑墙'} · `
-                        : ''}
-                      {activeItem.kataResult.engine.toUpperCase()}{' '}
-                      {activeItem.kataResult.visits}v ·{' '}
-                      {(activeItem.kataResult.elapsedMs / 1000).toFixed(1)}s
-                    </span>
+                  {detailTab === 'answers' && (
+                    <div className="flex items-center gap-2">
+                      {activeItem.kataResult && (
+                        <span className="hidden truncate text-[11px] font-medium text-stone-400 sm:inline">
+                          {activeItem.kataResult.tsumegoFrameApplied
+                            ? `🧱${activeItem.kataResult.wallColor === 'W' ? '白墙' : '黑墙'} · `
+                            : ''}
+                          {activeItem.kataResult.engine.toUpperCase()}{' '}
+                          {activeItem.kataResult.visits}v ·{' '}
+                          {(activeItem.kataResult.elapsedMs / 1000).toFixed(1)}s
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={batchRunning}
+                        onClick={() => {
+                          setPickingBox(false);
+                          setActiveCandIdx(null);
+                          setActiveOrigBranchIdx(null);
+                          setPlayStep(0);
+                          setManualMoves([]);
+                          setRecordingManual((v) => !v);
+                        }}
+                        className={`cursor-pointer rounded-md border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-40 ${
+                          recordingManual
+                            ? 'border-amber-600 bg-amber-600 text-white'
+                            : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
+                        }`}
+                      >
+                        ✏️ {locale === 'zh' ? '人工录答案' : 'Add Move'}
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -2971,6 +3227,26 @@ export function SgfAutoSolveView() {
                               </div>
 
                               <div className="flex items-center gap-1">
+                                {idx > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handlePromoteCandidate(
+                                        activeItem.parsed.id,
+                                        idx
+                                      );
+                                    }}
+                                    title={
+                                      locale === 'zh'
+                                        ? '设为第 1 正解并保存'
+                                        : 'Set as #1 right move'
+                                    }
+                                    className="cursor-pointer rounded-md border border-stone-200 bg-white px-1.5 py-1 text-[11px] font-bold text-stone-500 hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700"
+                                  >
+                                    ↑
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -2997,9 +3273,14 @@ export function SgfAutoSolveView() {
                                       idx
                                     );
                                   }}
-                                  className="cursor-pointer rounded-md px-1.5 py-1 text-[11px] text-stone-400 hover:bg-red-50 hover:text-red-600"
+                                  title={
+                                    locale === 'zh'
+                                      ? '删除该答案并自动保存'
+                                      : 'Delete this answer (auto-saved)'
+                                  }
+                                  className="cursor-pointer rounded-md border border-stone-200 bg-white px-1.5 py-1 text-[11px] font-semibold text-stone-500 hover:border-red-200 hover:bg-red-50 hover:text-red-600"
                                 >
-                                  ✕
+                                  {locale === 'zh' ? '删除' : '✕'}
                                 </button>
                               </div>
                             </div>
