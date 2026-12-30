@@ -92,21 +92,99 @@ def detect_wall_color(
     return "B" if scores["B"] > scores["W"] else "W"
 
 
+def _build_opponent_ko_threat_gadget(
+    board_size: int,
+    to_play: StoneColor,
+    prot_min_x: int,
+    prot_max_x: int,
+    prot_min_y: int,
+    prot_max_y: int,
+    orig_adjacent: set[tuple[int, int]],
+    occupied: set[tuple[int, int]],
+) -> tuple[list[dict[str, Any]], set[tuple[int, int]], list[tuple[int, int]]]:
+    """Places a self-contained 6x8 ~10-point throw-in ko-threat gadget for `opp(to_play)`
+    in the far corner diagonally opposite the problem box (with a 1-line empty moat).
+
+    Properties verified mathematically:
+    - Both O_anchor (14 stones, 2 real edge eyes) and T_anchor (12 stones, 2 real eyes) are 100% alive.
+    - Hostage group G (4 T stones) has exact liberties {a, b}.
+    - If O plays a (or b) when there is NO ko, T answers at b (or a), immediately capturing O's stone (-1 pt for O),
+      so O NEVER touches a/b unless fighting a ko.
+    - During a KO, O plays a as a ~10-pt ko threat: T loses ~10 pts (if ignoring) or loses the ko (if answering).
+    - Result: Unconditional life/kill beats Ko by ~10 pts (Ko -> marked WRONG!), while on genuine Ko problems
+      Ko still beats unconditional death by ~12-15 pts (Ko -> still wins #1 RIGHT!).
+    """
+    if board_size < 13:
+        return [], set(), []
+
+    cx = (prot_min_x + prot_max_x) / 2.0
+    cy = (prot_min_y + prot_max_y) / 2.0
+    far_x = board_size - 1 if cx < board_size / 2.0 else 0
+    far_y = board_size - 1 if cy < board_size / 2.0 else 0
+    ux = -1 if far_x > 0 else 1
+    vy = -1 if far_y > 0 else 1
+
+    def _pt(u: int, v: int) -> tuple[int, int]:
+        return (far_x + ux * u, far_y + vy * v)
+
+    # Reserve 7x9 footprint (6x8 gadget + 1-line empty moat at u=6 / v=8)
+    reserved: set[tuple[int, int]] = set()
+    for v in range(9):
+        for u in range(7):
+            px, py = _pt(u, v)
+            if not (0 <= px < board_size and 0 <= py < board_size):
+                return [], set(), []
+            if prot_min_x <= px <= prot_max_x and prot_min_y <= py <= prot_max_y:
+                return [], set(), []
+            if (px, py) in occupied or (px, py) in orig_adjacent:
+                return [], set(), []
+            reserved.add((px, py))
+
+    t_color: StoneColor = to_play
+    o_color: StoneColor = _opp(to_play)
+
+    o_uvs = [
+        (0, 0), (2, 0), (3, 0), (5, 0),
+        (0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1),
+        (0, 2), (3, 2), (0, 3), (3, 3),
+    ]
+    g_uvs = [(1, 2), (2, 2), (1, 3), (2, 3)]
+    t_uvs = [
+        (0, 4), (3, 4),
+        (0, 5), (1, 5), (2, 5), (3, 5),
+        (1, 6), (3, 6),
+        (0, 7), (1, 7), (2, 7), (3, 7),
+    ]
+
+    stones: list[dict[str, Any]] = []
+    for u, v in o_uvs:
+        px, py = _pt(u, v)
+        stones.append({"x": px, "y": py, "color": o_color})
+    for u, v in g_uvs + t_uvs:
+        px, py = _pt(u, v)
+        stones.append({"x": px, "y": py, "color": t_color})
+
+    ko_pts = [_pt(1, 4), _pt(2, 4)]
+    return stones, reserved, ko_pts
+
+
 def build_tsumego_frame_stones(
     stones: list[dict[str, Any]],
     board_size: int,
     to_play: StoneColor,
     focus_box: dict[str, int] | None = None,
     wall_color_override: Literal["auto", "B", "W"] = "auto",
-) -> tuple[list[dict[str, Any]], StoneColor, bool]:
-    """Returns `(augmented_stones, wall_color, applied)`.
+) -> tuple[list[dict[str, Any]], StoneColor, bool, list[tuple[int, int]]]:
+    """Returns `(augmented_stones, wall_color, applied, ko_threat_points)`.
 
     Only applies on 13x13 / 19x19 local positions (when there is ample empty board
     outside the problem region). Preserves a 1-intersection buffer around all
-    original problem stones so NO liberty is ever altered.
+    original problem stones so NO liberty is ever altered, and places a self-contained
+    ~10-pt opponent ko-threat gadget in the far corner so unconditional solutions strictly
+    beat ko variations.
     """
     if board_size < 13 or not stones:
-        return list(stones), _opp(to_play), False
+        return list(stones), _opp(to_play), False, []
 
     occupied: set[tuple[int, int]] = set()
     xs: list[int] = []
@@ -119,7 +197,7 @@ def build_tsumego_frame_stones(
             ys.append(sy)
 
     if not occupied:
-        return list(stones), _opp(to_play), False
+        return list(stones), _opp(to_play), False, []
 
     # Tight problem stone bounds
     p_min_x, p_max_x = min(xs), max(xs)
@@ -153,18 +231,30 @@ def build_tsumego_frame_stones(
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             orig_adjacent.add((ox + dx, oy + dy))
 
+    # Build self-contained ~10-pt opponent ko-threat gadget in far corner (19x19 / non-overlapping 13x13)
+    ko_stones, ko_reserved, ko_threat_pts = _build_opponent_ko_threat_gadget(
+        board_size,
+        to_play,
+        prot_min_x,
+        prot_max_x,
+        prot_min_y,
+        prot_max_y,
+        orig_adjacent,
+        occupied,
+    )
+
     outside_pts: list[tuple[int, int]] = []
     for y in range(board_size):
         for x in range(board_size):
             if prot_min_x <= x <= prot_max_x and prot_min_y <= y <= prot_max_y:
                 continue
-            if (x, y) in occupied or (x, y) in orig_adjacent:
+            if (x, y) in occupied or (x, y) in orig_adjacent or (x, y) in ko_reserved:
                 continue
             outside_pts.append((x, y))
 
     # Need enough space outside the problem to build two alive outer regions
-    if len(outside_pts) < 40:
-        return list(stones), _opp(to_play), False
+    if len(outside_pts) < 30:
+        return list(stones), _opp(to_play), False, []
 
     wall_color: StoneColor = (
         wall_color_override
@@ -173,20 +263,16 @@ def build_tsumego_frame_stones(
     )
     far_color: StoneColor = _opp(wall_color)
 
-    # Measure Chebyshev/Manhattan distance of each outside point from the protected box
+    # Measure Manhattan distance of each outside point from the protected box
     def _dist_to_box(px: int, py: int) -> int:
         dx = max(prot_min_x - px, 0, px - prot_max_x)
         dy = max(prot_min_y - py, 0, py - prot_max_y)
         return dx + dy
 
-    # Order outside points by distance from the problem box:
-    # - Closer ~48% belongs to `wall_color` (reinforces enclosing wall)
-    # - Next thin separator band stays empty (prevents illegal zero-liberty collisions between frame halves)
-    # - Farther ~45% belongs to `far_color` (balances global board score near 0)
     scored_pts = [(_dist_to_box(x, y), x, y) for x, y in outside_pts]
     max_d = max(d for d, _, _ in scored_pts)
     if max_d < 4:
-        return list(stones), wall_color, False
+        return list(stones), wall_color, False, []
 
     # Pick split distance so roughly half of outside_pts are < split_d and half > split_d + 1
     dists_sorted = sorted(d for d, _, _ in scored_pts)
@@ -210,6 +296,6 @@ def build_tsumego_frame_stones(
         frame_stones.append({"x": x, "y": y, "color": color})
 
     if not frame_stones:
-        return list(stones), wall_color, False
+        return list(stones), wall_color, False, []
 
-    return list(stones) + frame_stones, wall_color, True
+    return list(stones) + frame_stones + ko_stones, wall_color, True, ko_threat_pts

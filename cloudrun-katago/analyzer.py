@@ -204,11 +204,12 @@ class KataGoGpuEngine:
 
         frame_applied = False
         detected_wall: str | None = None
+        ko_threat_pts: list[tuple[int, int]] = []
         effective_stones = stones
         use_moves = _can_replay_clean_moves(moves, to_play, board_size, handicap)
         if not use_moves and use_tsumego_frame and board_size >= 13:
             wall_override = wall_color if wall_color in ("B", "W") else "auto"
-            effective_stones, detected_wall, frame_applied = build_tsumego_frame_stones(
+            effective_stones, detected_wall, frame_applied, ko_threat_pts = build_tsumego_frame_stones(
                 stones,
                 board_size,
                 "W" if to_play == "W" else "B",
@@ -250,6 +251,20 @@ class KataGoGpuEngine:
             self._ensure_alive()
             assert self.proc and self.proc.stdin and self.proc.stdout
 
+            ko_gtps = [xy_to_gtp(kx, ky, board_size) for kx, ky in ko_threat_pts]
+            ko_gtp_set = set(ko_gtps)
+
+            def _trim_ko_pv(pv_seq: list[str], max_len: int) -> list[str]:
+                trimmed: list[str] = []
+                for mv in pv_seq:
+                    u = (mv or "").upper()
+                    if not u or u in ko_gtp_set:
+                        break
+                    trimmed.append(u)
+                    if len(trimmed) >= max_len:
+                        break
+                return trimmed
+
             local_restricted = False
             local_bounds: tuple[int, int, int, int] | None = None
             outside_gtps: list[str] = []
@@ -265,6 +280,7 @@ class KataGoGpuEngine:
                     for y in range(board_size)
                     for x in range(board_size)
                     if not (min_x <= x <= max_x and min_y <= y <= max_y)
+                    and xy_to_gtp(x, y, board_size) not in ko_gtp_set
                 ]
                 if outside_gtps and len(outside_gtps) < board_size * board_size:
                     local_restricted = True
@@ -298,7 +314,7 @@ class KataGoGpuEngine:
                     "avoidMoves": [
                         {"player": "B", "moves": outside_gtps, "untilDepth": depth},
                         {"player": "W", "moves": outside_gtps, "untilDepth": depth},
-                        {"player": to_play, "moves": ["pass"], "untilDepth": 1},
+                        {"player": to_play, "moves": ["pass"] + ko_gtps, "untilDepth": 1},
                     ],
                 }
                 self.proc.stdin.write(json.dumps(probe_req) + "\n")
@@ -361,7 +377,7 @@ class KataGoGpuEngine:
                 req["avoidMoves"] = [
                     {"player": "B", "moves": outside_gtps, "untilDepth": depth},
                     {"player": "W", "moves": outside_gtps, "untilDepth": depth},
-                    {"player": to_play, "moves": ["pass"], "untilDepth": 1},
+                    {"player": to_play, "moves": ["pass"] + ko_gtps, "untilDepth": 1},
                 ]
             self.proc.stdin.write(json.dumps(req) + "\n")
             self.proc.stdin.flush()
@@ -408,7 +424,7 @@ class KataGoGpuEngine:
         for info in (resp.get("moveInfos") or [])[:limit_infos]:
             gtp = (info.get("move") or "").upper()
             xy = gtp_to_xy(gtp, board_size)
-            if not xy or gtp in seen_gtps:
+            if not xy or gtp in seen_gtps or gtp in ko_gtp_set:
                 continue
             seen_gtps.add(gtp)
             wr_m = _mover_winrate(float(info.get("winrate", 0.5)), to_play)
@@ -421,7 +437,7 @@ class KataGoGpuEngine:
                     "winrate": round(wr_m * 100.0, 1),
                     "scoreLead": round(sc_m, 1),
                     "prior": round(float(info.get("prior", 0.0)), 4),
-                    "pv": list(info.get("pv") or [gtp])[:12],
+                    "pv": _trim_ko_pv(list(info.get("pv") or [gtp]), 12) or [gtp],
                 }
             )
 
@@ -589,21 +605,24 @@ class KataGoGpuEngine:
                 if kind == "right" and sub_infos:
                     # Update #1 resistance PV and attach #2 resistance if meaningful
                     opp1 = sub_infos[0]
-                    opp1_pv = [cand["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")])[:10]
-                    cand["pv"] = [m.upper() for m in opp1_pv if m]
+                    opp1_pv = _trim_ko_pv([cand["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 11)
+                    if opp1_pv:
+                        cand["pv"] = opp1_pv
                     if len(sub_infos) >= 2:
                         opp2 = sub_infos[1]
                         opp2_visits = int(opp2.get("visits", 0))
                         opp1_sc = float(opp1.get("scoreLead", 0.0))
                         opp2_sc = float(opp2.get("scoreLead", 0.0))
                         if opp2_visits >= 12 or abs(opp1_sc - opp2_sc) <= 4.0:
-                            opp2_pv = [cand["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")])[:10]
-                            cand["extraPvs"] = [[m.upper() for m in opp2_pv if m]]
+                            opp2_pv = _trim_ko_pv([cand["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")]), 11)
+                            if len(opp2_pv) >= 2:
+                                cand["extraPvs"] = [opp2_pv]
                     tree_expanded = True
                 elif kind == "wrong" and sub_infos:
                     ref_info = sub_infos[0]
-                    ref_pv = [cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")])[:9]
-                    cand["pv"] = [m.upper() for m in ref_pv if m]
+                    ref_pv = _trim_ko_pv([cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 10)
+                    if ref_pv:
+                        cand["pv"] = ref_pv
                     wr_after = _mover_winrate(float(sub_root.get("winrate", 0.5)), to_play)
                     sc_after = _mover_score_lead(float(sub_root.get("scoreLead", 0.0)), to_play)
                     cand["winrate"] = round(wr_after * 100.0, 1)

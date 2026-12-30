@@ -423,6 +423,7 @@ class PersistentKataGoScorer:
 
         frame_applied = False
         detected_wall: str | None = None
+        ko_threat_pts: list[tuple[int, int]] = []
         if can_replay_clean_moves(moves, to_play, board_size, handicap):
             assert moves is not None
             if handicap >= 2:
@@ -443,7 +444,7 @@ class PersistentKataGoScorer:
             effective_stones = stones
             if use_tsumego_frame and board_size >= 13:
                 wall_override = wall_color if wall_color in ("B", "W") else "auto"
-                effective_stones, detected_wall, frame_applied = build_tsumego_frame_stones(
+                effective_stones, detected_wall, frame_applied, ko_threat_pts = build_tsumego_frame_stones(
                     stones,
                     board_size,
                     to_play,
@@ -453,6 +454,20 @@ class PersistentKataGoScorer:
             query["initialStones"] = deduplicate_initial_stones(effective_stones, board_size)
             query["initialPlayer"] = to_play
             query["moves"] = []
+
+        ko_gtps = [to_gtp_coord(kx, ky, board_size) for kx, ky in ko_threat_pts]
+        ko_gtp_set = set(ko_gtps)
+
+        def _trim_ko_pv(pv_seq: list[str], max_len: int) -> list[str]:
+            trimmed: list[str] = []
+            for mv in pv_seq:
+                u = (mv or "").upper()
+                if not u or u in ko_gtp_set:
+                    break
+                trimmed.append(u)
+                if len(trimmed) >= max_len:
+                    break
+            return trimmed
 
         local_restricted = False
         local_bounds: tuple[int, int, int, int] | None = None
@@ -469,12 +484,13 @@ class PersistentKataGoScorer:
                 for y in range(board_size)
                 for x in range(board_size)
                 if not (min_x <= x <= max_x and min_y <= y <= max_y)
+                and to_gtp_coord(x, y, board_size) not in ko_gtp_set
             ]
             if outside_gtps and len(outside_gtps) < board_size * board_size:
                 query["avoidMoves"] = [
                     {"player": "B", "moves": outside_gtps, "untilDepth": depth},
                     {"player": "W", "moves": outside_gtps, "untilDepth": depth},
-                    {"player": to_play, "moves": ["pass"], "untilDepth": 1},
+                    {"player": to_play, "moves": ["pass"] + ko_gtps, "untilDepth": 1},
                 ]
                 query["overrideSettings"]["ignorePreRootHistory"] = True
                 query["overrideSettings"]["dynamicScoreUtilityFactor"] = 0.35
@@ -512,7 +528,7 @@ class PersistentKataGoScorer:
         for info in (resp.get("moveInfos") or [])[:limit_infos]:
             gtp = (info.get("move") or "").upper()
             xy = gtp_to_xy(gtp, board_size)
-            if not xy or gtp in seen_gtps:
+            if not xy or gtp in seen_gtps or gtp in ko_gtp_set:
                 continue
             seen_gtps.add(gtp)
             b_wr = float(info.get("winrate", 0.5))
@@ -527,7 +543,7 @@ class PersistentKataGoScorer:
                     "winrate": round(wr_m * 100.0, 1),
                     "scoreLead": round(sc_m, 1),
                     "prior": round(float(info.get("prior", 0.0)), 4),
-                    "pv": list(info.get("pv") or [gtp])[:10],
+                    "pv": _trim_ko_pv(list(info.get("pv") or [gtp]), 10) or [gtp],
                 }
             )
 
@@ -638,11 +654,15 @@ class PersistentKataGoScorer:
             if sub_right and sub_right.get("moveInfos"):
                 r_infos = sub_right["moveInfos"]
                 opp1 = r_infos[0]
-                top["pv"] = [m.upper() for m in ([top["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")])[:9]) if m]
+                opp1_pv = _trim_ko_pv([top["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 10)
+                if opp1_pv:
+                    top["pv"] = opp1_pv
                 if len(r_infos) >= 2:
                     opp2 = r_infos[1]
                     if int(opp2.get("visits", 0)) >= 8 or abs(float(opp1.get("scoreLead", 0.0)) - float(opp2.get("scoreLead", 0.0))) <= 4.0:
-                        top["extraPvs"] = [[m.upper() for m in ([top["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")])[:9]) if m]]
+                        opp2_pv = _trim_ko_pv([top["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")]), 10)
+                        if len(opp2_pv) >= 2:
+                            top["extraPvs"] = [opp2_pv]
                 tree_expanded = True
 
             # 2) Deep refutations after tempting wrong moves
@@ -651,7 +671,9 @@ class PersistentKataGoScorer:
                 if sub_w and sub_w.get("moveInfos"):
                     ref_info = sub_w["moveInfos"][0]
                     sub_root = sub_w.get("rootInfo") or {}
-                    w_cand["pv"] = [m.upper() for m in ([w_cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")])[:9]) if m]
+                    ref_pv = _trim_ko_pv([w_cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 10)
+                    if ref_pv:
+                        w_cand["pv"] = ref_pv
                     b_wr = float(sub_root.get("winrate", 0.5))
                     b_sc = float(sub_root.get("scoreLead", 0.0))
                     w_cand["winrate"] = round((b_wr if to_play == "B" else (1.0 - b_wr)) * 100.0, 1)
