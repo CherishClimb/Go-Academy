@@ -512,7 +512,7 @@ class PersistentKataGoScorer:
                 probe_sc = float((probe_resp.get("rootInfo") or {}).get("scoreLead", 0.0))
                 target_black_lead = 3.0 if to_play == "B" else -3.0
                 calibrated = round((float(query["komi"]) + probe_sc - target_black_lead) * 2.0) / 2.0
-                query["komi"] = max(-150.0, min(150.0, calibrated))
+                query["komi"] = max(-45.0, min(45.0, calibrated))
             except Exception:
                 pass
 

@@ -199,7 +199,7 @@ class KataGoGpuEngine:
         wall_color: str = "auto",
     ) -> dict[str, Any]:
         """Stateless single-position deep check (0 Firestore writes) for What-If & local Tsumego."""
-        visits = max(24, min(600, int(max_visits)))
+        visits = max(24, min(2000, int(max_visits)))
         t0 = time.monotonic()
 
         frame_applied = False
@@ -338,10 +338,10 @@ class KataGoGpuEngine:
                         continue
                     if "error" not in pparsed and not pparsed.get("noResults"):
                         probe_sc = float((pparsed.get("rootInfo") or {}).get("scoreLead", 0.0))
-                        # Target +3.0 pts for mover so winning branch ~68% and losing branch drops sharply!
+                        # Gentle fine-calibration (physical frame already balances near ~0, so komi stays natural!)
                         target_black_lead = 3.0 if to_play == "B" else -3.0
                         calibrated = round((effective_komi + probe_sc - target_black_lead) * 2.0) / 2.0
-                        effective_komi = max(-150.0, min(150.0, calibrated))
+                        effective_komi = max(-45.0, min(45.0, calibrated))
                     break
 
             self._qid += 1

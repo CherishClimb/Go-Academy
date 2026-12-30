@@ -274,10 +274,21 @@ def build_tsumego_frame_stones(
     if max_d < 4:
         return list(stones), wall_color, False, []
 
-    # Pick split distance so roughly half of outside_pts are < split_d and half > split_d + 1
+    # Pick split distance by natural area balance (true LizGoban Tsumego Frame principle):
+    # `wall_color` already controls most of the protected problem box (+ komi if White),
+    # so giving `wall_color` a thinner protective collar and `far_color` a larger share of the
+    # outside board balances TOTAL board score naturally near ~0 at normal komi (no extreme komi needed!).
+    box_area = (prot_max_x - prot_min_x + 1) * (prot_max_y - prot_min_y + 1)
+    komi_wall_bonus = 7.5 if wall_color == "W" else -7.5
+    wall_head_start = 0.55 * box_area + komi_wall_bonus
+    n_out = len(outside_pts)
+    # Keep wall collar >= 28% (always >= 2-3 lines thick & unconditionally alive) and <= 62%
+    wall_target_count = int(round((n_out - wall_head_start) / 2.0))
+    wall_target_count = max(int(n_out * 0.28), min(int(n_out * 0.62), wall_target_count))
+
     dists_sorted = sorted(d for d, _, _ in scored_pts)
-    split_d = dists_sorted[len(dists_sorted) // 2]
-    split_d = max(2, min(max_d - 2, split_d))
+    split_d = dists_sorted[wall_target_count]
+    split_d = max(3, min(max_d - 2, split_d))
 
     # Place stones on a ventilated solid lattice (leaves clean internal eye points
     # every 3 intersections so BOTH outer regions have abundant liberties and are 100% alive!)

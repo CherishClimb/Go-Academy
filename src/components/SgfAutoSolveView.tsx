@@ -103,7 +103,7 @@ export function SgfAutoSolveView() {
   const [engineMode, setEngineMode] = useState<'cpu' | 'gpu'>(() =>
     gpuReady ? 'gpu' : 'cpu'
   );
-  const [gpuVisits, setGpuVisits] = useState<220 | 450>(220);
+  const [gpuVisits, setGpuVisits] = useState<220 | 450 | 1000>(220);
   // Lock KataGo strictly inside the local tsumego box (prevents tenuki to empty corners on 19x19!)
   const [lockLocal, setLockLocal] = useState(true);
   const [localPadding, setLocalPadding] = useState<1 | 2 | 3>(1);
@@ -1903,6 +1903,21 @@ export function SgfAutoSolveView() {
                   }`}
                 >
                   {locale === 'zh' ? 'GPU 450v 精算' : 'GPU 450v'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!gpuReady || batchRunning}
+                  onClick={() => {
+                    setEngineMode('gpu');
+                    setGpuVisits(1000);
+                  }}
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold disabled:opacity-40 ${
+                    engineMode === 'gpu' && gpuVisits === 1000
+                      ? 'border-rose-700 bg-rose-700 text-white'
+                      : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  {locale === 'zh' ? 'GPU 1000v 劫争/难题' : 'GPU 1000v'}
                 </button>
               </div>
               <p className="text-[10px] text-stone-500">
