@@ -546,3 +546,32 @@ test('buildFunWithTsumegoExport emits canonical Fun with Tsumego JSON array with
   });
   assert.equal(typeof convertCollectionExportToFunWithTsumego, 'function');
 });
+
+test('extractCandidatesFromKataGo ranks by scoreLead when winrate is saturated (0.2% noise cannot beat +13pt move)', () => {
+  const stones = [
+    { x: 1, y: 1, color: 'W' as const },
+    { x: 1, y: 2, color: 'B' as const },
+    { x: 2, y: 2, color: 'B' as const },
+    { x: 3, y: 2, color: 'B' as const },
+    { x: 4, y: 2, color: 'B' as const },
+    { x: 4, y: 1, color: 'B' as const },
+  ];
+  const cands = extractCandidatesFromKataGo(19, stones, 'B', [
+    { gtp: 'C16', x: 2, y: 3, winrate: 0.2, scoreLead: -62.1, pv: ['C16', 'A18'] },
+    { gtp: 'A18', x: 0, y: 1, winrate: 0.0, scoreLead: -48.7, pv: ['A18', 'C18'] },
+    { gtp: 'A17', x: 0, y: 2, winrate: 0.0, scoreLead: -49.6, pv: ['A17', 'E19'] },
+    { gtp: 'B19', x: 1, y: 0, winrate: 0.0, scoreLead: -58.2, pv: ['B19', 'A17'] },
+    { gtp: 'C18', x: 2, y: 1, winrate: 0.0, scoreLead: -72.6, pv: ['C18', 'A17'] },
+  ]);
+  assert.equal(cands[0].gtp, 'A18');
+  assert.equal(cands[0].outcome, 'right');
+  assert.equal(cands[1].gtp, 'A17');
+  assert.equal(cands[1].outcome, 'right');
+  // B19 (-9.5), C16 (-13.4), C18 (-23.9) MUST all be wrong!
+  assert.equal(cands[2].gtp, 'B19');
+  assert.equal(cands[2].outcome, 'wrong');
+  assert.equal(cands[3].gtp, 'C16');
+  assert.equal(cands[3].outcome, 'wrong');
+  assert.equal(cands[4].gtp, 'C18');
+  assert.equal(cands[4].outcome, 'wrong');
+});

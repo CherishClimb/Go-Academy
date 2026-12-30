@@ -786,12 +786,28 @@ export function extractCandidatesFromKataGo(
   maxPlies = 10
 ): AutoSolvedCandidate[] {
   if (bestMoves.length === 0) return [];
-  const top = bestMoves[0];
+
+  // Re-order defensively so saturated winrates (0% / 100%) NEVER let a 0.2% noise move beat a +13 pt better move!
+  const maxWr = Math.max(...bestMoves.map((m) => m.winrate));
+  const minWr = Math.min(...bestMoves.map((m) => m.winrate));
+  const wrSaturated = maxWr <= 5.0 || minWr >= 95.0;
+  const orderedMoves = [...bestMoves].sort((a, b) => {
+    if (wrSaturated) {
+      if (b.scoreLead !== a.scoreLead) return b.scoreLead - a.scoreLead;
+      return b.winrate - a.winrate;
+    }
+    const compA = a.winrate + a.scoreLead * 1.25;
+    const compB = b.winrate + b.scoreLead * 1.25;
+    if (Math.abs(compB - compA) > 0.05) return compB - compA;
+    return b.scoreLead - a.scoreLead;
+  });
+
+  const top = orderedMoves[0];
   const seen = new Set<string>();
   const out: AutoSolvedCandidate[] = [];
 
-  for (let i = 0; i < bestMoves.length; i += 1) {
-    const m = bestMoves[i];
+  for (let i = 0; i < orderedMoves.length; i += 1) {
+    const m = orderedMoves[i];
     const coordKey = `${m.x},${m.y}`;
     if (seen.has(coordKey)) continue;
     seen.add(coordKey);
@@ -807,7 +823,11 @@ export function extractCandidatesFromKataGo(
     );
 
     const isTop = out.length === 0;
-    const isAlsoGood = !isTop && winrateDrop <= 3.0 && scoreDrop <= 1.5;
+    const isAlsoGood =
+      !isTop &&
+      (wrSaturated
+        ? scoreDrop <= 1.5
+        : winrateDrop <= 3.0 && scoreDrop <= 1.5);
     const outcome: VariationOutcome = isTop || isAlsoGood ? 'right' : 'wrong';
     const annotation: MoveAnnotationTag = isTop
       ? 'best'

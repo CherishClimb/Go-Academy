@@ -188,20 +188,20 @@ def build_tsumego_frame_stones(
     if max_d < 4:
         return list(stones), wall_color, False
 
-    # Pick split distance so roughly half of outside_pts are <= split_d - 1 and half >= split_d + 1
+    # Pick split distance so roughly half of outside_pts are < split_d and half > split_d + 1
     dists_sorted = sorted(d for d, _, _ in scored_pts)
     split_d = dists_sorted[len(dists_sorted) // 2]
-    split_d = max(2, min(max_d - 1, split_d))
+    split_d = max(2, min(max_d - 2, split_d))
 
-    # Place stones on a checkerboard-ventilated solid lattice (leaves clean internal eye points
+    # Place stones on a ventilated solid lattice (leaves clean internal eye points
     # every 3 intersections so BOTH outer regions have abundant liberties and are 100% alive!)
     def _is_eye_hole(px: int, py: int) -> bool:
         return (px % 3 == 1) and (py % 3 == 1)
 
     frame_stones: list[dict[str, Any]] = []
     for d, x, y in scored_pts:
-        if d == split_d:
-            # Neutral 1-line separator between wall_color and far_color
+        if split_d <= d <= split_d + 1:
+            # Clean 2-line neutral separator so wall_color and far_color never touch diagonally
             continue
         if _is_eye_hole(x, y):
             # Guaranteed internal eye / liberty breathing point

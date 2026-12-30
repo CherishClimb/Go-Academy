@@ -249,24 +249,7 @@ class KataGoGpuEngine:
         with self._lock:
             self._ensure_alive()
             assert self.proc and self.proc.stdin and self.proc.stdout
-            self._qid += 1
-            qid = f"pos-{self._qid}"
 
-            req: dict[str, Any] = {
-                "id": qid,
-                "rules": "japanese" if ruleset == "japanese" else "chinese",
-                "komi": float(komi),
-                "boardXSize": board_size,
-                "boardYSize": board_size,
-                "initialPlayer": initial_player,
-                "initialStones": initial_stones_gtp,
-                "moves": moves_gtp,
-                "analyzeTurns": [len(moves_gtp)],
-                "maxVisits": visits,
-                "includePolicy": bool(expand_tree),
-                "includeOwnership": True,
-                "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
-            }
             local_restricted = False
             local_bounds: tuple[int, int, int, int] | None = None
             outside_gtps: list[str] = []
@@ -284,13 +267,102 @@ class KataGoGpuEngine:
                     if not (min_x <= x <= max_x and min_y <= y <= max_y)
                 ]
                 if outside_gtps and len(outside_gtps) < board_size * board_size:
-                    req["avoidMoves"] = [
+                    local_restricted = True
+
+            # Dynamic Komi auto-calibration for local tsumego (~15ms on GPU):
+            # Prevents winrate saturation at 0.0% / 100.0% when one side has far more stones/wall!
+            # Shifts komi so `to_play`'s root sits near +3.0 pts (~68% winrate), maximizing MCTS sharpness.
+            effective_komi = float(komi)
+            if local_restricted and not use_moves:
+                self._qid += 1
+                probe_qid = f"pos-cal-{self._qid}"
+                probe_req: dict[str, Any] = {
+                    "id": probe_qid,
+                    "rules": "japanese" if ruleset == "japanese" else "chinese",
+                    "komi": effective_komi,
+                    "boardXSize": board_size,
+                    "boardYSize": board_size,
+                    "initialPlayer": initial_player,
+                    "initialStones": initial_stones_gtp,
+                    "moves": moves_gtp,
+                    "analyzeTurns": [len(moves_gtp)],
+                    "maxVisits": 16,
+                    "includePolicy": False,
+                    "includeOwnership": False,
+                    "overrideSettings": {
+                        "reportAnalysisWinratesAs": "BLACK",
+                        "ignorePreRootHistory": True,
+                        "dynamicScoreUtilityFactor": 0.35,
+                        "staticScoreUtilityFactor": 0.15,
+                    },
+                    "avoidMoves": [
                         {"player": "B", "moves": outside_gtps, "untilDepth": depth},
                         {"player": "W", "moves": outside_gtps, "untilDepth": depth},
                         {"player": to_play, "moves": ["pass"], "untilDepth": 1},
-                    ]
-                    req["overrideSettings"]["ignorePreRootHistory"] = True
-                    local_restricted = True
+                    ],
+                }
+                self.proc.stdin.write(json.dumps(probe_req) + "\n")
+                self.proc.stdin.flush()
+                probe_deadline = time.monotonic() + 15.0
+                while True:
+                    try:
+                        pline = self._readline_with_timeout(probe_deadline)
+                    except TimeoutError:
+                        break
+                    if not pline:
+                        break
+                    pline = pline.strip()
+                    if not pline:
+                        continue
+                    try:
+                        pparsed = json.loads(pline)
+                    except json.JSONDecodeError:
+                        continue
+                    if pparsed.get("id") != probe_qid or pparsed.get("isDuringSearch"):
+                        continue
+                    if "error" not in pparsed and not pparsed.get("noResults"):
+                        probe_sc = float((pparsed.get("rootInfo") or {}).get("scoreLead", 0.0))
+                        # Target +3.0 pts for mover so winning branch ~68% and losing branch drops sharply!
+                        target_black_lead = 3.0 if to_play == "B" else -3.0
+                        calibrated = round((effective_komi + probe_sc - target_black_lead) * 2.0) / 2.0
+                        effective_komi = max(-150.0, min(150.0, calibrated))
+                    break
+
+            self._qid += 1
+            qid = f"pos-{self._qid}"
+
+            override_settings: dict[str, Any] = {"reportAnalysisWinratesAs": "BLACK"}
+            if local_restricted:
+                override_settings.update(
+                    {
+                        "ignorePreRootHistory": True,
+                        "dynamicScoreUtilityFactor": 0.35,
+                        "staticScoreUtilityFactor": 0.15,
+                        "wideRootNoise": 0.02,
+                    }
+                )
+
+            req: dict[str, Any] = {
+                "id": qid,
+                "rules": "japanese" if ruleset == "japanese" else "chinese",
+                "komi": effective_komi,
+                "boardXSize": board_size,
+                "boardYSize": board_size,
+                "initialPlayer": initial_player,
+                "initialStones": initial_stones_gtp,
+                "moves": moves_gtp,
+                "analyzeTurns": [len(moves_gtp)],
+                "maxVisits": visits,
+                "includePolicy": bool(expand_tree),
+                "includeOwnership": True,
+                "overrideSettings": override_settings,
+            }
+            if local_restricted:
+                req["avoidMoves"] = [
+                    {"player": "B", "moves": outside_gtps, "untilDepth": depth},
+                    {"player": "W", "moves": outside_gtps, "untilDepth": depth},
+                    {"player": to_play, "moves": ["pass"], "untilDepth": 1},
+                ]
             self.proc.stdin.write(json.dumps(req) + "\n")
             self.proc.stdin.flush()
 
@@ -353,15 +425,41 @@ class KataGoGpuEngine:
                 }
             )
 
+        def _sort_candidates_tsumego(cands: list[dict[str, Any]]) -> None:
+            if not cands:
+                return
+            max_wr = max(float(c["winrate"]) for c in cands)
+            min_wr = min(float(c["winrate"]) for c in cands)
+            # If winrate is saturated (all <=5% or all >=95%), rank strictly by scoreLead so 0.2% noise never beats +13 pts!
+            if max_wr <= 5.0 or min_wr >= 95.0:
+                cands.sort(key=lambda c: (-float(c["scoreLead"]), -float(c["winrate"])))
+            else:
+                # Composite rank: blend winrate & scoreLead so close winrates prefer strictly higher score
+                cands.sort(
+                    key=lambda c: (
+                        -(float(c["winrate"]) + float(c["scoreLead"]) * 1.25),
+                        -float(c["scoreLead"]),
+                    )
+                )
+
+        if local_restricted:
+            _sort_candidates_tsumego(raw_candidates)
+
         tree_expanded = False
         if expand_tree and raw_candidates:
             top = raw_candidates[0]
+            wr_saturated = top["winrate"] <= 5.0 or top["winrate"] >= 95.0
             right_list = [top]
             wrong_pool: list[dict[str, Any]] = []
             for cand in raw_candidates[1:]:
                 wr_drop = top["winrate"] - cand["winrate"]
                 sc_drop = top["scoreLead"] - cand["scoreLead"]
-                if len(right_list) < 2 and wr_drop <= 3.0 and sc_drop <= 1.5:
+                is_close = (
+                    sc_drop <= 1.5
+                    if wr_saturated
+                    else (wr_drop <= 3.0 and sc_drop <= 1.5)
+                )
+                if len(right_list) < 2 and is_close:
                     right_list.append(cand)
                 else:
                     wrong_pool.append(cand)
@@ -427,7 +525,7 @@ class KataGoGpuEngine:
                     sub_req: dict[str, Any] = {
                         "id": sub_qid,
                         "rules": "japanese" if ruleset == "japanese" else "chinese",
-                        "komi": float(komi),
+                        "komi": effective_komi,
                         "boardXSize": board_size,
                         "boardYSize": board_size,
                         "initialPlayer": initial_player,
@@ -437,14 +535,22 @@ class KataGoGpuEngine:
                         "maxVisits": sub_visits,
                         "includePolicy": False,
                         "includeOwnership": False,
-                        "overrideSettings": {"reportAnalysisWinratesAs": "BLACK"},
+                        "overrideSettings": (
+                            {
+                                "reportAnalysisWinratesAs": "BLACK",
+                                "ignorePreRootHistory": True,
+                                "dynamicScoreUtilityFactor": 0.35,
+                                "staticScoreUtilityFactor": 0.15,
+                            }
+                            if local_restricted
+                            else {"reportAnalysisWinratesAs": "BLACK"}
+                        ),
                     }
                     if local_restricted and outside_gtps:
                         sub_req["avoidMoves"] = [
                             {"player": "B", "moves": outside_gtps, "untilDepth": sub_depth},
                             {"player": "W", "moves": outside_gtps, "untilDepth": sub_depth},
                         ]
-                        sub_req["overrideSettings"]["ignorePreRootHistory"] = True
                     self.proc.stdin.write(json.dumps(sub_req) + "\n")
                     pending_ids[sub_qid] = (kind, cand)
                 self.proc.stdin.flush()
@@ -505,9 +611,9 @@ class KataGoGpuEngine:
                     cand["deepRefuted"] = True
                     tree_expanded = True
 
-            # Re-sort combined list: keep top right first, then other rights, then refuted wrongs by prior
+            # Re-sort combined list with saturation-safe composite tsumego ranking
             best_moves = right_list + chosen_wrongs
-            best_moves.sort(key=lambda c: (-float(c["winrate"]), -float(c["scoreLead"])))
+            _sort_candidates_tsumego(best_moves)
         else:
             best_moves = raw_candidates[:4]
 
