@@ -3,13 +3,16 @@ import test from 'node:test';
 import {
   buildCollectionExport,
   buildDraftFromSolvedCandidates,
+  buildFunWithTsumegoExport,
   buildSolvedCollectionSgf,
   compareOriginalWithKataGo,
   compareSgfFileNames,
   computeAutoFocusBox,
+  convertCollectionExportToFunWithTsumego,
   estimateKataGoDifficulty,
   extractCandidatesFromKataGo,
   extractVolumeKey,
+  mapPuzzleLevelToTsumegoRank,
   parseCollectionExportJson,
   parseSgfCollectionText,
   parseUnansweredSgfItem,
@@ -420,6 +423,7 @@ test('extractVolumeKey and suggestLevelsForVolumes map 6-volume Lee Chang-ho boo
   assert.equal(extractVolumeKey('volume 1, problem 1'), 'volume 1');
   assert.equal(extractVolumeKey('Volume 6, problem 123'), 'volume 6');
   assert.equal(extractVolumeKey('第3卷 第12题'), '第3卷');
+  assert.equal(extractVolumeKey('problem 7-46, white to play'), 'chapter 7');
   assert.equal(extractVolumeKey('Corner Atari'), null);
 
   const map = suggestLevelsForVolumes([
@@ -470,4 +474,75 @@ test('buildSolvedCollectionSgf emits standard FF[4] SGF with RIGHT and WRONG lea
   assert.match(res.sgf, /FF\[4\]GM\[1\]/);
   assert.match(res.sgf, /RIGHT/);
   assert.match(res.sgf, /WRONG/);
+});
+
+test('buildFunWithTsumegoExport emits canonical Fun with Tsumego JSON array with exact rank/tree schema & round-trips', () => {
+  const sgf = '(;FF[4]GM[1]CA[UTF-8]SZ[19]PL[B]AB[qd][pe][qe]AW[pd][pc][qc])';
+  const item = parseUnansweredSgfItem('001.sgf', sgf);
+  const cands = extractCandidatesFromKataGo(19, item.stones, 'B', [
+    { gtp: 'S17', x: 17, y: 2, winrate: 94, scoreLead: 12, pv: ['S17', 'S18', 'R18'] },
+    { gtp: 'O17', x: 13, y: 2, winrate: 40, scoreLead: -5, pv: ['O17', 'S17'] },
+  ]);
+
+  const { puzzles, skipped } = buildFunWithTsumegoExport({
+    meta: {
+      id: 'gokyo-shumyo',
+      title: 'Gokyo Shumyo',
+      author: 'Hayashi Genbi',
+      description: '',
+      licenseScope: 'public_domain_classical',
+    },
+    items: [
+      {
+        parsed: item,
+        title: 'problem 1-1, black to play',
+        objective: '黑先活',
+        levels: ['8k-4k'],
+        stage: '中盘',
+        topics: ['死活'],
+        kataResult: null,
+        candidates: cands,
+      },
+    ],
+  });
+
+  assert.equal(skipped, 0);
+  assert.equal(Array.isArray(puzzles), true);
+  assert.equal(puzzles.length, 1);
+
+  const p = puzzles[0];
+  assert.equal(p.id, 'gokyo-shumyo-001');
+  assert.equal(p.difficulty, 'intermediate');
+  assert.equal(p.aiRank, '6k');
+  assert.equal(p.playerToMove, 'B');
+  assert.equal(p.source, 'Gokyo Shumyo (Hayashi Genbi)');
+  assert.equal(p.blackStones.length, 3);
+  assert.equal(p.whiteStones.length, 3);
+  assert.ok(Array.isArray(p.blackStones[0]) && p.blackStones[0].length === 2);
+  assert.equal(p.moves.length, 2);
+  assert.equal(p.moves[0].outcome, 'right');
+  assert.equal(p.moves[0].children[0].color, 'W');
+  assert.equal(p.moves[0].children[0].children[0].outcome, 'right');
+  assert.equal(p.moves[1].outcome, 'wrong');
+  assert.equal(p.moves[1].children[0].outcome, 'wrong');
+  // Intermediate node should omit duplicated comment to keep JSON tiny
+  assert.equal(p.moves[0].children[0].comment, undefined);
+
+  // Verify round-trip back into Academy resume parser
+  const resumed = parseCollectionExportJson(JSON.stringify(puzzles));
+  assert.equal(resumed.problems.length, 1);
+  assert.equal(resumed.problems[0].toPlay, 'B');
+  assert.equal(resumed.problems[0].levels[0], '8k-4k');
+  assert.equal(resumed.problems[0].stones.length, 6);
+
+  // Also test rank mapping coverage
+  assert.deepEqual(mapPuzzleLevelToTsumegoRank('beginner'), {
+    difficulty: 'easy',
+    aiRank: '15k',
+  });
+  assert.deepEqual(mapPuzzleLevelToTsumegoRank('4d+'), {
+    difficulty: 'hard',
+    aiRank: '4d',
+  });
+  assert.equal(typeof convertCollectionExportToFunWithTsumego, 'function');
 });

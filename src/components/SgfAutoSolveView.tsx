@@ -14,6 +14,7 @@ import {
 } from '../lib/puzzleTags';
 import {
   buildCollectionExport,
+  buildFunWithTsumegoExport,
   buildSolvedCollectionSgf,
   compareOriginalWithKataGo,
   compareSgfFileNames,
@@ -857,35 +858,61 @@ export function SgfAutoSolveView() {
   function handleExportCollection(onlySolved: boolean) {
     const cleanTitle = collectionTitle.trim() || 'Classical Tsumego Collection';
     const cleanId = slugifyCollectionId(collectionId || cleanTitle);
+    const meta = {
+      id: cleanId,
+      title: cleanTitle,
+      author: collectionAuthor,
+      description: collectionDesc,
+      licenseScope,
+    };
+
+    if (onlySolved) {
+      // Export native Fun with Tsumego Canonical JSON Array (`Puzzle[]`, compact `[x,y]` stones, ~5x smaller!)
+      const { puzzles, skipped } = buildFunWithTsumegoExport({
+        meta,
+        items,
+        locale,
+      });
+      if (puzzles.length === 0) {
+        setFeedback(
+          locale === 'zh'
+            ? '还没有可导出的有效已标注题目（需至少含 1 条正解），请先运行 KataGo 标注答案。'
+            : 'No valid solved problems available to export yet.'
+        );
+        return;
+      }
+      const fileName = `${cleanId}_tsumego.json`;
+      const bytes = downloadJsonFile(puzzles, fileName, true);
+      const kb = (bytes / 1024).toFixed(1);
+      setFeedback(
+        locale === 'zh'
+          ? `已导出 Fun with Tsumego 原生 JSON 题包「${fileName}」（${kb} KB，共 ${puzzles.length} 题${skipped > 0 ? `，跳过 ${skipped} 道无有效正解题` : ''}，可直接拖入 Fun with Tsumego 导入）。`
+          : `Exported Fun with Tsumego pack "${fileName}" (${kb} KB · ${puzzles.length} puzzles${skipped > 0 ? `, ${skipped} skipped` : ''}).`
+      );
+      return;
+    }
+
     const payload = buildCollectionExport({
-      meta: {
-        id: cleanId,
-        title: cleanTitle,
-        author: collectionAuthor,
-        description: collectionDesc,
-        licenseScope,
-      },
+      meta,
       items,
-      onlySolved,
+      onlySolved: false,
       locale,
     });
     if (payload.problems.length === 0) {
       setFeedback(
         locale === 'zh'
-          ? '还没有可导出的题目，请先运行 KataGo 标注答案。'
+          ? '还没有可导出的题目。'
           : 'No problems available to export yet.'
       );
       return;
     }
-    const suffix = onlySolved ? 'solved' : 'progress';
-    const fileName = `${cleanId}_${suffix}.json`;
-    // Compact single-line JSON for published Fun with Tsumego bundle (~75% smaller total size!)
-    const bytes = downloadJsonFile(payload, fileName, onlySolved);
+    const fileName = `${cleanId}_progress.json`;
+    const bytes = downloadJsonFile(payload, fileName, false);
     const kb = (bytes / 1024).toFixed(1);
     setFeedback(
       locale === 'zh'
-        ? `已导出「${fileName}」（${kb} KB，共 ${payload.problems.length} 题，已标注 ${payload.collection.solvedCount} 题，isOriginal: false）。`
-        : `Exported "${fileName}" (${kb} KB · ${payload.problems.length} problems, ${payload.collection.solvedCount} solved).`
+        ? `已导出进度存档「${fileName}」（${kb} KB，共 ${payload.problems.length} 题，已标注 ${payload.collection.solvedCount} 题，可随时导入续跑）。`
+        : `Exported progress "${fileName}" (${kb} KB · ${payload.problems.length} problems, ${payload.collection.solvedCount} solved).`
     );
   }
 

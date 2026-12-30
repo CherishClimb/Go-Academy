@@ -68,6 +68,37 @@ export interface TsumegoCollectionProblemEntry {
   candidates?: AutoSolvedCandidate[];
 }
 
+export type FunWithTsumegoDifficulty = 'easy' | 'intermediate' | 'hard';
+
+export interface FunWithTsumegoMoveNode {
+  color: StoneColor;
+  x: number;
+  y: number;
+  pass?: boolean;
+  comment?: string;
+  outcome?: VariationOutcome;
+  children: FunWithTsumegoMoveNode[];
+}
+
+/**
+ * Exact canonical puzzle schema accepted by Fun with Tsumego (`PackImporterModal` / `parsePuzzleArray` / `validatePuzzleSemantics`).
+ * Uses compact `[x, y]` stone tuples and stripped move nodes (~5x smaller than wrapped Academy progress JSON).
+ */
+export interface FunWithTsumegoPuzzle {
+  id: string;
+  difficulty: FunWithTsumegoDifficulty;
+  title: string;
+  source: string;
+  boardSize: number;
+  playerToMove: StoneColor;
+  comment: string;
+  blackStones: [number, number][];
+  whiteStones: [number, number][];
+  moves: FunWithTsumegoMoveNode[];
+  aiRank?: string;
+  unlistedMoves?: 'wrong' | 'uncovered';
+}
+
 export interface TsumegoCollectionExport {
   schemaVersion: 1;
   format: 'fun-with-tsumego-collection';
@@ -118,6 +149,11 @@ export function extractVolumeKey(title: string, fileName = ''): string | null {
     if (m) {
       if (m[2]) return `volume ${Number.parseInt(m[2], 10)}`;
       if (m[3]) return `第${Number.parseInt(m[3], 10)}${m[4]}`;
+    }
+    // Also match chapter-numbered classical books like "problem 1-1, white to play" (Gokyo Shumyo 7 chapters)
+    const ch = src.match(/(?:^|[\s/\\_-])problem\s*0*(\d+)\s*-\s*\d+/i);
+    if (ch) {
+      return `chapter ${Number.parseInt(ch[1], 10)}`;
     }
   }
   return null;
@@ -1287,22 +1323,331 @@ export function buildCollectionExport(params: {
   };
 }
 
+export function mapPuzzleLevelToTsumegoRank(level?: PuzzleLevel): {
+  difficulty: FunWithTsumegoDifficulty;
+  aiRank: string;
+} {
+  switch (level) {
+    case 'beginner':
+      return { difficulty: 'easy', aiRank: '15k' };
+    case '15k-9k':
+      return { difficulty: 'easy', aiRank: '12k' };
+    case '8k-4k':
+      return { difficulty: 'intermediate', aiRank: '6k' };
+    case '3k-1k':
+      return { difficulty: 'hard', aiRank: '2k' };
+    case '1d-3d':
+      return { difficulty: 'hard', aiRank: '2d' };
+    case '4d+':
+      return { difficulty: 'hard', aiRank: '4d' };
+    default:
+      return { difficulty: 'hard', aiRank: '2d' };
+  }
+}
+
+function mapTsumegoRankToPuzzleLevel(
+  aiRank?: unknown,
+  difficulty?: unknown
+): PuzzleLevel {
+  if (typeof aiRank === 'string') {
+    const m = aiRank.trim().match(/^~?\s*(\d{1,2})\s*([kdKD])/);
+    if (m) {
+      const n = Number.parseInt(m[1], 10);
+      const u = m[2].toLowerCase();
+      if (u === 'k') {
+        if (n >= 16) return 'beginner';
+        if (n >= 9) return '15k-9k';
+        if (n >= 4) return '8k-4k';
+        return '3k-1k';
+      }
+      return n >= 4 ? '4d+' : '1d-3d';
+    }
+  }
+  if (difficulty === 'easy') return '15k-9k';
+  if (difficulty === 'intermediate') return '8k-4k';
+  return '1d-3d';
+}
+
+function sanitizeMovesForFunWithTsumego(
+  nodes: readonly VariationMoveNode[],
+  pos: ReturnType<typeof createPosition>,
+  expectedColor: StoneColor,
+  inheritedOutcome: 'right' | 'wrong',
+  depth = 0,
+  parentComment = ''
+): FunWithTsumegoMoveNode[] {
+  if (depth >= 40) return [];
+  const seen = new Set<string>();
+  const out: FunWithTsumegoMoveNode[] = [];
+  for (const node of nodes) {
+    if (
+      node.color !== expectedColor ||
+      typeof node.x !== 'number' ||
+      typeof node.y !== 'number'
+    ) {
+      continue;
+    }
+    const key = `${node.color}:${node.x},${node.y}`;
+    if (seen.has(key)) continue;
+
+    let nextPos: ReturnType<typeof createPosition>;
+    try {
+      nextPos = applyMove(
+        pos,
+        { type: 'play', x: node.x, y: node.y, color: node.color },
+        { allowResumeAfterPasses: true }
+      );
+    } catch {
+      continue;
+    }
+    seen.add(key);
+
+    const branchOutcome: 'right' | 'wrong' =
+      node.outcome === 'right' || node.outcome === 'wrong'
+        ? node.outcome
+        : inheritedOutcome;
+    const trimmedComment = node.comment?.trim() ?? '';
+    const keepHere =
+      Boolean(trimmedComment) &&
+      trimmedComment !== parentComment &&
+      (depth === 0 || (node.children?.length ?? 0) === 0);
+    const nextParentComment = keepHere ? trimmedComment : parentComment;
+    const children = sanitizeMovesForFunWithTsumego(
+      node.children ?? [],
+      nextPos,
+      opposite(node.color),
+      branchOutcome,
+      depth + 1,
+      nextParentComment
+    );
+
+    out.push({
+      color: node.color,
+      x: node.x,
+      y: node.y,
+      outcome: branchOutcome,
+      ...(keepHere ? { comment: trimmedComment } : {}),
+      children,
+    });
+  }
+  return out;
+}
+
+function hasWinningMoveNode(nodes: readonly FunWithTsumegoMoveNode[]): boolean {
+  for (const n of nodes) {
+    if (n.outcome === 'right') return true;
+    if (n.children.length > 0 && hasWinningMoveNode(n.children)) return true;
+  }
+  return false;
+}
+
 /**
- * Parses a previously exported `fun-with-tsumego-collection` JSON file so an admin
- * can resume solving a large classical book (e.g. 官子谱) across sessions without losing work.
+ * Converts a `TsumegoCollectionExport` into Fun with Tsumego's native canonical JSON array (`Puzzle[]`)
+ * that passes `parsePuzzleArray` and `validatePuzzleSemantics` with zero errors/warnings.
+ */
+export function convertCollectionExportToFunWithTsumego(
+  exported: TsumegoCollectionExport
+): { puzzles: FunWithTsumegoPuzzle[]; skipped: number } {
+  const sourceLabel = exported.collection.author
+    ? `${exported.collection.title} (${exported.collection.author})`
+    : exported.collection.title || exported.collection.id || 'Fun with Go Academy';
+
+  const puzzles: FunWithTsumegoPuzzle[] = [];
+  const usedIds = new Set<string>();
+  let skipped = 0;
+
+  for (let i = 0; i < exported.problems.length; i += 1) {
+    const prob = exported.problems[i];
+    if (!prob.moves || prob.moves.length === 0) {
+      skipped += 1;
+      continue;
+    }
+
+    const size = prob.boardSize;
+    const seenSetup = new Set<string>();
+    const blackStones: [number, number][] = [];
+    const whiteStones: [number, number][] = [];
+    const basePos = createPosition(size, 0);
+
+    for (const s of prob.stones) {
+      if (
+        !Number.isInteger(s.x) ||
+        !Number.isInteger(s.y) ||
+        s.x < 0 ||
+        s.y < 0 ||
+        s.x >= size ||
+        s.y >= size
+      ) {
+        continue;
+      }
+      const k = `${s.x},${s.y}`;
+      if (seenSetup.has(k)) continue;
+      seenSetup.add(k);
+      basePos.board[s.y][s.x] = s.color;
+      if (s.color === 'B') blackStones.push([s.x, s.y]);
+      else whiteStones.push([s.x, s.y]);
+    }
+    const startPos = { ...basePos, toPlay: prob.toPlay };
+
+    const moves = sanitizeMovesForFunWithTsumego(
+      prob.moves,
+      startPos,
+      prob.toPlay,
+      'right',
+      0
+    );
+    if (moves.length === 0 || !hasWinningMoveNode(moves)) {
+      skipped += 1;
+      continue;
+    }
+
+    let id = prob.id?.trim() || `${exported.collection.id}-${String(i + 1).padStart(3, '0')}`;
+    if (usedIds.has(id)) {
+      let n = 2;
+      while (usedIds.has(`${id}-${n}`)) n += 1;
+      id = `${id}-${n}`;
+    }
+    usedIds.add(id);
+
+    const { difficulty, aiRank } = mapPuzzleLevelToTsumegoRank(prob.levels?.[0]);
+    const cleanTitle = prob.title?.trim() || `${exported.collection.title} #${i + 1}`;
+    const cleanComment =
+      prob.objective?.trim() ||
+      (prob.toPlay === 'B' ? 'Black to play.' : 'White to play.');
+
+    puzzles.push({
+      id,
+      difficulty,
+      title: cleanTitle,
+      source: sourceLabel,
+      boardSize: size,
+      playerToMove: prob.toPlay,
+      comment: cleanComment,
+      blackStones,
+      whiteStones,
+      moves,
+      aiRank,
+      unlistedMoves: 'wrong',
+    });
+  }
+
+  return { puzzles, skipped };
+}
+
+/**
+ * Exports all solved problems directly as Fun with Tsumego's native canonical JSON array (`Puzzle[]`).
+ * Ready to drag-and-drop into Fun with Tsumego's Pack Importer with exact difficulty + aiRank + refutation trees.
+ */
+export function buildFunWithTsumegoExport(params: {
+  meta: CollectionMetaInput;
+  items: readonly CollectionBuildItemInput[];
+  locale?: 'zh' | 'en' | 'de';
+}): { puzzles: FunWithTsumegoPuzzle[]; skipped: number } {
+  const exported = buildCollectionExport({
+    meta: params.meta,
+    items: params.items,
+    onlySolved: true,
+    locale: params.locale,
+  });
+  return convertCollectionExportToFunWithTsumego(exported);
+}
+
+/**
+ * Parses either a `fun-with-tsumego-collection` progress JSON OR a native Fun with Tsumego
+ * canonical JSON puzzle array (`[...]`) so admins can resume or re-edit any exported collection.
  */
 export function parseCollectionExportJson(rawText: string): {
   meta: CollectionMetaInput;
   problems: TsumegoCollectionProblemEntry[];
 } {
   const parsed: unknown = JSON.parse(rawText.replace(/^\uFEFF/, ''));
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Invalid collection JSON: expected a root object.');
+
+  // Support re-importing native Fun with Tsumego canonical JSON array `[...]`!
+  if (Array.isArray(parsed)) {
+    const first = parsed[0] as Record<string, unknown> | undefined;
+    const sourceTitle =
+      typeof first?.source === 'string' && first.source.trim()
+        ? first.source.trim()
+        : 'Imported Tsumego Pack';
+    const meta: CollectionMetaInput = {
+      id: slugifyCollectionId(sourceTitle),
+      title: sourceTitle,
+      author: '',
+      description: '',
+      licenseScope: 'external_non_original',
+    };
+    const problems: TsumegoCollectionProblemEntry[] = [];
+    for (const rawEntry of parsed) {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        continue;
+      }
+      const p = rawEntry as Record<string, unknown>;
+      const boardSize: BoardSize =
+        p.boardSize === 9 || p.boardSize === 13 || p.boardSize === 19
+          ? p.boardSize
+          : 19;
+      const toPlay: StoneColor = p.playerToMove === 'W' ? 'W' : 'B';
+      const stones: Array<{ x: number; y: number; color: StoneColor }> = [];
+      if (Array.isArray(p.blackStones)) {
+        for (const pt of p.blackStones) {
+          if (
+            Array.isArray(pt) &&
+            pt.length === 2 &&
+            typeof pt[0] === 'number' &&
+            typeof pt[1] === 'number'
+          ) {
+            stones.push({ x: pt[0], y: pt[1], color: 'B' });
+          }
+        }
+      }
+      if (Array.isArray(p.whiteStones)) {
+        for (const pt of p.whiteStones) {
+          if (
+            Array.isArray(pt) &&
+            pt.length === 2 &&
+            typeof pt[0] === 'number' &&
+            typeof pt[1] === 'number'
+          ) {
+            stones.push({ x: pt[0], y: pt[1], color: 'W' });
+          }
+        }
+      }
+      const moves = Array.isArray(p.moves)
+        ? (p.moves as VariationMoveNode[])
+        : [];
+      const lvl = mapTsumegoRankToPuzzleLevel(p.aiRank, p.difficulty);
+      problems.push({
+        index: problems.length + 1,
+        id:
+          typeof p.id === 'string' && p.id.trim()
+            ? p.id.trim()
+            : `${meta.id}-${problems.length + 1}`,
+        fileName: `${String(problems.length + 1).padStart(3, '0')}.sgf`,
+        title:
+          typeof p.title === 'string' && p.title.trim()
+            ? p.title.trim()
+            : `${meta.title} #${problems.length + 1}`,
+        boardSize,
+        toPlay,
+        objective: typeof p.comment === 'string' ? p.comment : '',
+        stones,
+        levels: [lvl],
+        stage: '中盘',
+        topics: ['死活'],
+        status: moves.length > 0 ? 'solved' : 'pending',
+        moves,
+      });
+    }
+    return { meta, problems };
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Invalid collection JSON: expected a root object or puzzle array.');
   }
   const obj = parsed as Record<string, unknown>;
   if (obj.format !== 'fun-with-tsumego-collection' || !Array.isArray(obj.problems)) {
     throw new Error(
-      'Unsupported JSON format: expected a Fun with Tsumego collection export.'
+      'Unsupported JSON format: expected a Fun with Tsumego puzzle array or Academy progress JSON.'
     );
   }
   const col = (obj.collection as Record<string, unknown> | undefined) ?? {};
