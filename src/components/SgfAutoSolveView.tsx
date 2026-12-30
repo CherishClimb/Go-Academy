@@ -33,6 +33,7 @@ import {
   type AutoSolvedCandidate,
   type CollectionLicenseScope,
   type EstimatedDifficultyResult,
+  type OriginalSgfBranch,
   type ParsedSgfSolveItem,
 } from '../lib/sgfAutoSolve';
 import { playStoneClick } from '../lib/stoneSound';
@@ -70,6 +71,20 @@ interface AutoSolveQueueItem {
 }
 
 const CHECKPOINT_STORAGE_KEY = 'fwga_autosolve_checkpoint_v1';
+
+async function readSgfFileWithEncoding(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const utf8 = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+  const declaresGbk = /CA\[\s*(?:GB2312|GBK|GB18030)\s*\]/i.test(utf8);
+  if (declaresGbk || utf8.includes('\uFFFD')) {
+    try {
+      return new TextDecoder('gb18030').decode(buf);
+    } catch {
+      return utf8;
+    }
+  }
+  return utf8;
+}
 
 function downloadTextFile(text: string, fileName: string, mime: string) {
   const blob = new Blob([text], { type: mime });
@@ -579,7 +594,7 @@ export function SgfAutoSolveView() {
         (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
         file.name;
       try {
-        const text = await file.text();
+        const text = await readSgfFileWithEncoding(file);
         const collectionResult = parseSgfCollectionText(relName, text);
         if (!effectiveTitle && collectionResult.collectionTitle) {
           effectiveTitle = collectionResult.collectionTitle;
@@ -668,8 +683,11 @@ export function SgfAutoSolveView() {
             stones: p.stones,
             toPlay: p.toPlay,
             comment: p.objective,
-            hasExistingBranches: false,
-            existingMoveCount: 0,
+            hasExistingBranches: Boolean(p.originalBranches?.length),
+            existingMoveCount: p.originalBranches?.[0]?.moves.length ?? 0,
+            ...(p.originalBranches?.length
+              ? { originalBranches: p.originalBranches }
+              : {}),
             rawSgf: '',
           },
           title: p.title,
@@ -1282,6 +1300,49 @@ export function SgfAutoSolveView() {
       locale === 'zh'
         ? `✓ 已人工录入${outcome === 'right' ? '正解' : '错解'}「${pv.join(' → ')}」并自动保存。`
         : `✓ Saved manual ${outcome} variation ${pv.join(' → ')} (auto-saved).`
+    );
+  }
+
+  function handleAdoptOriginalBranch(
+    branch: OriginalSgfBranch,
+    outcome: 'right' | 'wrong'
+  ) {
+    if (!activeItem || branch.moves.length === 0) return;
+    const first = branch.moves[0];
+    const adopted: AutoSolvedCandidate = {
+      id: `orig-${Date.now().toString(36)}-${branch.firstGtp}`,
+      gtp: branch.firstGtp,
+      x: first.x,
+      y: first.y,
+      winrate: outcome === 'right' ? 99.0 : 5.0,
+      scoreLead: outcome === 'right' ? 12.0 : -12.0,
+      winrateDrop: outcome === 'right' ? 0 : 94.0,
+      scoreDrop: outcome === 'right' ? 0 : 24.0,
+      outcome,
+      annotation: outcome === 'right' ? 'best' : 'bad',
+      pv: [...branch.pv],
+      moves: branch.moves.map((m) => ({ ...m })),
+    };
+
+    updateItem(activeItem.parsed.id, (cur) => {
+      const filtered = cur.candidates.filter(
+        (c) => !(c.x === first.x && c.y === first.y)
+      );
+      const next =
+        outcome === 'right' ? [adopted, ...filtered] : [...filtered, adopted];
+      return {
+        ...cur,
+        status: 'solved',
+        errorMsg: null,
+        candidates: next,
+      };
+    });
+    setActiveOrigBranchIdx(null);
+    setActiveCandIdx(outcome === 'right' ? 0 : null);
+    setFeedback(
+      locale === 'zh'
+        ? `✓ 已采用原谱分支「${branch.firstGtp}」为${outcome === 'right' ? '第 1 正解' : '错解'}并自动保存。`
+        : `✓ Adopted original branch ${branch.firstGtp} as ${outcome} (auto-saved).`
     );
   }
 
@@ -3330,28 +3391,62 @@ export function SgfAutoSolveView() {
                                       : 'border-indigo-100 bg-white/80 hover:bg-white'
                                   }`}
                                 >
-                                  <div className="flex items-center gap-1.5 text-[11px]">
-                                    <span
-                                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                        ob.hintOutcome === 'wrong'
-                                          ? 'bg-rose-100 text-rose-800'
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                                      <span
+                                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                          ob.hintOutcome === 'wrong'
+                                            ? 'bg-rose-100 text-rose-800'
+                                            : ob.hintOutcome === 'right'
+                                              ? 'bg-emerald-100 text-emerald-800'
+                                              : 'bg-stone-100 text-stone-700'
+                                        }`}
+                                      >
+                                        {ob.hintOutcome === 'wrong'
+                                          ? '原·错'
                                           : ob.hintOutcome === 'right'
-                                            ? 'bg-emerald-100 text-emerald-800'
-                                            : 'bg-stone-100 text-stone-700'
-                                      }`}
-                                    >
-                                      {ob.hintOutcome === 'wrong'
-                                        ? '原·错'
-                                        : ob.hintOutcome === 'right'
-                                          ? '原·正'
-                                          : ob.label}
-                                    </span>
-                                    <span className="font-mono font-bold text-stone-900">
-                                      {ob.firstGtp}
-                                    </span>
-                                    <span className="truncate font-mono text-[10px] text-stone-500">
-                                      {ob.pv.join(' → ')}
-                                    </span>
+                                            ? '原·正'
+                                            : ob.label}
+                                      </span>
+                                      <span className="shrink-0 font-mono font-bold text-stone-900">
+                                        {ob.firstGtp}
+                                      </span>
+                                      <span className="truncate font-mono text-[10px] text-stone-500">
+                                        {ob.pv.join(' → ')}
+                                      </span>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleAdoptOriginalBranch(ob, 'right');
+                                        }}
+                                        title={
+                                          locale === 'zh'
+                                            ? '直接采用该原谱分支作为第 1 正解'
+                                            : 'Adopt as #1 right move'
+                                        }
+                                        className="cursor-pointer rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-700"
+                                      >
+                                        {locale === 'zh' ? '采用正解' : 'Use ✓'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleAdoptOriginalBranch(ob, 'wrong');
+                                        }}
+                                        title={
+                                          locale === 'zh'
+                                            ? '直接采用该原谱分支作为错解反击图'
+                                            : 'Adopt as wrong refutation'
+                                        }
+                                        className="cursor-pointer rounded border border-rose-300 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-800 hover:bg-rose-100"
+                                      >
+                                        {locale === 'zh' ? '采用错解' : 'Use ✕'}
+                                      </button>
+                                    </div>
                                   </div>
                                   {ob.comment && (
                                     <p className="mt-0.5 line-clamp-2 text-[10px] text-stone-600">

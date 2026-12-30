@@ -575,3 +575,17 @@ test('extractCandidatesFromKataGo ranks by scoreLead when winrate is saturated (
   assert.equal(cands[4].gtp, 'C18');
   assert.equal(cands[4].outcome, 'wrong');
 });
+
+test('parseUnansweredSgfItem extracts original Guanzipu branches even with wrapper comment nodes or child setup node', () => {
+  // Pattern 1: MultiGo Chinese classical SGF with header root -> setup child -> comment/N wrapper nodes before moves
+  const guanzipuMultiGo =
+    '(;GM[1]FF[4]SZ[19]GN[官子谱第1题];AB[qd][pe][qe]AW[pd][pc][qc](;N[正解图]C[正解];B[rc];W[rb];B[qb])(;N[失败图]C[失败];B[oc];W[rc]))';
+  const item = parseUnansweredSgfItem('guanzipu_001.sgf', guanzipuMultiGo);
+  assert.equal(item.stones.length, 6);
+  assert.equal(item.toPlay, 'B');
+  assert.equal(item.originalBranches?.length, 2);
+  assert.equal(item.originalBranches?.[0].firstGtp, 'S17');
+  assert.equal(item.originalBranches?.[0].hintOutcome, 'right');
+  assert.equal(item.originalBranches?.[1].firstGtp, 'P17');
+  assert.equal(item.originalBranches?.[1].hintOutcome, 'wrong');
+});

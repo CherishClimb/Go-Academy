@@ -57,6 +57,8 @@ export interface TsumegoCollectionProblemEntry {
   status: 'pending' | 'solved';
   /** Unified interactive variation tree: contains BOTH right moves (with dual defenses) AND wrong moves (with deep refutations & comments). */
   moves: VariationMoveNode[];
+  /** Preserved in progress exports so teachers can keep comparing original book answers after resume. */
+  originalBranches?: OriginalSgfBranch[];
   /** Only included in progress/resume exports (omitted from lean Fun with Tsumego published JSON to save ~75% space). */
   engine?: {
     mode: 'cpu' | 'gpu';
@@ -509,52 +511,83 @@ function inferOriginalBranchOutcome(
 }
 
 /**
- * Extracts top-level answer branches (up to 12) from an uploaded SGF that already contains moves,
- * so the admin can visually compare original book answers vs KataGo's generated answers.
+ * Extracts original answer branches (up to 16 lines) from an uploaded SGF that already contains moves,
+ * transparently descending through MultiGo/Guanzipu wrapper nodes (`;C[正解图];B[rc]`, `;N[变化1];B[qb]`)
+ * and nested ply-2 variations so the admin can visually compare original book answers vs KataGo.
  */
 function extractOriginalSgfBranches(
-  parsed: ReturnType<typeof parseSgf>
+  parsed: ReturnType<typeof parseSgf>,
+  anchorNodeId?: string
 ): OriginalSgfBranch[] {
   const { tree, metadata } = parsed;
-  const root = tree.nodes[tree.rootNodeId];
-  if (!root || root.children.length === 0) return [];
+  const anchor = tree.nodes[anchorNodeId ?? tree.rootNodeId];
+  if (!anchor || anchor.children.length === 0) return [];
 
   const branches: OriginalSgfBranch[] = [];
-  const childIds = root.children.slice(0, 12);
-  for (let i = 0; i < childIds.length; i += 1) {
-    const startNode = tree.nodes[childIds[i]];
-    if (!startNode?.move || startNode.move.type !== 'play') continue;
+  const MAX_BRANCHES = 16;
 
-    const moves: Array<{ x: number; y: number; color: StoneColor }> = [];
-    const pv: string[] = [];
-    const comments: string[] = [];
-    let lastProps = startNode.sgfProperties;
-    let cursor: typeof startNode | undefined = startNode;
-    let guard = 0;
-    while (cursor && guard < 16) {
-      guard += 1;
-      if (cursor.move && cursor.move.type === 'play') {
-        moves.push({ x: cursor.move.x, y: cursor.move.y, color: cursor.move.color });
-        pv.push(pointToGtp(cursor.move.x, cursor.move.y, metadata.boardSize));
-      }
-      if (cursor.comment?.trim()) comments.push(cursor.comment.trim());
-      if (cursor.sgfProperties) lastProps = cursor.sgfProperties;
-      cursor =
-        cursor.children.length > 0 ? tree.nodes[cursor.children[0]] : undefined;
+  function collect(
+    nodeId: string,
+    moves: Array<{ x: number; y: number; color: StoneColor }>,
+    pv: string[],
+    comments: string[],
+    lastProps: Record<string, string[]> | undefined,
+    depth: number
+  ) {
+    if (branches.length >= MAX_BRANCHES) return;
+    const node = tree.nodes[nodeId];
+    if (!node) return;
+
+    const nextMoves = [...moves];
+    const nextPv = [...pv];
+    const nextComments = [...comments];
+    const nextProps = node.sgfProperties ?? lastProps;
+
+    const nodeName = node.sgfProperties?.N?.[0]?.trim();
+    if (nodeName) nextComments.push(nodeName);
+    if (node.comment?.trim()) nextComments.push(node.comment.trim());
+
+    if (node.move && node.move.type === 'play') {
+      nextMoves.push({ x: node.move.x, y: node.move.y, color: node.move.color });
+      nextPv.push(pointToGtp(node.move.x, node.move.y, metadata.boardSize));
     }
 
-    if (moves.length === 0) continue;
-    const joinedComment = comments.join(' · ').slice(0, 160);
-    branches.push({
-      label: `#${i + 1}`,
-      firstGtp: pv[0],
-      firstX: moves[0].x,
-      firstY: moves[0].y,
-      moves,
-      pv,
-      comment: joinedComment,
-      hintOutcome: inferOriginalBranchOutcome(joinedComment, lastProps, i === 0),
-    });
+    if (node.children.length === 0 || depth >= 20) {
+      if (nextMoves.length > 0) {
+        const joinedComment = Array.from(new Set(nextComments))
+          .join(' · ')
+          .slice(0, 180);
+        const idx = branches.length;
+        branches.push({
+          label: nodeName && nodeName.length <= 16 ? nodeName : `#${idx + 1}`,
+          firstGtp: nextPv[0],
+          firstX: nextMoves[0].x,
+          firstY: nextMoves[0].y,
+          moves: nextMoves,
+          pv: nextPv,
+          comment: joinedComment,
+          hintOutcome: inferOriginalBranchOutcome(
+            joinedComment,
+            nextProps,
+            idx === 0
+          ),
+        });
+      }
+      return;
+    }
+
+    // Explore all branches before move 1, and up to 3 sub-variations after move 1
+    const maxFanout = nextMoves.length === 0 ? 12 : 3;
+    const kids = node.children.slice(0, maxFanout);
+    for (const kidId of kids) {
+      collect(kidId, nextMoves, nextPv, nextComments, nextProps, depth + 1);
+      if (branches.length >= MAX_BRANCHES) break;
+    }
+  }
+
+  for (const childId of anchor.children.slice(0, 12)) {
+    collect(childId, [], [], [], undefined, 0);
+    if (branches.length >= MAX_BRANCHES) break;
   }
   return branches;
 }
@@ -624,21 +657,35 @@ export function parseUnansweredSgfItem(
   const parsed = parseSgf(cleaned);
   const { tree, metadata } = parsed;
   const root = tree.nodes[tree.rootNodeId];
-  const rootPos = getNodePosition(tree, root.id, {
+  let anchor = root;
+  let anchorPos = getNodePosition(tree, anchor.id, {
     allowResumeAfterPasses: true,
   });
-  let stones = extractStonesFromPosition(rootPos);
-  let toPlay: StoneColor = root.toPlay ?? rootPos.toPlay ?? 'B';
+  let stones = extractStonesFromPosition(anchorPos);
+
+  // Support classical Chinese SGFs (e.g. MultiGo 官子谱) where root is header-only
+  // and child node(s) hold AB/AW setup stones before the solution branches begin!
+  while (stones.length === 0 && anchor.children.length === 1) {
+    const next = tree.nodes[anchor.children[0]];
+    if (!next || next.move) break;
+    anchor = next;
+    anchorPos = getNodePosition(tree, anchor.id, {
+      allowResumeAfterPasses: true,
+    });
+    stones = extractStonesFromPosition(anchorPos);
+  }
+
+  let toPlay: StoneColor = anchor.toPlay ?? root.toPlay ?? anchorPos.toPlay ?? 'B';
 
   const allNodes = Object.values(tree.nodes);
   const moveNodes = allNodes.filter((n) => n.id !== root.id && Boolean(n.move));
   const hasBranches = allNodes.some((n) => n.children.length > 1);
   let originalBranches: OriginalSgfBranch[] | undefined;
 
-  // If root has NO setup stones (AB/AW) and SGF is a single linear sequence,
+  // If still NO setup stones (AB/AW) and SGF is a single linear sequence,
   // replay to the end so teachers can solve from that final board position.
   if (stones.length === 0 && moveNodes.length > 0 && !hasBranches) {
-    let cursor = root;
+    let cursor = anchor;
     while (cursor.children.length === 1) {
       const next = tree.nodes[cursor.children[0]];
       if (!next) break;
@@ -650,15 +697,19 @@ export function parseUnansweredSgfItem(
     stones = extractStonesFromPosition(endPos);
     toPlay = endPos.toPlay;
   } else {
-    if (!root.toPlay && root.children.length > 0) {
-      const firstChild = tree.nodes[root.children[0]];
+    if (stones.length > 0 && moveNodes.length > 0) {
+      const extracted = extractOriginalSgfBranches(parsed, anchor.id);
+      if (extracted.length > 0) {
+        originalBranches = extracted;
+        if (!anchor.toPlay && !root.toPlay && extracted[0].moves[0]?.color) {
+          toPlay = extracted[0].moves[0].color;
+        }
+      }
+    } else if (!anchor.toPlay && !root.toPlay && anchor.children.length > 0) {
+      const firstChild = tree.nodes[anchor.children[0]];
       if (firstChild?.move?.color) {
         toPlay = firstChild.move.color;
       }
-    }
-    if (stones.length > 0 && moveNodes.length > 0) {
-      const extracted = extractOriginalSgfBranches(parsed);
-      if (extracted.length > 0) originalBranches = extracted;
     }
   }
 
@@ -1294,6 +1345,9 @@ export function buildCollectionExport(params: {
       topics: it.topics.length > 0 ? [...it.topics] : ['死活'],
       status: isSolved ? 'solved' : 'pending',
       moves,
+      ...(!onlySolved && it.parsed.originalBranches?.length
+        ? { originalBranches: it.parsed.originalBranches }
+        : {}),
       ...(!onlySolved && it.kataResult
         ? {
             engine: {
@@ -1753,6 +1807,9 @@ export function parseCollectionExportJson(rawText: string): {
           ? 'solved'
           : 'pending',
       moves: Array.isArray(p.moves) ? (p.moves as VariationMoveNode[]) : [],
+      ...(Array.isArray(p.originalBranches) && p.originalBranches.length > 0
+        ? { originalBranches: p.originalBranches as OriginalSgfBranch[] }
+        : {}),
       ...(p.engine && typeof p.engine === 'object'
         ? { engine: p.engine as TsumegoCollectionProblemEntry['engine'] }
         : {}),
