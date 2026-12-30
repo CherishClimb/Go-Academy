@@ -1001,7 +1001,7 @@ export function estimateKataGoDifficulty(params: {
 export function buildDraftFromSolvedCandidates(params: {
   item: ParsedSgfSolveItem;
   candidates: readonly AutoSolvedCandidate[];
-  kataResult: LivePositionCheckResult;
+  kataResult?: LivePositionCheckResult | null;
   title?: string;
   objective?: string;
   levels: readonly PuzzleLevel[];
@@ -1106,7 +1106,9 @@ export function buildDraftFromSolvedCandidates(params: {
 
   const top = candidates[0];
   const aiSummary = top
-    ? `正解 ${top.gtp}（${kataResult.engine.toUpperCase()} ${kataResult.visits}v，先手胜率 ${top.winrate.toFixed(1)}%，目数 ${top.scoreLead >= 0 ? '+' : ''}${top.scoreLead.toFixed(1)}）`
+    ? kataResult
+      ? `正解 ${top.gtp}（${kataResult.engine.toUpperCase()} ${kataResult.visits}v，先手胜率 ${top.winrate.toFixed(1)}%，目数 ${top.scoreLead >= 0 ? '+' : ''}${top.scoreLead.toFixed(1)}）`
+      : `正解 ${top.gtp}（先手胜率 ${top.winrate.toFixed(1)}%，目数 ${top.scoreLead >= 0 ? '+' : ''}${top.scoreLead.toFixed(1)}）`
     : undefined;
 
   return {
@@ -1124,7 +1126,7 @@ export function buildDraftFromSolvedCandidates(params: {
     explanation: aiSummary,
     focusBox,
     scoreLead: top?.scoreLead,
-    ownershipMap: kataResult.ownershipMap ?? undefined,
+    ownershipMap: kataResult?.ownershipMap ?? undefined,
     level: activeLevels[0],
     levels: activeLevels,
     stage,

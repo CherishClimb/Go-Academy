@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent } from 'react';
 import {
   AuthorGoBoard,
   computeCropBounds,
   type BoardBranchMarker,
   type BoardMoveNumber,
 } from './AuthorGoBoard';
+import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
 import {
@@ -14,6 +15,7 @@ import {
 } from '../lib/puzzleTags';
 import {
   buildCollectionExport,
+  buildDraftFromSolvedCandidates,
   buildFunWithTsumegoExport,
   buildSolvedCollectionSgf,
   compareOriginalWithKataGo,
@@ -32,6 +34,7 @@ import {
   type ParsedSgfSolveItem,
 } from '../lib/sgfAutoSolve';
 import { playStoneClick } from '../lib/stoneSound';
+import { saveBatchToPool } from '../services/poolService';
 import {
   checkPositionWhatIf,
   isCpuWhatIfConfigured,
@@ -85,11 +88,14 @@ function downloadJsonFile(data: unknown, fileName: string, compact = false) {
 }
 
 export function SgfAutoSolveView() {
+  const { firebaseUser } = useAuth();
   const { locale, t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const jsonResumeInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const lastCheckedIdxRef = useRef<number | null>(null);
 
   const cpuReady = isCpuWhatIfConfigured();
   const gpuReady = isGpuWhatIfConfigured();
@@ -109,7 +115,6 @@ export function SgfAutoSolveView() {
   const [wrongRefutationCount, setWrongRefutationCount] = useState<2 | 3 | 4>(3);
   const [autoEstimateLevel, setAutoEstimateLevel] = useState(false);
   const [volumeLevelMap, setVolumeLevelMap] = useState<Record<string, PuzzleLevel>>({});
-  const [showRangeMapper, setShowRangeMapper] = useState(false);
   const [rangeStart, setRangeStart] = useState(1);
   const [rangeEnd, setRangeEnd] = useState(100);
   const [rangeLevel, setRangeLevel] = useState<PuzzleLevel>('15k-9k');
@@ -118,6 +123,17 @@ export function SgfAutoSolveView() {
   const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
   const [autoSavedAt, setAutoSavedAt] = useState<number | null>(null);
+
+  // Clean collapsible drawers & unified dropdown menus
+  const [openMenu, setOpenMenu] = useState<'none' | 'import' | 'export'>('none');
+  const [showSettingsDrawer, setShowSettingsDrawer] = useState(false);
+  const [showBookMeta, setShowBookMeta] = useState(false);
+  const [showBatchLevelDrawer, setShowBatchLevelDrawer] = useState(false);
+  const [detailTab, setDetailTab] = useState<'answers' | 'meta'>('answers');
+  const [importingToPool, setImportingToPool] = useState(false);
+
+  // Multi-select state for batch solving (supports re-running already solved items!)
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
 
   // Collection-level metadata (non-original books stay grouped as a collection!)
   const [collectionTitle, setCollectionTitle] = useState('');
@@ -259,6 +275,32 @@ export function SgfAutoSolveView() {
       abortRef.current?.abort();
     };
   }, []);
+
+  // Close open toolbar dropdowns on outside click
+  useEffect(() => {
+    if (openMenu === 'none') return;
+    function onDocClick(e: globalThis.MouseEvent) {
+      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
+        setOpenMenu('none');
+      }
+    }
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [openMenu]);
+
+  // Keep checkedIds pruned if items are removed or cleared
+  useEffect(() => {
+    const valid = new Set(items.map((it) => it.parsed.id));
+    setCheckedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [items]);
 
   const L = useMemo(() => {
     if (locale === 'de') {
@@ -810,35 +852,38 @@ export function SgfAutoSolveView() {
     }
   }
 
-  async function handleRunBatch(options?: {
-    maxCount?: number;
-    onlyFiltered?: boolean;
-  }) {
-    const sourceList = options?.onlyFiltered
-      ? filteredQueueItems.map((x) => x.it)
-      : items;
-    let targets = sourceList.filter(
-      (it) => it.status === 'pending' || it.status === 'error'
-    );
-    if (options?.maxCount && options.maxCount > 0) {
-      targets = targets.slice(0, options.maxCount);
+  async function handleSolveCheckedOrActive() {
+    if (batchRunning || (!cpuReady && !gpuReady)) return;
+
+    const selectedTargets =
+      checkedIds.size > 0
+        ? items.filter((it) => checkedIds.has(it.parsed.id))
+        : activeItem
+          ? [activeItem]
+          : [];
+
+    if (selectedTargets.length === 0) return;
+
+    // Single-item solve (fast path without full batch progress chrome when only 1 item)
+    if (selectedTargets.length === 1 && checkedIds.size === 0) {
+      await solveSingleItem(selectedTargets[0]);
+      return;
     }
-    if (targets.length === 0 || batchRunning) return;
 
     const controller = new AbortController();
     abortRef.current = controller;
     setBatchRunning(true);
-    setBatchProgress({ done: 0, total: targets.length });
+    setBatchProgress({ done: 0, total: selectedTargets.length });
     setFeedback(null);
 
     let okCount = 0;
-    for (let i = 0; i < targets.length; i += 1) {
+    for (let i = 0; i < selectedTargets.length; i += 1) {
       if (controller.signal.aborted) break;
-      const target = targets[i];
+      const target = selectedTargets[i];
       setSelectedId(target.parsed.id);
       const ok = await solveSingleItem(target, controller.signal);
       if (ok) okCount += 1;
-      setBatchProgress({ done: i + 1, total: targets.length });
+      setBatchProgress({ done: i + 1, total: selectedTargets.length });
     }
 
     setBatchRunning(false);
@@ -846,13 +891,128 @@ export function SgfAutoSolveView() {
     abortRef.current = null;
     setFeedback(
       locale === 'zh'
-        ? `批量标注完成：本次成功 ${okCount} / ${targets.length} 题。现在可以点击「导出已标注题集 JSON」直接用于 Fun with Tsumego App！`
-        : `Batch complete: solved ${okCount} / ${targets.length} problems. Ready to export JSON.`
+        ? `批量解答完成：成功 ${okCount} / ${selectedTargets.length} 题。可点击右上角「导出」生成 Fun with Tsumego JSON 或 SGF。`
+        : `Batch complete: solved ${okCount} / ${selectedTargets.length} problems.`
     );
   }
 
   function handleStopBatch() {
     abortRef.current?.abort();
+  }
+
+  function handleToggleCheck(
+    itemId: string,
+    filteredIdx: number,
+    e: MouseEvent<HTMLInputElement>
+  ) {
+    e.stopPropagation();
+    const isRange = e.shiftKey && lastCheckedIdxRef.current !== null;
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (isRange && lastCheckedIdxRef.current !== null) {
+        const start = Math.min(lastCheckedIdxRef.current, filteredIdx);
+        const end = Math.max(lastCheckedIdxRef.current, filteredIdx);
+        const shouldCheck = !prev.has(itemId);
+        for (let i = start; i <= end; i += 1) {
+          const targetId = filteredQueueItems[i]?.it.parsed.id;
+          if (!targetId) continue;
+          if (shouldCheck) next.add(targetId);
+          else next.delete(targetId);
+        }
+      } else {
+        if (next.has(itemId)) next.delete(itemId);
+        else next.add(itemId);
+      }
+      return next;
+    });
+    lastCheckedIdxRef.current = filteredIdx;
+  }
+
+  function handleSelectAllFiltered() {
+    const visibleIds = filteredQueueItems.map(({ it }) => it.parsed.id);
+    if (visibleIds.length === 0) return;
+    const allChecked = visibleIds.every((id) => checkedIds.has(id));
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of visibleIds) {
+        if (allChecked) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }
+
+  function handleSelectPendingFiltered() {
+    const pendingVisible = filteredQueueItems
+      .filter(({ it }) => it.status === 'pending' || it.status === 'error')
+      .map(({ it }) => it.parsed.id);
+    setCheckedIds(new Set(pendingVisible));
+  }
+
+  function handleSelectFirstN(n: number) {
+    const slice = filteredQueueItems.slice(0, n).map(({ it }) => it.parsed.id);
+    setCheckedIds(new Set(slice));
+  }
+
+  function handleClearSelection() {
+    setCheckedIds(new Set());
+    lastCheckedIdxRef.current = null;
+  }
+
+  async function handleImportToPool() {
+    if (!firebaseUser?.uid || importingToPool) return;
+    const poolCandidates =
+      checkedIds.size > 0
+        ? items.filter(
+            (it) => checkedIds.has(it.parsed.id) && it.candidates.length > 0
+          )
+        : activeItem && activeItem.candidates.length > 0
+          ? [activeItem]
+          : [];
+
+    if (poolCandidates.length === 0) {
+      setFeedback(
+        locale === 'zh'
+          ? '请先选中（或打开）已解答的题目再导入学院题库池。'
+          : 'Select or open at least one solved problem before importing to the Academy pool.'
+      );
+      return;
+    }
+
+    const confirmMsg =
+      locale === 'zh'
+        ? `确定将 ${poolCandidates.length} 道已标注题目导入「学院题库池」供课堂/作业使用吗？（古典外部书目通常建议导出为 Fun with Tsumego JSON 而非散入学院题库池）`
+        : `Import ${poolCandidates.length} solved problem(s) into the Academy Problem Pool?`;
+    if (!window.confirm(confirmMsg)) return;
+
+    setImportingToPool(true);
+    try {
+      const drafts = poolCandidates.map((it) =>
+        buildDraftFromSolvedCandidates({
+          item: it.parsed,
+          candidates: it.candidates,
+          kataResult: it.kataResult,
+          title: it.title,
+          objective: it.objective,
+          levels: it.levels,
+          stage: it.stage,
+          topics: it.topics,
+          locale,
+        })
+      );
+      const saved = await saveBatchToPool(drafts, firebaseUser.uid);
+      setFeedback(
+        locale === 'zh'
+          ? `✅ 已将 ${saved} 道题目导入学院题库池（可在「1. 题库池」查看并加入讲义）。`
+          : `✅ Imported ${saved} problem(s) into the Academy Problem Pool.`
+      );
+    } catch (err: unknown) {
+      setFeedback(
+        err instanceof Error ? err.message : 'Failed to import to Academy pool.'
+      );
+    } finally {
+      setImportingToPool(false);
+    }
   }
 
   function handleExportCollection(onlySolved: boolean) {
@@ -988,12 +1148,15 @@ export function SgfAutoSolveView() {
     setPlayStep(0);
   }
 
-  function handleApplyTagsToAll(onlyFiltered = false) {
+  function handleApplyTagsToScope(scope: 'all' | 'checked' | 'filtered') {
     if (!activeItem) return;
     const { levels, stage, topics } = activeItem;
-    const targetIds = onlyFiltered
-      ? new Set(filteredQueueItems.map(({ it }) => it.parsed.id))
-      : null;
+    const targetIds =
+      scope === 'checked'
+        ? checkedIds
+        : scope === 'filtered'
+          ? new Set(filteredQueueItems.map(({ it }) => it.parsed.id))
+          : null;
     setItems((prev) =>
       prev.map((it) =>
         targetIds && !targetIds.has(it.parsed.id)
@@ -1010,9 +1173,25 @@ export function SgfAutoSolveView() {
     const affected = targetIds ? targetIds.size : items.length;
     setFeedback(
       locale === 'zh'
-        ? `已将当前级别、阶段与知识点标签同步到${onlyFiltered ? '当前筛选的' : '整本题集'} ${affected} 题。`
+        ? `已将当前级别、阶段与知识点标签同步到 ${affected} 题。`
         : `Applied tags to ${affected} problem(s).`
     );
+  }
+
+  function handleApplyLevelToChecked() {
+    if (checkedIds.size === 0) return;
+    setItems((prev) =>
+      prev.map((it) =>
+        checkedIds.has(it.parsed.id) ? { ...it, levels: [rangeLevel] } : it
+      )
+    );
+    setAutoEstimateLevel(false);
+    const msg =
+      locale === 'zh'
+        ? `✓ 已将已选中的 ${checkedIds.size} 题设为「${t.common.puzzleLevels[rangeLevel]}」`
+        : `✓ Set ${checkedIds.size} selected problem(s) to ${t.common.puzzleLevels[rangeLevel]}`;
+    setLevelAppliedNotice(msg);
+    setFeedback(msg);
   }
 
   const detectedVolumes = useMemo(() => {
@@ -1293,629 +1472,648 @@ export function SgfAutoSolveView() {
       });
   }, [items, queueSearch, queueStatusFilter]);
 
+  const allFilteredChecked =
+    filteredQueueItems.length > 0 &&
+    filteredQueueItems.every(({ it }) => checkedIds.has(it.parsed.id));
+
+  const checkedSolvedCount = useMemo(() => {
+    if (checkedIds.size === 0) return activeItem?.candidates.length ? 1 : 0;
+    return items.filter(
+      (it) => checkedIds.has(it.parsed.id) && it.candidates.length > 0
+    ).length;
+  }, [checkedIds, items, activeItem]);
+
+  const settingsSummary = useMemo(() => {
+    const parts: string[] = [];
+    parts.push(engineMode === 'gpu' ? `GPU ${gpuVisits}v` : 'CPU 60v');
+    if (lockLocal) {
+      parts.push(`±${localPadding}`);
+      if (useTsumegoFrame) {
+        const w =
+          wallColor === 'auto'
+            ? locale === 'zh'
+              ? '封墙'
+              : 'Frame'
+            : wallColor === 'B'
+              ? locale === 'zh'
+                ? '黑墙'
+                : 'B-Wall'
+              : locale === 'zh'
+                ? '白墙'
+                : 'W-Wall';
+        parts.push(w);
+      }
+    } else {
+      parts.push(locale === 'zh' ? '全盘' : 'Full');
+    }
+    if (expandTree) {
+      parts.push(locale === 'zh' ? `深度树(${wrongRefutationCount}错)` : `Tree(${wrongRefutationCount}W)`);
+    }
+    return parts.join(' · ');
+  }, [
+    engineMode,
+    gpuVisits,
+    lockLocal,
+    localPadding,
+    useTsumegoFrame,
+    wallColor,
+    expandTree,
+    wrongRefutationCount,
+    locale,
+  ]);
+
+  const primarySolveLabel = batchRunning
+    ? `⏹ ${L.stopBtn}${batchProgress ? ` (${batchProgress.done}/${batchProgress.total})` : ''}`
+    : checkedIds.size > 0
+      ? locale === 'zh'
+        ? `⚡ 一键解答选中 (${checkedIds.size})`
+        : `⚡ Solve Selected (${checkedIds.size})`
+      : activeItem?.status === 'solving'
+        ? L.solvingBtn
+        : locale === 'zh'
+          ? '⚡ 一键解答当前题'
+          : '⚡ Solve Current';
+
   return (
-    <div className="space-y-4">
-      {/* Collection Metadata & Controls */}
-      <section className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="max-w-2xl space-y-1">
-            <span className="inline-block rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
-              {L.adminBadge}
-            </span>
-            <h2 className="text-base font-bold text-stone-900">{L.heading}</h2>
-            <p className="text-xs leading-relaxed text-stone-600">
-              {L.subtitle}
-            </p>
-          </div>
+    <div className="space-y-3">
+      {/* Hidden File Inputs */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+        onChange={(e) => void handleFilesChange(e)}
+        className="hidden"
+      />
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".sgf,.txt"
+        multiple
+        onChange={(e) => void handleFilesChange(e)}
+        className="hidden"
+      />
+      <input
+        ref={jsonResumeInputRef}
+        type="file"
+        accept=".json,application/json"
+        onChange={(e) => void handleResumeJsonChange(e)}
+        className="hidden"
+      />
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Folder upload (non-standard webkitdirectory passed safely via spread) */}
-            <input
-              ref={folderInputRef}
-              type="file"
-              multiple
-              {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-              onChange={(e) => void handleFilesChange(e)}
-              className="hidden"
-            />
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".sgf,.txt"
-              multiple
-              onChange={(e) => void handleFilesChange(e)}
-              className="hidden"
-            />
-            <input
-              ref={jsonResumeInputRef}
-              type="file"
-              accept=".json,application/json"
-              onChange={(e) => void handleResumeJsonChange(e)}
-              className="hidden"
-            />
-
-            <button
-              type="button"
-              disabled={batchRunning}
-              onClick={() => folderInputRef.current?.click()}
-              className="cursor-pointer rounded-lg bg-stone-900 px-3 py-2 text-xs font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
-            >
-              {L.uploadFolderBtn}
-            </button>
-            <button
-              type="button"
-              disabled={batchRunning}
-              onClick={() => fileInputRef.current?.click()}
-              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-            >
-              {L.uploadFilesBtn}
-            </button>
-            <button
-              type="button"
-              disabled={batchRunning}
-              onClick={() => jsonResumeInputRef.current?.click()}
-              className="cursor-pointer rounded-lg border border-sky-300 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-900 hover:bg-sky-100 disabled:opacity-40"
-            >
-              {L.resumeJsonBtn}
-            </button>
-            <button
-              type="button"
-              disabled={batchRunning}
-              onClick={() => setShowPasteBox((v) => !v)}
-              className="cursor-pointer rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 disabled:opacity-40"
-            >
-              {L.pasteBtn}
-            </button>
-          </div>
-        </div>
-
-        {/* Collection Info Row */}
-        <div className="mt-4 grid gap-2.5 rounded-xl border border-stone-200 bg-stone-50 p-3 sm:grid-cols-2 lg:grid-cols-4">
-          <label className="block space-y-1">
-            <span className="text-[11px] font-bold text-stone-600">
-              {L.colTitleLabel}
-            </span>
-            <input
-              type="text"
-              value={collectionTitle}
-              onChange={(e) => {
-                const v = e.target.value;
-                setCollectionTitle(v);
-                if (!collectionId || collectionId === slugifyCollectionId(collectionTitle)) {
-                  setCollectionId(slugifyCollectionId(v));
-                }
-              }}
-              placeholder="官子谱 / 玄玄棋经"
-              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-900"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-[11px] font-bold text-stone-600">
-              {L.colIdLabel}
-            </span>
-            <input
-              type="text"
-              value={collectionId}
-              onChange={(e) => setCollectionId(e.target.value)}
-              placeholder="guanzipu"
-              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 font-mono text-xs text-stone-900"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-[11px] font-bold text-stone-600">
-              {L.colAuthorLabel}
-            </span>
-            <input
-              type="text"
-              value={collectionAuthor}
-              onChange={(e) => setCollectionAuthor(e.target.value)}
-              placeholder="过百龄（清）"
-              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-900"
-            />
-          </label>
-          <label className="block space-y-1">
-            <span className="text-[11px] font-bold text-stone-600">
-              {L.licenseLabel}
-            </span>
-            <select
-              value={licenseScope}
-              onChange={(e) =>
-                setLicenseScope(e.target.value as CollectionLicenseScope)
-              }
-              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-900"
-            >
-              <option value="public_domain_classical">
-                {L.licenseClassical}
-              </option>
-              <option value="external_non_original">
-                {L.licenseExternal}
-              </option>
-            </select>
-          </label>
-        </div>
-
-        {/* Per-Volume OR Range-Based Batch Level Mapper (ALWAYS available whenever >= 2 problems loaded!) */}
-        {items.length >= 2 && (
-          <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50/60 p-3 space-y-2.5">
-            {detectedVolumes.length >= 2 ? (
-              <>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <p className="text-xs font-bold text-amber-950">
-                      {locale === 'zh'
-                        ? `📚 检测到 ${detectedVolumes.length} 卷题集 · 按卷一键精准定级（推荐，避免 AI 低估段位题）`
-                        : `📚 Detected ${detectedVolumes.length} volumes · Assign levels per volume`}
-                    </p>
-                    <p className="text-[11px] text-amber-900/80">
-                      {locale === 'zh'
-                        ? '已预填渐进级别，你可以自由调整每一卷对应的级别，再点右侧按钮一键写入全部题目。'
-                        : 'Adjust any volume level below and click Apply to tag all problems in one click.'}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={batchRunning}
-                    onClick={handleApplyVolumeLevels}
-                    className="cursor-pointer rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-40"
-                  >
-                    {locale === 'zh'
-                      ? `✓ 一键套用到全部 ${detectedVolumes.length} 卷`
-                      : `✓ Apply to all ${detectedVolumes.length} volumes`}
-                  </button>
-                </div>
-                <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6">
-                  {detectedVolumes.map((vol) => (
-                    <div
-                      key={vol.key}
-                      className="rounded-lg border border-amber-200 bg-white p-2"
-                    >
-                      <div className="flex items-center justify-between text-[11px] font-bold text-stone-800">
-                        <span className="capitalize">{vol.key}</span>
-                        <span className="text-[10px] font-medium text-stone-500">
-                          {vol.count}
-                          {locale === 'zh' ? '题' : ''}
-                        </span>
-                      </div>
-                      <select
-                        value={volumeLevelMap[vol.key] ?? '1d-3d'}
-                        disabled={batchRunning}
-                        onChange={(e) =>
-                          setVolumeLevelMap((prev) => ({
-                            ...prev,
-                            [vol.key]: e.target.value as PuzzleLevel,
-                          }))
-                        }
-                        className="mt-1 w-full rounded border border-stone-300 bg-stone-50 px-1.5 py-1 text-[11px] font-semibold text-stone-900"
-                      >
-                        {PUZZLE_LEVELS.map((lvl) => (
-                          <option key={lvl} value={lvl}>
-                            {t.common.puzzleLevels[lvl]}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  ))}
-                </div>
-              </>
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-bold text-amber-950">
-                  {locale === 'zh'
-                    ? `📚 批量按题号定级（当前共 ${items.length} 题 · 支持按顺序均分 6 档或自定义题号区间）`
-                    : `📚 Batch Level Assignment (${items.length} problems)`}
-                </p>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={batchRunning}
-                    onClick={handleApplyProgressiveSixBands}
-                    className="cursor-pointer rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-40"
-                  >
-                    {locale === 'zh'
-                      ? '✨ 按题序均分 6 档（15k-9k → 4d+）'
-                      : '✨ Auto 6 Progressive Bands'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowRangeMapper((v) => !v)}
-                    className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
-                  >
-                    {showRangeMapper
-                      ? locale === 'zh'
-                        ? '收起区间设置'
-                        : 'Hide Range'
-                      : locale === 'zh'
-                        ? '✏️ 自定义题号区间'
-                        : '✏️ Custom Range'}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {(showRangeMapper || detectedVolumes.length < 2) && (
-              <div className="flex flex-wrap items-center gap-2 border-t border-amber-200/70 pt-2 text-xs">
-                <span className="font-semibold text-amber-950">
-                  {locale === 'zh' ? '按区间设级：第' : 'Range: #'}
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  max={items.length}
-                  value={rangeStart}
-                  onChange={(e) => setRangeStart(Number(e.target.value))}
-                  className="w-16 rounded border border-amber-300 bg-white px-2 py-1 text-center text-xs font-bold text-stone-900"
-                />
-                <span className="text-amber-900">～</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={items.length}
-                  value={rangeEnd}
-                  onChange={(e) => setRangeEnd(Number(e.target.value))}
-                  className="w-16 rounded border border-amber-300 bg-white px-2 py-1 text-center text-xs font-bold text-stone-900"
-                />
-                <span className="text-amber-900">
-                  {locale === 'zh' ? '题 设为' : '→'}
-                </span>
-                <select
-                  value={rangeLevel}
-                  onChange={(e) => setRangeLevel(e.target.value as PuzzleLevel)}
-                  className="rounded border border-amber-300 bg-white px-2 py-1 text-xs font-semibold text-stone-900"
-                >
-                  {PUZZLE_LEVELS.map((lvl) => (
-                    <option key={lvl} value={lvl}>
-                      {t.common.puzzleLevels[lvl]}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={batchRunning}
-                  onClick={handleApplyRangeLevel}
-                  className="cursor-pointer rounded-lg bg-stone-900 px-3 py-1 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40"
-                >
-                  {locale === 'zh' ? '✓ 应用到该区间' : '✓ Apply Range'}
-                </button>
-              </div>
-            )}
-
-            {/* Live Level Distribution Summary (gives instant visual confirmation on click!) */}
-            <div className="flex flex-wrap items-center gap-1.5 border-t border-amber-200/70 pt-2 text-[11px]">
-              <span className="font-bold text-amber-950">
-                {locale === 'zh' ? '当前级别分布：' : 'Current levels:'}
+      {/* Unified Clean Top Action Bar */}
+      <section
+        ref={toolbarRef}
+        className="rounded-2xl border border-stone-200 bg-white px-4 py-3 shadow-xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Left: Clean Collection Identity */}
+          <div className="flex min-w-0 items-center gap-2.5">
+            <h2 className="truncate text-sm font-bold text-stone-900 sm:text-base">
+              {collectionTitle.trim() ||
+                (locale === 'zh' ? '题集标注工作台' : 'Tsumego Auto-Solve Studio')}
+            </h2>
+            {items.length > 0 && (
+              <span className="shrink-0 rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] font-semibold text-stone-700">
+                {solvedCount}/{items.length}
               </span>
-              {levelDistribution.map(({ level, count }) => (
-                <span
-                  key={level}
-                  className="rounded-full border border-amber-300 bg-white px-2 py-0.5 font-semibold text-stone-800"
-                >
-                  {t.common.puzzleLevels[level]}: <strong>{count}</strong>
-                </span>
-              ))}
-              {levelAppliedNotice && (
-                <span className="ml-auto rounded-full bg-emerald-100 px-2.5 py-0.5 font-bold text-emerald-800">
-                  {levelAppliedNotice}
-                </span>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Engine Mode + Batch Run + JSON Export */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-stone-100 pt-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              disabled={!cpuReady || batchRunning}
-              onClick={() => setEngineMode('cpu')}
-              className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-40 ${
-                engineMode === 'cpu'
-                  ? 'border-sky-600 bg-sky-50 text-sky-900'
-                  : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
-              }`}
-            >
-              {L.cpuLabel}
-            </button>
-            <button
-              type="button"
-              disabled={!gpuReady || batchRunning}
-              onClick={() => setEngineMode('gpu')}
-              className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-40 ${
-                engineMode === 'gpu'
-                  ? 'border-amber-600 bg-amber-50 text-amber-900'
-                  : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
-              }`}
-            >
-              {L.gpuLabel}
-            </button>
-            {engineMode === 'gpu' && gpuReady && (
-              <div className="inline-flex rounded-lg border border-amber-200 bg-amber-50/70 p-0.5 text-[11px] font-semibold">
-                <button
-                  type="button"
-                  disabled={batchRunning}
-                  onClick={() => setGpuVisits(220)}
-                  className={`cursor-pointer rounded-md px-2 py-1 ${
-                    gpuVisits === 220
-                      ? 'bg-amber-600 text-white'
-                      : 'text-amber-900 hover:bg-amber-100'
-                  }`}
-                >
-                  220v
-                </button>
-                <button
-                  type="button"
-                  disabled={batchRunning}
-                  onClick={() => setGpuVisits(450)}
-                  className={`cursor-pointer rounded-md px-2 py-1 ${
-                    gpuVisits === 450
-                      ? 'bg-amber-600 text-white'
-                      : 'text-amber-900 hover:bg-amber-100'
-                  }`}
-                >
-                  {locale === 'zh' ? '450v 精算古谱' : '450v Deep'}
-                </button>
-              </div>
             )}
+            {autoSavedAt && (
+              <span
+                className="hidden shrink-0 text-[11px] font-medium text-emerald-700 sm:inline"
+                title={locale === 'zh' ? '已自动暂存在本地浏览器' : 'Auto-saved locally'}
+              >
+                ✓ {locale === 'zh' ? '已暂存' : 'Saved'}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setShowBookMeta((v) => !v);
+                setOpenMenu('none');
+              }}
+              className={`shrink-0 cursor-pointer rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+                showBookMeta
+                  ? 'bg-stone-900 text-white'
+                  : 'text-stone-500 hover:bg-stone-100 hover:text-stone-800'
+              }`}
+            >
+              ✏️ {locale === 'zh' ? '书目' : 'Info'}
+            </button>
+          </div>
 
-            {/* Local Tsumego Search Lock (prevents KataGo from tenuki-ing!) */}
-            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1">
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-bold text-emerald-950">
-                <input
-                  type="checkbox"
-                  checked={lockLocal}
-                  disabled={batchRunning}
-                  onChange={(e) => setLockLocal(e.target.checked)}
-                  className="accent-emerald-700"
-                />
-                <span>
-                  {locale === 'de'
-                    ? '🔒 Lokal sperren (kein Tenuki)'
-                    : locale === 'en'
-                      ? '🔒 Lock Local Box (no tenuki)'
-                      : '🔒 锁定局部区域（防脱先）'}
-                </span>
-              </label>
-              {lockLocal && (
-                <div className="flex items-center gap-1">
-                  {([1, 2, 3] as const).map((pad) => (
-                    <button
-                      key={pad}
-                      type="button"
-                      disabled={batchRunning}
-                      onClick={() => setLocalPadding(pad)}
-                      className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                        localPadding === pad
-                          ? 'bg-emerald-700 text-white'
-                          : 'bg-white text-emerald-900 hover:bg-emerald-100'
-                      }`}
-                    >
-                      ±{pad}
-                    </button>
-                  ))}
+          {/* Right: 4 Clean Controls (Import · Settings · Export · Primary Solve) */}
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 1. Unified Import Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                disabled={batchRunning}
+                onClick={() =>
+                  setOpenMenu((m) => (m === 'import' ? 'none' : 'import'))
+                }
+                className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-800 transition hover:bg-stone-50 disabled:opacity-40"
+              >
+                📥 {locale === 'zh' ? '导入' : 'Import'} ▾
+              </button>
+              {openMenu === 'import' && (
+                <div className="absolute right-0 z-30 mt-1.5 w-56 rounded-xl border border-stone-200 bg-white p-1.5 shadow-lg">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu('none');
+                      folderInputRef.current?.click();
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-stone-800 hover:bg-stone-100"
+                  >
+                    <span>📁</span>
+                    <span>{locale === 'zh' ? '上传整个题集文件夹' : 'Upload SGF Folder'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu('none');
+                      fileInputRef.current?.click();
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-stone-800 hover:bg-stone-100"
+                  >
+                    <span>📄</span>
+                    <span>{locale === 'zh' ? '上传 SGF 文件（多选）' : 'Upload SGF Files'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu('none');
+                      setShowPasteBox((v) => !v);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-stone-800 hover:bg-stone-100"
+                  >
+                    <span>📋</span>
+                    <span>{locale === 'zh' ? '粘贴 SGF 内容' : 'Paste SGF Text'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu('none');
+                      jsonResumeInputRef.current?.click();
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-sky-900 hover:bg-sky-50"
+                  >
+                    <span>🔄</span>
+                    <span>{locale === 'zh' ? '导入 JSON（进度 / 题包）' : 'Import JSON (Progress / Pack)'}</span>
+                  </button>
+                  {items.length > 0 && (
+                    <>
+                      <div className="my-1 border-t border-stone-100" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu('none');
+                          setItems([]);
+                          setSelectedId(null);
+                          setCheckedIds(new Set());
+                          setFeedback(null);
+                          setAutoSavedAt(null);
+                          try {
+                            window.localStorage.removeItem(CHECKPOINT_STORAGE_KEY);
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-red-600 hover:bg-red-50"
+                      >
+                        <span>🗑️</span>
+                        <span>{L.clearBtn}</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
 
-            {/* Tsumego Frame Switch (makes outer enclosing wall alive so KataGo never attacks outer cuts!) */}
-            {lockLocal && (
-              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50/70 px-2.5 py-1">
-                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-bold text-teal-950">
+            {/* 2. Collapsible Solve Settings Drawer Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowSettingsDrawer((v) => !v);
+                setOpenMenu('none');
+              }}
+              className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                showSettingsDrawer
+                  ? 'border-stone-900 bg-stone-900 text-white'
+                  : 'border-stone-300 bg-white text-stone-800 hover:bg-stone-50'
+              }`}
+              title={locale === 'zh' ? '配置算力、外围封墙与变化树' : 'Configure engine, frame & tree'}
+            >
+              <span>⚙ {locale === 'zh' ? '解答设置' : 'Settings'}</span>
+              <span
+                className={`hidden text-[10px] font-medium xl:inline ${
+                  showSettingsDrawer ? 'text-stone-300' : 'text-stone-500'
+                }`}
+              >
+                ({settingsSummary})
+              </span>
+            </button>
+
+            {/* 3. Unified Export / Import-to-Pool Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                disabled={items.length === 0 || batchRunning || importingToPool}
+                onClick={() =>
+                  setOpenMenu((m) => (m === 'export' ? 'none' : 'export'))
+                }
+                className="cursor-pointer rounded-lg border border-emerald-600 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-900 transition hover:bg-emerald-100 disabled:opacity-40"
+              >
+                📤 {locale === 'zh' ? '导出' : 'Export'} ▾
+              </button>
+              {openMenu === 'export' && (
+                <div className="absolute right-0 z-30 mt-1.5 w-72 rounded-xl border border-stone-200 bg-white p-1.5 shadow-lg">
+                  <button
+                    type="button"
+                    disabled={solvedCount === 0}
+                    onClick={() => {
+                      setOpenMenu('none');
+                      handleExportCollection(true);
+                    }}
+                    className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-emerald-50 disabled:opacity-40"
+                  >
+                    <span className="mt-0.5 text-sm">📦</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold text-emerald-950">
+                        {locale === 'zh'
+                          ? `导出 Fun with Tsumego JSON (${solvedCount})`
+                          : `Fun with Tsumego JSON (${solvedCount})`}
+                      </p>
+                      <p className="text-[10px] text-stone-500">
+                        {locale === 'zh'
+                          ? '原生数组格式 · 含级别段位与反击树 · 直接拖入 App'
+                          : 'Canonical array with ranks & refutations'}
+                      </p>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={solvedCount === 0}
+                    onClick={() => {
+                      setOpenMenu('none');
+                      handleExportCollectionSgf();
+                    }}
+                    className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-stone-100 disabled:opacity-40"
+                  >
+                    <span className="mt-0.5 text-sm">📄</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-stone-900">
+                        {locale === 'zh'
+                          ? `导出标准 SGF 题集 (${solvedCount})`
+                          : `Standard Multi-SGF (${solvedCount})`}
+                      </p>
+                      <p className="text-[10px] text-stone-500">
+                        {locale === 'zh'
+                          ? '体积最小 · 兼容 MultiGo / Sabaki'
+                          : 'Compact FF[4] SGF for desktop editors'}
+                      </p>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu('none');
+                      handleExportCollection(false);
+                    }}
+                    className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-stone-100"
+                  >
+                    <span className="mt-0.5 text-sm">💾</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-stone-900">
+                        {locale === 'zh'
+                          ? `保存进度存档 JSON (${items.length})`
+                          : `Save Progress JSON (${items.length})`}
+                      </p>
+                      <p className="text-[10px] text-stone-500">
+                        {locale === 'zh'
+                          ? '含未标注题目，下次可断点续跑'
+                          : 'Full state to resume solving later'}
+                      </p>
+                    </div>
+                  </button>
+                  <div className="my-1 border-t border-stone-100" />
+                  <button
+                    type="button"
+                    disabled={checkedSolvedCount === 0 || !firebaseUser?.uid}
+                    onClick={() => {
+                      setOpenMenu('none');
+                      void handleImportToPool();
+                    }}
+                    className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-amber-50 disabled:opacity-40"
+                  >
+                    <span className="mt-0.5 text-sm">🏛️</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-amber-950">
+                        {locale === 'zh'
+                          ? checkedIds.size > 0
+                            ? `将已选题目导入学院题库池 (${checkedSolvedCount})`
+                            : '将当前题导入学院题库池'
+                          : `Import into Academy Pool (${checkedSolvedCount})`}
+                      </p>
+                      <p className="text-[10px] text-stone-500">
+                        {locale === 'zh'
+                          ? '写入「1. 题库池」供课堂与讲义选用'
+                          : 'Save solved puzzles into Academy pool'}
+                      </p>
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* 4. Primary One-Click Solve CTA */}
+            {batchRunning ? (
+              <button
+                type="button"
+                onClick={handleStopBatch}
+                className="cursor-pointer rounded-lg bg-red-600 px-4 py-1.5 text-xs font-bold text-white shadow-xs transition hover:bg-red-700"
+              >
+                {primarySolveLabel}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={
+                  (!cpuReady && !gpuReady) ||
+                  (checkedIds.size === 0 && !activeItem) ||
+                  activeItem?.status === 'solving'
+                }
+                onClick={() => void handleSolveCheckedOrActive()}
+                className="cursor-pointer rounded-lg bg-amber-600 px-4 py-1.5 text-xs font-bold text-white shadow-xs transition hover:bg-amber-700 disabled:opacity-40"
+              >
+                {primarySolveLabel}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Collapsible Drawer: Solve Settings */}
+        {showSettingsDrawer && (
+          <div className="mt-3 grid gap-3 rounded-xl border border-stone-200 bg-stone-50 p-3.5 sm:grid-cols-3">
+            {/* Engine */}
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-bold text-stone-700">
+                {locale === 'zh' ? '1. 算力引擎' : '1. Engine'}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  disabled={!cpuReady || batchRunning}
+                  onClick={() => setEngineMode('cpu')}
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold disabled:opacity-40 ${
+                    engineMode === 'cpu'
+                      ? 'border-stone-900 bg-stone-900 text-white'
+                      : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  CPU 60v
+                </button>
+                <button
+                  type="button"
+                  disabled={!gpuReady || batchRunning}
+                  onClick={() => {
+                    setEngineMode('gpu');
+                    setGpuVisits(220);
+                  }}
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold disabled:opacity-40 ${
+                    engineMode === 'gpu' && gpuVisits === 220
+                      ? 'border-amber-600 bg-amber-600 text-white'
+                      : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  GPU 220v
+                </button>
+                <button
+                  type="button"
+                  disabled={!gpuReady || batchRunning}
+                  onClick={() => {
+                    setEngineMode('gpu');
+                    setGpuVisits(450);
+                  }}
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold disabled:opacity-40 ${
+                    engineMode === 'gpu' && gpuVisits === 450
+                      ? 'border-amber-700 bg-amber-700 text-white'
+                      : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  {locale === 'zh' ? 'GPU 450v 精算' : 'GPU 450v'}
+                </button>
+              </div>
+              <p className="text-[10px] text-stone-500">
+                {locale === 'zh'
+                  ? '古谱死活推荐 GPU 220v；极难高段题选 450v。'
+                  : 'GPU 220v recommended for classical tsumego.'}
+              </p>
+            </div>
+
+            {/* Local Box & Tsumego Frame */}
+            <div className="space-y-2">
+              <p className="text-[11px] font-bold text-stone-700">
+                {locale === 'zh' ? '2. 局部范围与外围封墙' : '2. Local Box & Tsumego Frame'}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-stone-800">
                   <input
                     type="checkbox"
-                    checked={useTsumegoFrame}
+                    checked={lockLocal}
                     disabled={batchRunning}
-                    onChange={(e) => setUseTsumegoFrame(e.target.checked)}
-                    className="accent-teal-700"
+                    onChange={(e) => setLockLocal(e.target.checked)}
+                    className="accent-stone-900"
                   />
-                  <span>
-                    {locale === 'de'
-                      ? '🧱 Tsumego-Rahmen (Außenwand sichern)'
-                      : locale === 'en'
-                        ? '🧱 Tsumego Frame (Safe Outer Wall)'
-                        : '🧱 死活外围封墙（防攻外墙/断点）'}
-                  </span>
+                  <span>{locale === 'zh' ? '锁定局部' : 'Lock Local'}</span>
                 </label>
-                {useTsumegoFrame && (
-                  <div className="flex items-center gap-1">
-                    {(
-                      [
-                        ['auto', locale === 'zh' ? '自动' : 'Auto'],
-                        ['B', locale === 'zh' ? '黑墙' : 'B'],
-                        ['W', locale === 'zh' ? '白墙' : 'W'],
-                      ] as const
-                    ).map(([val, lbl]) => (
+                {lockLocal && (
+                  <div className="inline-flex rounded-md border border-stone-300 bg-white p-0.5 text-[11px] font-semibold">
+                    {([1, 2, 3] as const).map((pad) => (
                       <button
-                        key={val}
+                        key={pad}
                         type="button"
                         disabled={batchRunning}
-                        onClick={() => setWallColor(val)}
-                        className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                          wallColor === val
-                            ? 'bg-teal-700 text-white'
-                            : 'bg-white text-teal-900 hover:bg-teal-100'
+                        onClick={() => setLocalPadding(pad)}
+                        className={`cursor-pointer rounded px-1.5 py-0.5 ${
+                          localPadding === pad
+                            ? 'bg-stone-900 text-white'
+                            : 'text-stone-600 hover:bg-stone-100'
                         }`}
                       >
-                        {lbl}
+                        ±{pad}
                       </button>
                     ))}
                   </div>
                 )}
               </div>
-            )}
-
-            {/* Stage-2 Deep Tsumego Tree Switch (refutes tempting wrongs + dual opponent defense) */}
-            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1">
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-bold text-indigo-950">
-                <input
-                  type="checkbox"
-                  checked={expandTree}
-                  disabled={batchRunning}
-                  onChange={(e) => setExpandTree(e.target.checked)}
-                  className="accent-indigo-700"
-                />
-                <span>
-                  {locale === 'de'
-                    ? '🌳 Tiefer Aufgabenbaum (Widerlegungen)'
-                    : locale === 'en'
-                      ? '🌳 Deep Tree (Wrong Refutations + 2x Defense)'
-                      : '🌳 深度题树（错解精算反击 + 双抵抗）'}
-                </span>
-              </label>
-              {expandTree && (
-                <div className="flex items-center gap-1">
-                  {([2, 3, 4] as const).map((cnt) => (
-                    <button
-                      key={cnt}
-                      type="button"
+              {lockLocal && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-stone-800">
+                    <input
+                      type="checkbox"
+                      checked={useTsumegoFrame}
                       disabled={batchRunning}
-                      onClick={() => setWrongRefutationCount(cnt)}
-                      className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                        wrongRefutationCount === cnt
-                          ? 'bg-indigo-700 text-white'
-                          : 'bg-white text-indigo-900 hover:bg-indigo-100'
-                      }`}
-                    >
-                      {locale === 'zh' ? `${cnt}错解` : `${cnt}W`}
-                    </button>
-                  ))}
+                      onChange={(e) => setUseTsumegoFrame(e.target.checked)}
+                      className="accent-teal-700"
+                    />
+                    <span>{locale === 'zh' ? '死活外围封墙' : 'Tsumego Frame'}</span>
+                  </label>
+                  {useTsumegoFrame && (
+                    <div className="inline-flex rounded-md border border-stone-300 bg-white p-0.5 text-[11px] font-semibold">
+                      {(
+                        [
+                          ['auto', locale === 'zh' ? '自动' : 'Auto'],
+                          ['B', locale === 'zh' ? '黑墙' : 'B'],
+                          ['W', locale === 'zh' ? '白墙' : 'W'],
+                        ] as const
+                      ).map(([val, lbl]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={() => setWallColor(val)}
+                          className={`cursor-pointer rounded px-1.5 py-0.5 ${
+                            wallColor === val
+                              ? 'bg-teal-700 text-white'
+                              : 'text-stone-600 hover:bg-stone-100'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
 
-            {/* Auto-Level Estimation Toggle (0 extra compute) */}
-            <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] font-bold text-stone-800">
-              <input
-                type="checkbox"
-                checked={autoEstimateLevel}
-                disabled={batchRunning}
-                onChange={(e) => setAutoEstimateLevel(e.target.checked)}
-                className="accent-stone-900"
-              />
-              <span>
-                {locale === 'de'
-                  ? '🎯 Level auto-schätzen'
-                  : locale === 'en'
-                    ? '🎯 Auto-tag Level'
-                    : '🎯 KataGo 自动定级'}
-              </span>
-            </label>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {batchRunning ? (
-              <button
-                type="button"
-                onClick={handleStopBatch}
-                className="cursor-pointer rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
-              >
-                ⏹ {L.stopBtn}{' '}
-                {batchProgress
-                  ? `(${batchProgress.done}/${batchProgress.total})`
-                  : ''}
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  disabled={pendingCount === 0 || (!cpuReady && !gpuReady)}
-                  onClick={() => void handleRunBatch()}
-                  className="cursor-pointer rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-amber-700 disabled:opacity-40"
-                >
-                  {L.solveAllBtn} ({pendingCount})
-                </button>
-                {pendingCount > 10 && (
-                  <button
-                    type="button"
-                    disabled={!cpuReady && !gpuReady}
-                    onClick={() => void handleRunBatch({ maxCount: 10 })}
-                    className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
-                  >
-                    {locale === 'zh' ? '⚡ 先试跑 10 题' : '⚡ Solve Next 10'}
-                  </button>
+            {/* Deep Tree & Auto-Level */}
+            <div className="space-y-2">
+              <p className="text-[11px] font-bold text-stone-700">
+                {locale === 'zh' ? '3. 变化树与定级' : '3. Tree & Level'}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-stone-800">
+                  <input
+                    type="checkbox"
+                    checked={expandTree}
+                    disabled={batchRunning}
+                    onChange={(e) => setExpandTree(e.target.checked)}
+                    className="accent-indigo-700"
+                  />
+                  <span>{locale === 'zh' ? '深度题树' : 'Deep Tree'}</span>
+                </label>
+                {expandTree && (
+                  <div className="inline-flex rounded-md border border-stone-300 bg-white p-0.5 text-[11px] font-semibold">
+                    {([2, 3, 4] as const).map((cnt) => (
+                      <button
+                        key={cnt}
+                        type="button"
+                        disabled={batchRunning}
+                        onClick={() => setWrongRefutationCount(cnt)}
+                        className={`cursor-pointer rounded px-1.5 py-0.5 ${
+                          wrongRefutationCount === cnt
+                            ? 'bg-indigo-700 text-white'
+                            : 'text-stone-600 hover:bg-stone-100'
+                        }`}
+                      >
+                        {locale === 'zh' ? `${cnt}错解` : `${cnt}W`}
+                      </button>
+                    ))}
+                  </div>
                 )}
-                {queueSearch.trim() &&
-                  filteredQueueItems.some(
-                    ({ it }) => it.status === 'pending' || it.status === 'error'
-                  ) && (
-                    <button
-                      type="button"
-                      disabled={!cpuReady && !gpuReady}
-                      onClick={() => void handleRunBatch({ onlyFiltered: true })}
-                      className="cursor-pointer rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-900 hover:bg-indigo-100 disabled:opacity-40"
-                    >
-                      {locale === 'zh'
-                        ? `⚡ 跑当前筛选 (${filteredQueueItems.filter(({ it }) => it.status === 'pending' || it.status === 'error').length})`
-                        : `⚡ Solve Filtered (${filteredQueueItems.filter(({ it }) => it.status === 'pending' || it.status === 'error').length})`}
-                    </button>
-                  )}
-              </>
-            )}
+              </div>
+              <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-stone-700">
+                <input
+                  type="checkbox"
+                  checked={autoEstimateLevel}
+                  disabled={batchRunning}
+                  onChange={(e) => setAutoEstimateLevel(e.target.checked)}
+                  className="accent-stone-900"
+                />
+                <span>
+                  {locale === 'zh'
+                    ? 'KataGo 自动定级（整本书建议关闭，改用按卷定级）'
+                    : 'Auto-tag level with KataGo'}
+                </span>
+              </label>
+            </div>
+          </div>
+        )}
 
-            <button
-              type="button"
-              disabled={solvedCount === 0 || batchRunning}
-              onClick={() => handleExportCollection(true)}
-              className="cursor-pointer rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-40"
-            >
-              {L.exportSolvedBtn} ({solvedCount})
-            </button>
-
-            <button
-              type="button"
-              disabled={solvedCount === 0 || batchRunning}
-              onClick={handleExportCollectionSgf}
-              className="cursor-pointer rounded-lg border border-emerald-600 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-40"
-            >
-              {locale === 'zh'
-                ? `📄 导出标准 SGF 题集 (${solvedCount})`
-                : `📄 Export Solved SGF (${solvedCount})`}
-            </button>
-
-            <button
-              type="button"
-              disabled={items.length === 0 || batchRunning}
-              onClick={() => handleExportCollection(false)}
-              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-            >
-              {L.exportAllBtn}
-            </button>
-
-            {items.length > 0 && !batchRunning && (
-              <button
-                type="button"
-                onClick={() => {
-                  setItems([]);
-                  setSelectedId(null);
-                  setFeedback(null);
-                  setAutoSavedAt(null);
-                  try {
-                    window.localStorage.removeItem(CHECKPOINT_STORAGE_KEY);
-                  } catch {
-                    // ignore
+        {/* Collapsible Drawer: Book / Collection Metadata */}
+        {showBookMeta && (
+          <div className="mt-3 grid gap-2.5 rounded-xl border border-stone-200 bg-stone-50 p-3 sm:grid-cols-2 lg:grid-cols-4">
+            <label className="block space-y-1">
+              <span className="text-[11px] font-bold text-stone-600">
+                {L.colTitleLabel}
+              </span>
+              <input
+                type="text"
+                value={collectionTitle}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setCollectionTitle(v);
+                  if (
+                    !collectionId ||
+                    collectionId === slugifyCollectionId(collectionTitle)
+                  ) {
+                    setCollectionId(slugifyCollectionId(v));
                   }
                 }}
-                className="cursor-pointer rounded-lg border border-stone-200 px-2.5 py-1.5 text-xs font-medium text-stone-500 hover:bg-stone-50 hover:text-stone-800"
+                placeholder="碁经众妙 / 官子谱"
+                className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-900"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] font-bold text-stone-600">
+                {L.colIdLabel}
+              </span>
+              <input
+                type="text"
+                value={collectionId}
+                onChange={(e) => setCollectionId(e.target.value)}
+                placeholder="gokyo-shumyo"
+                className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 font-mono text-xs text-stone-900"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] font-bold text-stone-600">
+                {L.colAuthorLabel}
+              </span>
+              <input
+                type="text"
+                value={collectionAuthor}
+                onChange={(e) => setCollectionAuthor(e.target.value)}
+                placeholder="林元美 / 过百龄"
+                className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-900"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] font-bold text-stone-600">
+                {L.licenseLabel}
+              </span>
+              <select
+                value={licenseScope}
+                onChange={(e) =>
+                  setLicenseScope(e.target.value as CollectionLicenseScope)
+                }
+                className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-900"
               >
-                {L.clearBtn}
-              </button>
-            )}
-          </div>
-        </div>
-
-        {!cpuReady && !gpuReady && (
-          <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
-            {L.noEngineWarn}
-          </div>
-        )}
-
-        {backendMissingLocalLock && (
-          <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-950">
-            {locale === 'zh'
-              ? '⚠️ 当前线上 Cloud Run KataGo 还是旧版本，尚未启用局部区域防脱先锁！请先在 Cloud Shell 重新部署一次 GPU/CPU 服务，再批量跑《官子谱》等局部死活题。'
-              : '⚠️ Your deployed Cloud Run KataGo revision is older and did not enforce the local search box yet. Redeploy the Cloud Run GPU/CPU service so KataGo stays strictly inside the local region.'}
+                <option value="public_domain_classical">
+                  {L.licenseClassical}
+                </option>
+                <option value="external_non_original">
+                  {L.licenseExternal}
+                </option>
+              </select>
+            </label>
           </div>
         )}
 
+        {/* Collapsible Paste SGF Box */}
         {showPasteBox && (
           <div className="mt-3 space-y-2 rounded-xl border border-stone-200 bg-stone-50 p-3">
             <textarea
@@ -1945,103 +2143,341 @@ export function SgfAutoSolveView() {
           </div>
         )}
 
+        {/* Contextual Alerts (only shown when relevant) */}
+        {!cpuReady && !gpuReady && (
+          <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+            {L.noEngineWarn}
+          </div>
+        )}
+
+        {backendMissingLocalLock && (
+          <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-950">
+            {locale === 'zh'
+              ? '⚠️ 线上 Cloud Run KataGo 还是旧版本，尚未启用局部锁与封墙，请先在 Cloud Shell 重新部署后端。'
+              : '⚠️ Your deployed Cloud Run KataGo revision is older. Redeploy Cloud Run first.'}
+          </div>
+        )}
+
         {feedback && (
-          <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900">
-            {feedback}
+          <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900">
+            <span>{feedback}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="shrink-0 cursor-pointer text-emerald-700 hover:text-emerald-950"
+            >
+              ✕
+            </button>
           </div>
         )}
       </section>
 
-      {/* Main 2-Column Collection Workspace */}
+      {/* Main 2-Column Studio Workspace */}
       {items.length === 0 ? (
         <section className="rounded-2xl border border-dashed border-stone-300 bg-white px-6 py-14 text-center">
           <p className="text-sm font-medium text-stone-600">{L.emptyQueue}</p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => folderInputRef.current?.click()}
+              className="cursor-pointer rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800"
+            >
+              📁 {locale === 'zh' ? '上传题集文件夹' : 'Upload Folder'}
+            </button>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-800 hover:bg-stone-50"
+            >
+              📄 {locale === 'zh' ? '上传 SGF 文件' : 'Upload SGF'}
+            </button>
+            <button
+              type="button"
+              onClick={() => jsonResumeInputRef.current?.click()}
+              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-800 hover:bg-stone-50"
+            >
+              🔄 {locale === 'zh' ? '导入 JSON' : 'Import JSON'}
+            </button>
+          </div>
         </section>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-[290px_minmax(0,1fr)]">
-          {/* Left Book Chapter / Problem Index */}
-          <aside className="rounded-2xl border border-stone-200 bg-white p-3 shadow-xs">
-            <div className="mb-2 flex items-center justify-between px-1">
-              <h3 className="text-xs font-bold uppercase tracking-wide text-stone-500">
-                {L.queueTitle} ({solvedCount}/{items.length})
-              </h3>
-              {autoSavedAt && (
-                <span className="text-[10px] font-medium text-emerald-700">
-                  {locale === 'zh' ? '✓ 已自动暂存' : '✓ Auto-saved'}
-                </span>
+        <div className="grid gap-4 lg:grid-cols-[310px_minmax(0,1fr)]">
+          {/* Left Multi-Select Problem Queue */}
+          <aside className="flex flex-col rounded-2xl border border-stone-200 bg-white p-3 shadow-xs">
+            {/* Search & Compact Status Filter */}
+            <div className="space-y-2">
+              {items.length > 10 && (
+                <input
+                  type="text"
+                  value={queueSearch}
+                  onChange={(e) => setQueueSearch(e.target.value)}
+                  placeholder={
+                    locale === 'zh'
+                      ? '搜索卷号 / 题号（如 problem 1-）…'
+                      : 'Search chapter / #…'
+                  }
+                  className="w-full rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-xs text-stone-800 focus:border-stone-400 focus:bg-white focus:outline-none"
+                />
               )}
-            </div>
-            {comparisonStats.compared > 0 && (
-              <div className="mb-2 flex items-center justify-between rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-950">
-                <span>
-                  {locale === 'zh'
-                    ? `⚖️ 一致 ${comparisonStats.matched}/${comparisonStats.compared} (${Math.round((comparisonStats.matched / comparisonStats.compared) * 100)}%)`
-                    : `⚖️ Match ${comparisonStats.matched}/${comparisonStats.compared}`}
-                </span>
-                {comparisonStats.diff > 0 && (
+
+              <div className="flex gap-1 text-[11px] font-semibold">
+                {(
+                  [
+                    ['all', `${locale === 'zh' ? '全部' : 'All'} ${items.length}`],
+                    ['pending', `${locale === 'zh' ? '待标' : 'Todo'} ${pendingCount}`],
+                    ['solved', `${locale === 'zh' ? '已标' : 'Done'} ${solvedCount}`],
+                    ...(comparisonStats.compared > 0
+                      ? ([['diff', `${locale === 'zh' ? '差异' : 'Diff'} ${comparisonStats.diff}`]] as const)
+                      : []),
+                  ] as const
+                ).map(([val, lbl]) => (
                   <button
+                    key={val}
                     type="button"
-                    onClick={() =>
-                      setQueueStatusFilter((f) => (f === 'diff' ? 'all' : 'diff'))
-                    }
-                    className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                      queueStatusFilter === 'diff'
-                        ? 'bg-amber-600 text-white'
-                        : 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+                    onClick={() => setQueueStatusFilter(val)}
+                    className={`flex-1 cursor-pointer rounded-md py-1 transition ${
+                      queueStatusFilter === val
+                        ? 'bg-stone-900 text-white'
+                        : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
                     }`}
                   >
-                    {locale === 'zh'
-                      ? `差异 ${comparisonStats.diff}`
-                      : `Diff ${comparisonStats.diff}`}
+                    {lbl}
                   </button>
-                )}
+                ))}
               </div>
-            )}
-            {(items.length > 15 || comparisonStats.compared > 0) && (
-              <div className="mb-2 space-y-1.5">
-                {items.length > 15 && (
+
+              {/* Multi-Select & Batch Level Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-stone-50 px-2.5 py-1.5 text-[11px]">
+                <label className="flex cursor-pointer items-center gap-1.5 font-bold text-stone-800">
                   <input
-                    type="text"
-                    value={queueSearch}
-                    onChange={(e) => setQueueSearch(e.target.value)}
-                    placeholder={
-                      locale === 'zh'
-                        ? '搜索卷号 / 题号（如 volume 1）…'
-                        : 'Filter by volume / #…'
-                    }
-                    className="w-full rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] text-stone-800 focus:border-stone-400 focus:bg-white focus:outline-none"
+                    type="checkbox"
+                    checked={allFilteredChecked}
+                    disabled={batchRunning || filteredQueueItems.length === 0}
+                    onChange={handleSelectAllFiltered}
+                    className="h-3.5 w-3.5 accent-amber-600"
                   />
-                )}
-                <div className="flex gap-1 text-[10px] font-bold">
-                  {(
-                    [
-                      ['all', locale === 'zh' ? '全部' : 'All'],
-                      ['pending', locale === 'zh' ? '待标注' : 'Pending'],
-                      ['solved', locale === 'zh' ? '已标注' : 'Solved'],
-                      ...(comparisonStats.compared > 0
-                        ? ([['diff', locale === 'zh' ? '有差异' : 'Diff']] as const)
-                        : []),
-                    ] as const
-                  ).map(([val, lbl]) => (
+                  <span>
+                    {checkedIds.size > 0
+                      ? locale === 'zh'
+                        ? `已选 ${checkedIds.size}`
+                        : `${checkedIds.size} sel`
+                      : locale === 'zh'
+                        ? '全选'
+                        : 'All'}
+                  </span>
+                </label>
+
+                <div className="flex items-center gap-1">
+                  {pendingCount > 0 && (
                     <button
-                      key={val}
                       type="button"
-                      onClick={() => setQueueStatusFilter(val)}
-                      className={`flex-1 cursor-pointer rounded py-0.5 ${
-                        queueStatusFilter === val
-                          ? 'bg-stone-900 text-white'
-                          : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                      disabled={batchRunning}
+                      onClick={handleSelectPendingFiltered}
+                      className="cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-700 ring-1 ring-stone-200 hover:bg-stone-100"
+                    >
+                      {locale === 'zh' ? '未标' : 'Todo'}
+                    </button>
+                  )}
+                  {filteredQueueItems.length > 10 && (
+                    <button
+                      type="button"
+                      disabled={batchRunning}
+                      onClick={() => handleSelectFirstN(10)}
+                      className="cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-700 ring-1 ring-stone-200 hover:bg-stone-100"
+                    >
+                      {locale === 'zh' ? '前10' : 'Top10'}
+                    </button>
+                  )}
+                  {checkedIds.size > 0 && (
+                    <button
+                      type="button"
+                      disabled={batchRunning}
+                      onClick={handleClearSelection}
+                      className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-semibold text-stone-500 hover:bg-stone-200 hover:text-stone-800"
+                    >
+                      {locale === 'zh' ? '清空' : 'None'}
+                    </button>
+                  )}
+                  {items.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowBatchLevelDrawer((v) => !v)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold transition ${
+                        showBatchLevelDrawer
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-amber-100 text-amber-900 hover:bg-amber-200'
                       }`}
                     >
-                      {lbl}
+                      🏷 {locale === 'zh' ? '定级' : 'Rank'}
                     </button>
-                  ))}
+                  )}
                 </div>
               </div>
-            )}
-            <div className="max-h-[680px] space-y-1.5 overflow-y-auto pr-1">
-              {filteredQueueItems.map(({ it, origIdx: idx }) => {
-                const isSelected = activeItem?.parsed.id === it.parsed.id;
+
+              {/* Collapsible Batch Level Assigner (clean, out of the way until opened!) */}
+              {showBatchLevelDrawer && items.length >= 2 && (
+                <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/70 p-2.5 text-[11px]">
+                  {/* Tag Checked Selection */}
+                  {checkedIds.size > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 border-b border-amber-200/70 pb-2">
+                      <span className="font-bold text-amber-950">
+                        {locale === 'zh'
+                          ? `已选 ${checkedIds.size} 题 →`
+                          : `${checkedIds.size} selected →`}
+                      </span>
+                      <select
+                        value={rangeLevel}
+                        onChange={(e) =>
+                          setRangeLevel(e.target.value as PuzzleLevel)
+                        }
+                        className="rounded border border-amber-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold text-stone-900"
+                      >
+                        {PUZZLE_LEVELS.map((lvl) => (
+                          <option key={lvl} value={lvl}>
+                            {t.common.puzzleLevels[lvl]}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={batchRunning}
+                        onClick={handleApplyLevelToChecked}
+                        className="cursor-pointer rounded bg-stone-900 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-stone-800"
+                      >
+                        {locale === 'zh' ? '套用' : 'Apply'}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Per-Volume / Per-Chapter */}
+                  {detectedVolumes.length >= 2 ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-amber-950">
+                          {locale === 'zh'
+                            ? `检测到 ${detectedVolumes.length} 卷/章`
+                            : `${detectedVolumes.length} volumes/chapters`}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={handleApplyVolumeLevels}
+                          className="cursor-pointer rounded bg-amber-700 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-amber-800"
+                        >
+                          {locale === 'zh' ? '一键套用全部' : 'Apply All'}
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {detectedVolumes.map((vol) => (
+                          <div
+                            key={vol.key}
+                            className="rounded border border-amber-200 bg-white p-1.5"
+                          >
+                            <div className="flex items-center justify-between text-[10px] font-bold text-stone-700">
+                              <span className="truncate capitalize">{vol.key}</span>
+                              <span className="text-stone-400">{vol.count}</span>
+                            </div>
+                            <select
+                              value={volumeLevelMap[vol.key] ?? '1d-3d'}
+                              disabled={batchRunning}
+                              onChange={(e) =>
+                                setVolumeLevelMap((prev) => ({
+                                  ...prev,
+                                  [vol.key]: e.target.value as PuzzleLevel,
+                                }))
+                              }
+                              className="mt-0.5 w-full rounded border border-stone-200 bg-stone-50 px-1 py-0.5 text-[10px] font-semibold text-stone-900"
+                            >
+                              {PUZZLE_LEVELS.map((lvl) => (
+                                <option key={lvl} value={lvl}>
+                                  {t.common.puzzleLevels[lvl]}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        disabled={batchRunning}
+                        onClick={handleApplyProgressiveSixBands}
+                        className="w-full cursor-pointer rounded-lg bg-amber-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-800"
+                      >
+                        {locale === 'zh'
+                          ? '✨ 按题序均分 6 档（15k → 4d+）'
+                          : '✨ Auto 6 Progressive Bands'}
+                      </button>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <input
+                          type="number"
+                          min={1}
+                          max={items.length}
+                          value={rangeStart}
+                          onChange={(e) => setRangeStart(Number(e.target.value))}
+                          className="w-12 rounded border border-amber-300 bg-white px-1 py-0.5 text-center text-[11px] font-bold"
+                        />
+                        <span>～</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={items.length}
+                          value={rangeEnd}
+                          onChange={(e) => setRangeEnd(Number(e.target.value))}
+                          className="w-12 rounded border border-amber-300 bg-white px-1 py-0.5 text-center text-[11px] font-bold"
+                        />
+                        <select
+                          value={rangeLevel}
+                          onChange={(e) =>
+                            setRangeLevel(e.target.value as PuzzleLevel)
+                          }
+                          className="rounded border border-amber-300 bg-white px-1 py-0.5 text-[11px] font-semibold"
+                        >
+                          {PUZZLE_LEVELS.map((lvl) => (
+                            <option key={lvl} value={lvl}>
+                              {t.common.puzzleLevels[lvl]}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={handleApplyRangeLevel}
+                          className="cursor-pointer rounded bg-stone-900 px-2 py-0.5 text-[10px] font-bold text-white"
+                        >
+                          ✓
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Live Level Distribution */}
+                  <div className="flex flex-wrap gap-1 border-t border-amber-200/70 pt-1.5 text-[10px]">
+                    {levelDistribution.map(({ level, count }) => (
+                      <span
+                        key={level}
+                        className="rounded-full bg-white px-1.5 py-0.5 font-semibold text-stone-700 ring-1 ring-amber-200"
+                      >
+                        {t.common.puzzleLevels[level]} {count}
+                      </span>
+                    ))}
+                  </div>
+                  {levelAppliedNotice && (
+                    <p className="font-bold text-emerald-700">
+                      {levelAppliedNotice}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Problem List */}
+            <div className="mt-2 max-h-[640px] space-y-1 overflow-y-auto pr-0.5">
+              {filteredQueueItems.map(({ it, origIdx: idx }, fIdx) => {
+                const isActive = activeItem?.parsed.id === it.parsed.id;
+                const isChecked = checkedIds.has(it.parsed.id);
                 const itemCmp =
                   it.candidates.length > 0 && it.parsed.originalBranches?.length
                     ? compareOriginalWithKataGo(
@@ -2049,74 +2485,82 @@ export function SgfAutoSolveView() {
                         it.candidates
                       ).verdict
                     : 'none';
-                const badgeClass =
+                const statusDot =
                   it.status === 'solved'
-                    ? 'bg-emerald-100 text-emerald-800'
+                    ? 'bg-emerald-500'
                     : it.status === 'solving'
-                      ? 'bg-amber-100 text-amber-800 animate-pulse'
+                      ? 'bg-amber-500 animate-pulse'
                       : it.status === 'error'
-                        ? 'bg-red-100 text-red-800'
-                        : 'bg-stone-100 text-stone-600';
-                const badgeText =
-                  it.status === 'solved'
-                    ? L.statusSolved
-                    : it.status === 'solving'
-                      ? L.statusSolving
-                      : it.status === 'error'
-                        ? L.statusError
-                        : L.statusPending;
+                        ? 'bg-red-500'
+                        : 'bg-stone-300';
 
                 return (
                   <div
                     key={it.parsed.id}
                     onClick={() => setSelectedId(it.parsed.id)}
-                    className={`cursor-pointer rounded-xl border p-2.5 transition ${
-                      isSelected
-                        ? 'border-stone-900 bg-stone-50 shadow-xs'
-                        : 'border-stone-200 bg-white hover:border-stone-300'
+                    className={`group flex cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-2 transition ${
+                      isActive
+                        ? 'border-stone-900 bg-stone-50'
+                        : isChecked
+                          ? 'border-amber-300 bg-amber-50/40'
+                          : 'border-transparent bg-white hover:border-stone-200 hover:bg-stone-50/60'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      disabled={batchRunning}
+                      onChange={() => {}}
+                      onClick={(e) => handleToggleCheck(it.parsed.id, fIdx, e)}
+                      title={
+                        locale === 'zh'
+                          ? '勾选批量解答（支持 Shift+点击连选）'
+                          : 'Select for batch solve (Shift+click for range)'
+                      }
+                      className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-amber-600"
+                    />
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`}
+                      title={
+                        it.status === 'solved'
+                          ? L.statusSolved
+                          : it.status === 'solving'
+                            ? L.statusSolving
+                            : it.status === 'error'
+                              ? L.statusError
+                              : L.statusPending
+                      }
+                    />
+                    <div className="min-w-0 flex-1">
                       <p className="truncate text-xs font-semibold text-stone-900">
-                        #{idx + 1} · {it.title}
-                      </p>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {itemCmp === 'match' && (
-                          <span
-                            className="rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800"
-                            title="原 SGF 首手与 KataGo 一致"
-                          >
-                            =
-                          </span>
-                        )}
-                        {itemCmp === 'diff' && (
-                          <span
-                            className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900"
-                            title="原 SGF 首手与 KataGo 不同"
-                          >
-                            ≠
-                          </span>
-                        )}
-                        <span
-                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${badgeClass}`}
-                        >
-                          {badgeText}
+                        <span className="mr-1 font-mono text-[10px] text-stone-400">
+                          #{idx + 1}
                         </span>
-                      </div>
+                        {it.title}
+                      </p>
+                      {it.errorMsg && (
+                        <p className="truncate text-[10px] text-red-600">
+                          {it.errorMsg}
+                        </p>
+                      )}
                     </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-stone-500">
-                      <span>
-                        {it.parsed.boardSize}×{it.parsed.boardSize} ·{' '}
-                        {it.parsed.toPlay === 'B' ? '●' : '○'}{' '}
-                        {it.parsed.toPlay === 'B'
-                          ? L.blackToPlay
-                          : L.whiteToPlay}
-                        {it.levels[0] ? (
-                          <span className="ml-1.5 rounded bg-stone-100 px-1 py-0.2 font-semibold text-stone-700">
-                            {it.levels[0]}
-                          </span>
-                        ) : null}
+                    <div className="flex shrink-0 items-center gap-1 text-[10px]">
+                      <span className="text-stone-500">
+                        {it.parsed.toPlay === 'B' ? '●' : '○'}
                       </span>
+                      {it.levels[0] && (
+                        <span className="rounded bg-stone-100 px-1 py-0.5 font-medium text-stone-600">
+                          {it.levels[0]}
+                        </span>
+                      )}
+                      {itemCmp === 'diff' && (
+                        <span
+                          className="rounded bg-amber-100 px-1 py-0.5 font-bold text-amber-900"
+                          title="与原 SGF 不同"
+                        >
+                          ≠
+                        </span>
+                      )}
                       <button
                         type="button"
                         disabled={batchRunning}
@@ -2126,48 +2570,48 @@ export function SgfAutoSolveView() {
                             prev.filter((x) => x.parsed.id !== it.parsed.id)
                           );
                         }}
-                        className="cursor-pointer text-[11px] text-stone-400 hover:text-red-600 disabled:opacity-40"
+                        className="cursor-pointer pl-0.5 text-stone-300 opacity-0 transition group-hover:opacity-100 hover:text-red-600 disabled:opacity-0"
                         title={L.deleteCand}
                       >
                         ✕
                       </button>
                     </div>
-                    {it.errorMsg && (
-                      <p className="mt-1 truncate text-[10px] text-red-600">
-                        {it.errorMsg}
-                      </p>
-                    )}
                   </div>
                 );
               })}
             </div>
+            <p className="mt-2 border-t border-stone-100 pt-1.5 text-center text-[10px] text-stone-400">
+              {locale === 'zh'
+                ? '提示：勾选题目（支持 Shift 连选）后点右上角「一键解答选中」'
+                : 'Tip: Check items (Shift+click for range) then click Solve Selected'}
+            </p>
           </aside>
 
-          {/* Right Workspace: Board + KataGo Answers + Metadata */}
+          {/* Right Workspace: Go Board + Calm 2-Tab Inspector */}
           {activeItem && (
-            <section className="grid gap-4 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs xl:grid-cols-[minmax(320px,460px)_minmax(0,1fr)]">
+            <section className="grid gap-5 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs xl:grid-cols-[minmax(320px,450px)_minmax(0,1fr)]">
               {/* Board Column */}
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="rounded-full bg-stone-900 px-2.5 py-0.5 text-xs font-bold text-white">
+                    <span className="rounded-md bg-stone-900 px-2 py-0.5 text-[11px] font-bold text-white">
                       {activeItem.parsed.boardSize}×{activeItem.parsed.boardSize}
                     </span>
-                    <span className="text-xs font-semibold text-stone-700">
-                      {activeItem.parsed.toPlay === 'B'
-                        ? `● ${L.blackToPlay}`
-                        : `○ ${L.whiteToPlay}`}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       disabled={batchRunning || activeItem.status === 'solving'}
                       onClick={() => handleFlipTurn(activeItem)}
-                      className="cursor-pointer rounded-md border border-stone-200 bg-stone-50 px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                      className="cursor-pointer rounded-md border border-stone-200 bg-stone-50 px-2 py-0.5 text-xs font-semibold text-stone-800 hover:bg-stone-100 disabled:opacity-40"
+                      title={L.flipTurnBtn}
                     >
-                      ⇄ {L.flipTurnBtn}
+                      {activeItem.parsed.toPlay === 'B'
+                        ? `● ${L.blackToPlay}`
+                        : `○ ${L.whiteToPlay}`}{' '}
+                      ⇄
                     </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
                     {activeItem.parsed.boardSize > 9 && (
                       <>
                         <button
@@ -2180,16 +2624,16 @@ export function SgfAutoSolveView() {
                           className={`cursor-pointer rounded-md border px-2 py-1 text-[11px] font-semibold ${
                             pickingBox
                               ? 'border-emerald-700 bg-emerald-700 text-white'
-                              : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+                              : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
                           }`}
                         >
                           {pickingBox
                             ? locale === 'zh'
-                              ? '点两角框选…'
-                              : 'Click 2 corners…'
+                              ? '点两角…'
+                              : '2 corners…'
                             : locale === 'zh'
-                              ? '📐 手动框局部'
-                              : '📐 Draw Box'}
+                              ? '📐 框局部'
+                              : '📐 Box'}
                         </button>
                         {activeItem.customFocusBox && (
                           <button
@@ -2200,15 +2644,15 @@ export function SgfAutoSolveView() {
                                 customFocusBox: null,
                               }))
                             }
-                            className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-1 text-[11px] font-semibold text-stone-600 hover:bg-stone-100"
+                            className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-1 text-[11px] font-medium text-stone-600 hover:bg-stone-50"
                           >
-                            {locale === 'zh' ? '重置框' : 'Reset Box'}
+                            {locale === 'zh' ? '重置' : 'Reset'}
                           </button>
                         )}
                         <button
                           type="button"
                           onClick={() => setShowFullBoard((v) => !v)}
-                          className="cursor-pointer rounded-md border border-stone-200 bg-stone-50 px-2 py-1 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                          className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-1 text-[11px] font-medium text-stone-700 hover:bg-stone-50"
                         >
                           {showFullBoard ? L.autoCrop : L.fullBoard}
                         </button>
@@ -2223,16 +2667,10 @@ export function SgfAutoSolveView() {
                           : 'border-stone-200 bg-white text-stone-600'
                       }`}
                     >
-                      # {L.moveNums}
+                      #
                     </button>
                   </div>
                 </div>
-
-                {activeItem.parsed.hasExistingBranches && (
-                  <p className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
-                    {L.hasBranchesNote}
-                  </p>
-                )}
 
                 <div className="mx-auto max-w-[440px]">
                   <AuthorGoBoard
@@ -2281,12 +2719,13 @@ export function SgfAutoSolveView() {
                   />
                 </div>
 
+                {/* Branch Playback Slider (only shown while replaying a variation) */}
                 {(activeCandidate || activeOrigBranch) && (
                   <div className="space-y-1.5 rounded-xl border border-stone-200 bg-stone-50 p-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-bold text-stone-800">
                         {activeOrigBranch
-                          ? `${locale === 'zh' ? '📖 原 SGF' : '📖 Original'} ${activeOrigBranch.label} · ${activeOrigBranch.firstGtp} (${playStep}/${activeVariationMoves.length})`
+                          ? `📖 ${activeOrigBranch.label} · ${activeOrigBranch.firstGtp} (${playStep}/${activeVariationMoves.length})`
                           : `${String.fromCharCode(65 + (activeCandIdx ?? 0))} · ${activeCandidate?.gtp ?? ''} (${playStep}/${activeVariationMoves.length})`}
                       </span>
                       <div className="flex items-center gap-1.5">
@@ -2308,7 +2747,7 @@ export function SgfAutoSolveView() {
                                     : 'bg-white text-stone-700 hover:bg-stone-200'
                                 }`}
                               >
-                                {locale === 'zh' ? '变化 1 (主防)' : 'Var 1'}
+                                {locale === 'zh' ? '主防' : 'Var 1'}
                               </button>
                               {activeCandidate.extraMoves.map((extra, eIdx) => (
                                 <button
@@ -2316,7 +2755,9 @@ export function SgfAutoSolveView() {
                                   type="button"
                                   onClick={() => {
                                     setActiveVarIdx(eIdx + 1);
-                                    setPlayStep(Math.min(Math.max(playStep, 2), extra.length));
+                                    setPlayStep(
+                                      Math.min(Math.max(playStep, 2), extra.length)
+                                    );
                                   }}
                                   className={`cursor-pointer rounded px-2 py-0.5 text-[10px] font-bold ${
                                     activeVarIdx === eIdx + 1
@@ -2325,7 +2766,7 @@ export function SgfAutoSolveView() {
                                   }`}
                                 >
                                   {locale === 'zh'
-                                    ? `变化 ${eIdx + 2} (次防)`
+                                    ? `次防 ${eIdx + 2}`
                                     : `Var ${eIdx + 2}`}
                                 </button>
                               ))}
@@ -2381,440 +2822,424 @@ export function SgfAutoSolveView() {
                     </div>
                   </div>
                 )}
-
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={
-                      batchRunning ||
-                      activeItem.status === 'solving' ||
-                      (!cpuReady && !gpuReady)
-                    }
-                    onClick={() => void solveSingleItem(activeItem)}
-                    className="flex-1 cursor-pointer rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-40"
-                  >
-                    {activeItem.status === 'solving'
-                      ? L.solvingBtn
-                      : activeItem.candidates.length > 0
-                        ? L.reSolveOneBtn
-                        : L.solveOneBtn}
-                  </button>
-                  {pendingCount > 1 && (
-                    <button
-                      type="button"
-                      disabled={batchRunning || (!cpuReady && !gpuReady)}
-                      onClick={() =>
-                        void handleRunBatch(
-                          pendingCount > 20 ? { maxCount: 10 } : undefined
-                        )
-                      }
-                      className="cursor-pointer rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-40"
-                    >
-                      {pendingCount > 20
-                        ? locale === 'zh'
-                          ? '⚡ 批量跑 10 题'
-                          : '⚡ Batch 10'
-                        : locale === 'zh'
-                          ? `⚡ 批量跑全部 (${pendingCount})`
-                          : `⚡ Batch All (${pendingCount})`}
-                    </button>
-                  )}
-                </div>
               </div>
 
-              {/* Right Details Column: Candidates + Tags */}
-              <div className="space-y-4">
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-bold text-stone-800">
-                      {L.candidatesHeading}
-                    </h3>
-                    {activeItem.kataResult && (
-                      <span className="text-[11px] font-medium text-stone-500">
-                        {activeItem.kataResult.localRestricted ? '🔒 局部 · ' : ''}
-                        {activeItem.kataResult.tsumegoFrameApplied
-                          ? `🧱 ${activeItem.kataResult.wallColor === 'W' ? '白墙' : '黑墙'} · `
-                          : ''}
-                        {activeItem.kataResult.treeExpanded ? '🌳 深度树 · ' : ''}
-                        {activeItem.kataResult.engine.toUpperCase()} ·{' '}
-                        {activeItem.kataResult.visits}v ·{' '}
-                        {(activeItem.kataResult.elapsedMs / 1000).toFixed(1)}s
-                      </span>
-                    )}
+              {/* Right Calm 2-Tab Inspector */}
+              <div className="flex flex-col space-y-3">
+                {/* Clean Tab Switcher */}
+                <div className="flex items-center justify-between gap-2 border-b border-stone-100 pb-2.5">
+                  <div className="inline-flex rounded-lg bg-stone-100 p-0.5 text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setDetailTab('answers')}
+                      className={`cursor-pointer rounded-md px-3 py-1 transition ${
+                        detailTab === 'answers'
+                          ? 'bg-white text-stone-900 shadow-xs'
+                          : 'text-stone-600 hover:text-stone-900'
+                      }`}
+                    >
+                      {locale === 'zh'
+                        ? `答案与变化树 (${activeItem.candidates.length})`
+                        : `Answers (${activeItem.candidates.length})`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDetailTab('meta')}
+                      className={`cursor-pointer rounded-md px-3 py-1 transition ${
+                        detailTab === 'meta'
+                          ? 'bg-white text-stone-900 shadow-xs'
+                          : 'text-stone-600 hover:text-stone-900'
+                      }`}
+                    >
+                      {locale === 'zh' ? '题目与标签' : 'Details & Tags'}
+                    </button>
                   </div>
 
-                  {activeItem.errorMsg && (
-                    <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                      {activeItem.errorMsg}
-                    </div>
-                  )}
-
-                  {activeItem.candidates.length === 0 ? (
-                    <p className="rounded-xl border border-dashed border-stone-200 bg-stone-50 px-3 py-5 text-center text-xs text-stone-500">
-                      {L.noCandidatesYet}
-                    </p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {activeItem.candidates.map((cand, idx) => {
-                        const letter = String.fromCharCode(65 + idx);
-                        const isPreviewing = activeCandIdx === idx;
-                        const isRight = cand.outcome === 'right';
-                        return (
-                          <div
-                            key={cand.id}
-                            onClick={() => {
-                              playStoneClick();
-                              setActiveOrigBranchIdx(null);
-                              setActiveCandIdx(idx);
-                              setActiveVarIdx(0);
-                              setPlayStep(Math.min(1, cand.moves.length));
-                            }}
-                            className={`flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 transition ${
-                              isPreviewing
-                                ? 'border-stone-900 bg-stone-50'
-                                : isRight
-                                  ? 'border-emerald-200 bg-emerald-50/50 hover:bg-emerald-50'
-                                  : 'border-rose-200 bg-rose-50/40 hover:bg-rose-50'
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span
-                                  className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-bold text-white ${
-                                    isRight ? 'bg-emerald-600' : 'bg-rose-500'
-                                  }`}
-                                >
-                                  {letter}
-                                </span>
-                                <span className="font-mono text-xs font-bold text-stone-900">
-                                  {cand.gtp}
-                                </span>
-                                <span className="text-[11px] font-semibold text-stone-700">
-                                  {cand.winrate.toFixed(1)}% ·{' '}
-                                  {cand.scoreLead >= 0 ? '+' : ''}
-                                  {cand.scoreLead.toFixed(1)}
-                                </span>
-                                {idx > 0 && cand.scoreDrop > 0 && (
-                                  <span className="text-[11px] text-rose-700">
-                                    (-{cand.scoreDrop.toFixed(1)})
-                                  </span>
-                                )}
-                                {cand.deepRefuted && !isRight && (
-                                  <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
-                                    {locale === 'zh' ? '精算反击' : 'Refuted'}
-                                  </span>
-                                )}
-                                {cand.extraMoves && cand.extraMoves.length > 0 && (
-                                  <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
-                                    {locale === 'zh'
-                                      ? `含 ${cand.extraMoves.length + 1} 路变化`
-                                      : `${cand.extraMoves.length + 1} vars`}
-                                  </span>
-                                )}
-                              </div>
-                              <p className="mt-0.5 truncate font-mono text-[10px] text-stone-500">
-                                PV: {cand.pv.join(' → ')}
-                              </p>
-                            </div>
-
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleToggleCandidateOutcome(
-                                    activeItem.parsed.id,
-                                    idx
-                                  );
-                                }}
-                                className={`cursor-pointer rounded-md px-2 py-1 text-[11px] font-bold ${
-                                  isRight
-                                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                    : 'bg-rose-500 text-white hover:bg-rose-600'
-                                }`}
-                              >
-                                {isRight ? L.markRight : L.markWrong}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleRemoveCandidate(
-                                    activeItem.parsed.id,
-                                    idx
-                                  );
-                                }}
-                                className="cursor-pointer rounded-md border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-500 hover:bg-red-50 hover:text-red-600"
-                              >
-                                ✕
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                  {activeItem.kataResult && detailTab === 'answers' && (
+                    <span className="truncate text-[11px] font-medium text-stone-400">
+                      {activeItem.kataResult.tsumegoFrameApplied
+                        ? `🧱${activeItem.kataResult.wallColor === 'W' ? '白墙' : '黑墙'} · `
+                        : ''}
+                      {activeItem.kataResult.engine.toUpperCase()}{' '}
+                      {activeItem.kataResult.visits}v ·{' '}
+                      {(activeItem.kataResult.elapsedMs / 1000).toFixed(1)}s
+                    </span>
                   )}
                 </div>
 
-                {/* Side-by-Side Comparison: Original SGF Answers vs KataGo */}
-                {activeItem.parsed.originalBranches &&
-                  activeItem.parsed.originalBranches.length > 0 && (
-                    <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h4 className="text-xs font-bold text-indigo-950">
-                          {locale === 'zh'
-                            ? `⚖️ 原 SGF 答案对照（共 ${activeItem.parsed.originalBranches.length} 条分支，点击棋盘演练）`
-                            : `⚖️ Original SGF Answers (${activeItem.parsed.originalBranches.length} branches, click to replay)`}
-                        </h4>
-                        {activeComparison?.verdict === 'match' && (
-                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                            {locale === 'zh'
-                              ? `✅ 首手一致（${activeComparison.originalPrimary?.firstGtp}）`
-                              : `✅ Matches KataGo (${activeComparison.originalPrimary?.firstGtp})`}
-                          </span>
-                        )}
-                        {activeComparison?.verdict === 'diff' && (
-                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
-                            {locale === 'zh'
-                              ? `⚠️ 首手不同：原 ${activeComparison.originalPrimary?.firstGtp} ≠ KataGo ${activeItem.candidates[0]?.gtp ?? ''}${
-                                  activeComparison.originalInKataCandidate
-                                    ? `（原手亏 ${activeComparison.originalInKataCandidate.scoreDrop.toFixed(1)} 目）`
-                                    : ''
-                                }`
-                              : `⚠️ Diff: Orig ${activeComparison.originalPrimary?.firstGtp} vs KataGo ${activeItem.candidates[0]?.gtp ?? ''}`}
-                          </span>
-                        )}
+                {detailTab === 'answers' ? (
+                  <div className="space-y-3">
+                    {activeItem.errorMsg && (
+                      <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                        {activeItem.errorMsg}
                       </div>
+                    )}
 
-                      <div className="space-y-1">
-                        {activeItem.parsed.originalBranches.map((ob, bIdx) => {
-                          const isPreviewingOrig = activeOrigBranchIdx === bIdx;
+                    {activeItem.candidates.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-stone-200 bg-stone-50/70 px-4 py-10 text-center">
+                        <p className="text-xs text-stone-500">
+                          {locale === 'zh'
+                            ? '该题尚未解答。点击右上角「一键解答」或下方按钮立即计算。'
+                            : 'Not solved yet. Click Solve to compute answers.'}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={
+                            batchRunning ||
+                            activeItem.status === 'solving' ||
+                            (!cpuReady && !gpuReady)
+                          }
+                          onClick={() => void solveSingleItem(activeItem)}
+                          className="mt-3 cursor-pointer rounded-lg bg-amber-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-40"
+                        >
+                          {activeItem.status === 'solving'
+                            ? L.solvingBtn
+                            : L.solveOneBtn}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {activeItem.candidates.map((cand, idx) => {
+                          const letter = String.fromCharCode(65 + idx);
+                          const isPreviewing = activeCandIdx === idx;
+                          const isRight = cand.outcome === 'right';
                           return (
                             <div
-                              key={`${ob.label}-${ob.firstGtp}`}
+                              key={cand.id}
                               onClick={() => {
                                 playStoneClick();
-                                setActiveCandIdx(null);
+                                setActiveOrigBranchIdx(null);
+                                setActiveCandIdx(idx);
                                 setActiveVarIdx(0);
-                                setActiveOrigBranchIdx(bIdx);
-                                setPlayStep(Math.min(1, ob.moves.length));
+                                setPlayStep(Math.min(1, cand.moves.length));
                               }}
-                              className={`cursor-pointer rounded-lg border px-2.5 py-1.5 transition ${
-                                isPreviewingOrig
-                                  ? 'border-indigo-700 bg-white shadow-xs'
-                                  : 'border-indigo-100 bg-white/80 hover:bg-white'
+                              className={`flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 transition ${
+                                isPreviewing
+                                  ? 'border-stone-900 bg-stone-50'
+                                  : isRight
+                                    ? 'border-emerald-200/80 bg-emerald-50/40 hover:bg-emerald-50'
+                                    : 'border-rose-200/80 bg-rose-50/30 hover:bg-rose-50'
                               }`}
                             >
-                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                                <span
-                                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                    ob.hintOutcome === 'wrong'
-                                      ? 'bg-rose-100 text-rose-800'
-                                      : ob.hintOutcome === 'right'
-                                        ? 'bg-emerald-100 text-emerald-800'
-                                        : 'bg-stone-100 text-stone-700'
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-bold text-white ${
+                                      isRight ? 'bg-emerald-600' : 'bg-rose-500'
+                                    }`}
+                                  >
+                                    {letter}
+                                  </span>
+                                  <span className="font-mono text-xs font-bold text-stone-900">
+                                    {cand.gtp}
+                                  </span>
+                                  <span className="text-[11px] font-medium text-stone-600">
+                                    {cand.winrate.toFixed(1)}% ·{' '}
+                                    {cand.scoreLead >= 0 ? '+' : ''}
+                                    {cand.scoreLead.toFixed(1)}
+                                  </span>
+                                  {idx > 0 && cand.scoreDrop > 0 && (
+                                    <span className="text-[11px] text-rose-700">
+                                      (-{cand.scoreDrop.toFixed(1)})
+                                    </span>
+                                  )}
+                                  {cand.extraMoves && cand.extraMoves.length > 0 && (
+                                    <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                                      {cand.extraMoves.length + 1}
+                                      {locale === 'zh' ? '变' : 'v'}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-0.5 truncate font-mono text-[10px] text-stone-400">
+                                  {cand.pv.join(' → ')}
+                                </p>
+                              </div>
+
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleToggleCandidateOutcome(
+                                      activeItem.parsed.id,
+                                      idx
+                                    );
+                                  }}
+                                  className={`cursor-pointer rounded-md px-2 py-1 text-[11px] font-bold ${
+                                    isRight
+                                      ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                      : 'bg-rose-500 text-white hover:bg-rose-600'
                                   }`}
                                 >
-                                  {locale === 'zh'
-                                    ? ob.hintOutcome === 'wrong'
-                                      ? '原·失败'
-                                      : ob.hintOutcome === 'right'
-                                        ? '原·正解'
-                                        : `原·${ob.label}`
-                                    : `Orig ${ob.label}`}
-                                </span>
-                                <span className="font-mono font-bold text-stone-900">
-                                  {ob.firstGtp}
-                                </span>
-                                <span className="truncate font-mono text-[10px] text-stone-500">
-                                  {ob.pv.join(' → ')}
-                                </span>
+                                  {isRight ? L.markRight : L.markWrong}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleRemoveCandidate(
+                                      activeItem.parsed.id,
+                                      idx
+                                    );
+                                  }}
+                                  className="cursor-pointer rounded-md px-1.5 py-1 text-[11px] text-stone-400 hover:bg-red-50 hover:text-red-600"
+                                >
+                                  ✕
+                                </button>
                               </div>
-                              {ob.comment && (
-                                <p className="mt-0.5 line-clamp-2 text-[10px] text-stone-600">
-                                  💬 {ob.comment}
-                                </p>
-                              )}
                             </div>
                           );
                         })}
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                {/* Metadata & Quick Tagging */}
-                <div className="space-y-3 border-t border-stone-100 pt-3">
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    <label className="block space-y-1">
-                      <span className="text-[11px] font-bold text-stone-600">
-                        {L.titleLabel}
-                      </span>
-                      <input
-                        type="text"
-                        value={activeItem.title}
-                        onChange={(e) =>
-                          updateItem(activeItem.parsed.id, (cur) => ({
-                            ...cur,
-                            title: e.target.value,
-                          }))
-                        }
-                        className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs text-stone-900"
-                      />
-                    </label>
-                    <label className="block space-y-1">
-                      <span className="text-[11px] font-bold text-stone-600">
-                        {L.objectiveLabel}
-                      </span>
-                      <input
-                        type="text"
-                        value={activeItem.objective}
-                        onChange={(e) =>
-                          updateItem(activeItem.parsed.id, (cur) => ({
-                            ...cur,
-                            objective: e.target.value,
-                          }))
-                        }
-                        className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs text-stone-900"
-                      />
-                    </label>
-                  </div>
-
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold text-stone-600">
-                        {L.levelsLabel}
-                      </span>
-                      {activeItem.estimatedDifficulty && (
-                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
-                          🎯{' '}
-                          {locale === 'zh'
-                            ? `KataGo 建议：${t.common.puzzleLevels[activeItem.estimatedDifficulty.level]}（${activeItem.estimatedDifficulty.reasonZh}）`
-                            : `KataGo est: ${t.common.puzzleLevels[activeItem.estimatedDifficulty.level]} (${activeItem.estimatedDifficulty.reasonEn})`}
-                        </span>
+                    {/* Original SGF Side-by-Side Comparison (only if SGF had branches) */}
+                    {activeItem.parsed.originalBranches &&
+                      activeItem.parsed.originalBranches.length > 0 && (
+                        <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold text-indigo-950">
+                              {locale === 'zh'
+                                ? `⚖️ 原 SGF 对照 (${activeItem.parsed.originalBranches.length} 分支)`
+                                : `⚖️ Original SGF (${activeItem.parsed.originalBranches.length})`}
+                            </h4>
+                            {activeComparison?.verdict === 'match' && (
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                ✅ {activeComparison.originalPrimary?.firstGtp}
+                              </span>
+                            )}
+                            {activeComparison?.verdict === 'diff' && (
+                              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                                ⚠️ {activeComparison.originalPrimary?.firstGtp} ≠{' '}
+                                {activeItem.candidates[0]?.gtp ?? ''}
+                              </span>
+                            )}
+                          </div>
+                          <div className="space-y-1">
+                            {activeItem.parsed.originalBranches.map((ob, bIdx) => {
+                              const isPreviewingOrig = activeOrigBranchIdx === bIdx;
+                              return (
+                                <div
+                                  key={`${ob.label}-${ob.firstGtp}`}
+                                  onClick={() => {
+                                    playStoneClick();
+                                    setActiveCandIdx(null);
+                                    setActiveVarIdx(0);
+                                    setActiveOrigBranchIdx(bIdx);
+                                    setPlayStep(Math.min(1, ob.moves.length));
+                                  }}
+                                  className={`cursor-pointer rounded-lg border px-2.5 py-1.5 transition ${
+                                    isPreviewingOrig
+                                      ? 'border-indigo-700 bg-white'
+                                      : 'border-indigo-100 bg-white/80 hover:bg-white'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-1.5 text-[11px]">
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                        ob.hintOutcome === 'wrong'
+                                          ? 'bg-rose-100 text-rose-800'
+                                          : ob.hintOutcome === 'right'
+                                            ? 'bg-emerald-100 text-emerald-800'
+                                            : 'bg-stone-100 text-stone-700'
+                                      }`}
+                                    >
+                                      {ob.hintOutcome === 'wrong'
+                                        ? '原·错'
+                                        : ob.hintOutcome === 'right'
+                                          ? '原·正'
+                                          : ob.label}
+                                    </span>
+                                    <span className="font-mono font-bold text-stone-900">
+                                      {ob.firstGtp}
+                                    </span>
+                                    <span className="truncate font-mono text-[10px] text-stone-500">
+                                      {ob.pv.join(' → ')}
+                                    </span>
+                                  </div>
+                                  {ob.comment && (
+                                    <p className="mt-0.5 line-clamp-2 text-[10px] text-stone-600">
+                                      {ob.comment}
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
+                  </div>
+                ) : (
+                  /* Tab 2: Single Problem Details & Tags */
+                  <div className="space-y-3.5">
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                      <label className="block space-y-1">
+                        <span className="text-[11px] font-bold text-stone-600">
+                          {L.titleLabel}
+                        </span>
+                        <input
+                          type="text"
+                          value={activeItem.title}
+                          onChange={(e) =>
+                            updateItem(activeItem.parsed.id, (cur) => ({
+                              ...cur,
+                              title: e.target.value,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs text-stone-900"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] font-bold text-stone-600">
+                          {L.objectiveLabel}
+                        </span>
+                        <input
+                          type="text"
+                          value={activeItem.objective}
+                          onChange={(e) =>
+                            updateItem(activeItem.parsed.id, (cur) => ({
+                              ...cur,
+                              objective: e.target.value,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs text-stone-900"
+                        />
+                      </label>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {PUZZLE_LEVELS.map((lvl) => {
-                        const on = activeItem.levels.includes(lvl);
-                        return (
-                          <button
-                            key={lvl}
-                            type="button"
-                            onClick={() =>
-                              updateItem(activeItem.parsed.id, (cur) => {
-                                const next = on
-                                  ? cur.levels.filter((x) => x !== lvl)
-                                  : [...cur.levels, lvl];
-                                return {
+
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-stone-600">
+                          {L.levelsLabel}
+                        </span>
+                        {activeItem.estimatedDifficulty && (
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                            🎯{' '}
+                            {t.common.puzzleLevels[activeItem.estimatedDifficulty.level]}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {PUZZLE_LEVELS.map((lvl) => {
+                          const on = activeItem.levels.includes(lvl);
+                          return (
+                            <button
+                              key={lvl}
+                              type="button"
+                              onClick={() =>
+                                updateItem(activeItem.parsed.id, (cur) => {
+                                  const next = on
+                                    ? cur.levels.filter((x) => x !== lvl)
+                                    : [...cur.levels, lvl];
+                                  return {
+                                    ...cur,
+                                    levels: next.length > 0 ? next : [lvl],
+                                  };
+                                })
+                              }
+                              className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                                on
+                                  ? 'border-stone-900 bg-stone-900 text-white'
+                                  : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+                              }`}
+                            >
+                              {t.common.puzzleLevels[lvl]}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <span className="text-[11px] font-bold text-stone-600">
+                        {L.stageLabel}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {PUZZLE_STAGES.map((st) => {
+                          const on = activeItem.stage === st;
+                          return (
+                            <button
+                              key={st}
+                              type="button"
+                              onClick={() =>
+                                updateItem(activeItem.parsed.id, (cur) => ({
                                   ...cur,
-                                  levels: next.length > 0 ? next : [lvl],
-                                };
-                              })
-                            }
-                            className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                              on
-                                ? 'border-stone-900 bg-stone-900 text-white'
-                                : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
-                            }`}
-                          >
-                            {t.common.puzzleLevels[lvl]}
-                          </button>
-                        );
-                      })}
+                                  stage: st,
+                                }))
+                              }
+                              className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                                on
+                                  ? 'border-amber-700 bg-amber-600 text-white'
+                                  : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+                              }`}
+                            >
+                              {t.author.tagging.stages[st]}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="space-y-1">
-                    <span className="text-[11px] font-bold text-stone-600">
-                      {L.stageLabel}
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {PUZZLE_STAGES.map((st) => {
-                        const on = activeItem.stage === st;
-                        return (
-                          <button
-                            key={st}
-                            type="button"
-                            onClick={() =>
-                              updateItem(activeItem.parsed.id, (cur) => ({
-                                ...cur,
-                                stage: st,
-                              }))
-                            }
-                            className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                              on
-                                ? 'border-amber-700 bg-amber-600 text-white'
-                                : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
-                            }`}
-                          >
-                            {t.author.tagging.stages[st]}
-                          </button>
-                        );
-                      })}
+                    <div className="space-y-1">
+                      <span className="text-[11px] font-bold text-stone-600">
+                        {L.topicsLabel}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {PUZZLE_TOPICS.map((tp) => {
+                          const on = activeItem.topics.includes(tp);
+                          return (
+                            <button
+                              key={tp}
+                              type="button"
+                              onClick={() =>
+                                updateItem(activeItem.parsed.id, (cur) => {
+                                  const next = on
+                                    ? cur.topics.filter((x) => x !== tp)
+                                    : [...cur.topics, tp];
+                                  return {
+                                    ...cur,
+                                    topics: next.length > 0 ? next : [tp],
+                                  };
+                                })
+                              }
+                              className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                                on
+                                  ? 'border-emerald-700 bg-emerald-600 text-white'
+                                  : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+                              }`}
+                            >
+                              {t.author.tagging.topics[tp]}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="space-y-1">
-                    <span className="text-[11px] font-bold text-stone-600">
-                      {L.topicsLabel}
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {PUZZLE_TOPICS.map((tp) => {
-                        const on = activeItem.topics.includes(tp);
-                        return (
-                          <button
-                            key={tp}
-                            type="button"
-                            onClick={() =>
-                              updateItem(activeItem.parsed.id, (cur) => {
-                                const next = on
-                                  ? cur.topics.filter((x) => x !== tp)
-                                  : [...cur.topics, tp];
-                                return {
-                                  ...cur,
-                                  topics: next.length > 0 ? next : [tp],
-                                };
-                              })
-                            }
-                            className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                              on
-                                ? 'border-emerald-700 bg-emerald-600 text-white'
-                                : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
-                            }`}
-                          >
-                            {t.author.tagging.topics[tp]}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {items.length > 1 && (
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleApplyTagsToAll(false)}
-                        className="cursor-pointer rounded-lg border border-stone-300 bg-stone-50 px-3 py-1.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
-                      >
-                        🏷️ {L.applyTagsAllBtn}
-                      </button>
-                      {(queueSearch.trim() || queueStatusFilter !== 'all') &&
-                        filteredQueueItems.length > 0 &&
-                        filteredQueueItems.length < items.length && (
+                    {items.length > 1 && (
+                      <div className="flex flex-wrap gap-2 border-t border-stone-100 pt-3">
+                        {checkedIds.size > 0 && (
                           <button
                             type="button"
-                            onClick={() => handleApplyTagsToAll(true)}
-                            className="cursor-pointer rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100"
+                            onClick={() => handleApplyTagsToScope('checked')}
+                            className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11px] font-semibold text-amber-950 hover:bg-amber-100"
                           >
                             🏷️{' '}
                             {locale === 'zh'
-                              ? `仅套用到当前筛选 (${filteredQueueItems.length} 题)`
-                              : `Apply to filtered (${filteredQueueItems.length})`}
+                              ? `套用到已选 (${checkedIds.size} 题)`
+                              : `Apply to Selected (${checkedIds.size})`}
                           </button>
                         )}
-                    </div>
-                  )}
-                </div>
+                        <button
+                          type="button"
+                          onClick={() => handleApplyTagsToScope('all')}
+                          className="cursor-pointer rounded-lg border border-stone-300 bg-stone-50 px-3 py-1.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-100"
+                        >
+                          🏷️ {L.applyTagsAllBtn}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </section>
           )}
