@@ -588,4 +588,16 @@ test('parseUnansweredSgfItem extracts original Guanzipu branches even with wrapp
   assert.equal(item.originalBranches?.[0].hintOutcome, 'right');
   assert.equal(item.originalBranches?.[1].firstGtp, 'P17');
   assert.equal(item.originalBranches?.[1].hintOutcome, 'wrong');
+
+  // Pattern 2: Real Guanzipu 1.sgf with stale `PL[B]` header but White plays first (`;W[rh]`) + 上卷 volume detection
+  const realGuanzipu =
+    '(;AW[rb][qf][qh][qi][qj][pj][pl][ql][rl]AB[qc][pd][qe][rd][pf][of][oh][ph][oi][nj][nk][nl][om][pm][qm][rm][qk][rg]PL[B]GN[官子谱上卷第1题];W[rh];B[rk];W[sk];B[sh];W[rf]C[妙甚])';
+  const g1 = parseUnansweredSgfItem('1.sgf', realGuanzipu);
+  assert.equal(g1.title, '官子谱上卷第1题');
+  assert.equal(g1.toPlay, 'W');
+  assert.equal(g1.originalBranches?.length, 1);
+  assert.equal(g1.originalBranches?.[0].firstGtp, 'S12');
+  assert.equal(g1.originalBranches?.[0].moves.length, 5);
+  assert.equal(g1.originalBranches?.[0].comment, '妙甚');
+  assert.equal(extractVolumeKey(g1.title), '上卷');
 });

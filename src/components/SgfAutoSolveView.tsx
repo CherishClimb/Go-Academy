@@ -1562,10 +1562,12 @@ export function SgfAutoSolveView() {
       };
     }
     const movesToPlay = activeVariationMoves.slice(0, playStep);
+    const replayStartColor =
+      movesToPlay[0]?.color ?? activeItem.parsed.toPlay;
     const replayed = replayVariationToStep(
       activeItem.parsed.boardSize,
       activeItem.parsed.stones,
-      activeItem.parsed.toPlay,
+      replayStartColor,
       movesToPlay.map((m) => ({
         type: 'play' as const,
         x: m.x,
@@ -1597,13 +1599,27 @@ export function SgfAutoSolveView() {
 
   const branchMarkers: BoardBranchMarker[] = useMemo(() => {
     if (!activeItem || playStep > 0 || recordingManual) return [];
-    return activeItem.candidates.map((c, idx) => ({
+    const markers: BoardBranchMarker[] = activeItem.candidates.map((c, idx) => ({
       x: c.x,
       y: c.y,
       label: String.fromCharCode(65 + idx),
       outcome: c.outcome,
     }));
-  }, [activeItem, playStep, recordingManual]);
+    // Also show original SGF's primary first move marker ("原") on the board if not already covered
+    const orig = activeItem.parsed.originalBranches?.[0];
+    if (
+      orig &&
+      !markers.some((m) => m.x === orig.firstX && m.y === orig.firstY)
+    ) {
+      markers.push({
+        x: orig.firstX,
+        y: orig.firstY,
+        label: locale === 'zh' ? '原' : 'O',
+        outcome: orig.hintOutcome === 'wrong' ? 'wrong' : 'right',
+      });
+    }
+    return markers;
+  }, [activeItem, playStep, recordingManual, locale]);
 
   const activeFocusBox = useMemo(() => {
     if (!activeItem) return undefined;
@@ -2920,7 +2936,10 @@ export function SgfAutoSolveView() {
                     moveNumbers={playbackSnapshot?.moveNumbers ?? []}
                     lastMove={playbackSnapshot?.lastMove ?? null}
                     interactive={
-                      pickingBox || recordingManual || activeItem.candidates.length > 0
+                      pickingBox ||
+                      recordingManual ||
+                      activeItem.candidates.length > 0 ||
+                      Boolean(activeItem.parsed.originalBranches?.length)
                     }
                     activeTool={pickingBox ? 'box' : undefined}
                     onPointAction={(x, y) => {
@@ -2956,6 +2975,17 @@ export function SgfAutoSolveView() {
                         setActiveOrigBranchIdx(null);
                         setActiveCandIdx(idx);
                         setActiveVarIdx(0);
+                        setPlayStep(1);
+                        return;
+                      }
+                      const origIdx = (
+                        activeItem.parsed.originalBranches ?? []
+                      ).findIndex((b) => b.firstX === x && b.firstY === y);
+                      if (origIdx >= 0) {
+                        playStoneClick();
+                        setActiveCandIdx(null);
+                        setActiveVarIdx(0);
+                        setActiveOrigBranchIdx(origIdx);
                         setPlayStep(1);
                       }
                     }}

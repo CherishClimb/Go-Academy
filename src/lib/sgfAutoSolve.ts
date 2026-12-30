@@ -157,6 +157,11 @@ export function extractVolumeKey(title: string, fileName = ''): string | null {
     if (ch) {
       return `chapter ${Number.parseInt(ch[1], 10)}`;
     }
+    // Also match Chinese classical 上卷/中卷/下卷 (e.g. 官子谱上卷第1题)
+    const cnVol = src.match(/([上中下]卷)/);
+    if (cnVol) {
+      return cnVol[1];
+    }
   }
   return null;
 }
@@ -701,7 +706,9 @@ export function parseUnansweredSgfItem(
       const extracted = extractOriginalSgfBranches(parsed, anchor.id);
       if (extracted.length > 0) {
         originalBranches = extracted;
-        if (!anchor.toPlay && !root.toPlay && extracted[0].moves[0]?.color) {
+        // Classical Chinese SGF books (e.g. 官子谱) frequently leave a stale default `PL[B]`
+        // header even when move 1 is `;W[rh]`. The actual first move color is authoritative!
+        if (extracted[0].moves[0]?.color) {
           toPlay = extracted[0].moves[0].color;
         }
       }
