@@ -15,6 +15,7 @@ import {
   mapPuzzleLevelToTsumegoRank,
   parseCollectionExportJson,
   parseSgfCollectionText,
+  parseSolvedJsonForPoolImport,
   parseUnansweredSgfItem,
   slugifyCollectionId,
   suggestLevelsForVolumes,
@@ -703,4 +704,84 @@ test('buildDraftFromSolvedCandidates uses deterministic book IDs and preserves c
   });
   assert.equal(draft.id, 'book-guanzipu-0007');
   assert.deepEqual(draft.focusBox, customBox);
+});
+
+test('parseSolvedJsonForPoolImport converts both Fun with Tsumego JSON array and Academy progress JSON into classical book packs', () => {
+  const item = parseUnansweredSgfItem(
+    'guanzipu_001.sgf',
+    '(;FF[4]GM[1]SZ[19]PL[B]AB[qd][pe][qe]AW[pd][pc][qc])'
+  );
+  const cands = extractCandidatesFromKataGo(19, item.stones, 'B', [
+    { gtp: 'S17', x: 17, y: 2, winrate: 95.0, scoreLead: 8.0, pv: ['S17', 'S18', 'R18'] },
+    { gtp: 'P17', x: 14, y: 2, winrate: 12.0, scoreLead: -10.0, pv: ['P17', 'S17'] },
+  ]);
+  const meta = {
+    id: 'guanzipu',
+    title: '官子谱',
+    author: '过百龄',
+    description: '',
+    licenseScope: 'public_domain_classical' as const,
+  };
+
+  // 1) Native Fun with Tsumego canonical JSON array (`*_tsumego.json`)
+  const { puzzles } = buildFunWithTsumegoExport({
+    meta,
+    items: [
+      {
+        parsed: item,
+        title: '官子谱上卷第1题',
+        objective: '黑先',
+        levels: ['1d-3d'],
+        stage: '收官',
+        topics: ['官子'],
+        kataResult: null,
+        candidates: cands,
+      },
+    ],
+  });
+  const fromTsumego = parseSolvedJsonForPoolImport(
+    JSON.stringify(puzzles),
+    'guanzipu_tsumego.json',
+    'zh'
+  );
+  assert.ok(fromTsumego);
+  assert.equal(fromTsumego.drafts.length, 1);
+  assert.equal(fromTsumego.drafts[0].poolSection, 'classical');
+  assert.equal(fromTsumego.drafts[0].stones.length, 6);
+  assert.equal(fromTsumego.drafts[0].rightMoves.length, 1);
+  assert.equal(fromTsumego.drafts[0].wrongMoves.length, 1);
+  assert.equal(fromTsumego.drafts[0].moves?.length, 2);
+
+  // 2) Academy progress JSON (`fun-with-tsumego-collection`)
+  const progressObj = buildCollectionExport({
+    meta,
+    items: [
+      {
+        parsed: item,
+        title: '官子谱上卷第1题',
+        objective: '黑先',
+        levels: ['1d-3d'],
+        stage: '收官',
+        topics: ['官子'],
+        kataResult: null,
+        candidates: cands,
+      },
+    ],
+    onlySolved: false,
+  });
+  const fromProgress = parseSolvedJsonForPoolImport(
+    JSON.stringify(progressObj),
+    'guanzipu_progress.json',
+    'zh'
+  );
+  assert.ok(fromProgress);
+  assert.equal(fromProgress.collectionTitle, '官子谱');
+  assert.equal(fromProgress.drafts.length, 1);
+  assert.equal(fromProgress.drafts[0].id, 'book-guanzipu-0001');
+
+  // 3) Legacy `{ puzzles: [...] }` returns null so caller uses legacy review modal
+  assert.equal(
+    parseSolvedJsonForPoolImport(JSON.stringify({ puzzles: [] }), 'legacy_solved.json'),
+    null
+  );
 });

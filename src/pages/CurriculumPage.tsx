@@ -44,6 +44,7 @@ import {
   PUZZLE_TOPICS,
 } from '../lib/puzzleTags';
 import { parseSgf, type ParsedSgf } from '../lib/sgf';
+import { parseSolvedJsonForPoolImport } from '../lib/sgfAutoSolve';
 import {
   assignLectureToClass,
   subscribeToClassesForUser,
@@ -2672,7 +2673,7 @@ export function ProblemPoolView({
         kind,
         level: levelFilter === 'all' ? undefined : levelFilter,
         stage: stageFilter === 'all' ? undefined : stageFilter,
-        maxResults: 1000,
+        maxResults: 3000,
       });
       setPool(items);
     } catch (err: unknown) {
@@ -2738,6 +2739,47 @@ export function ProblemPoolView({
     setError(null);
     try {
       const rawText = (await file.text()).replace(/^\uFEFF/, '');
+
+      // 1) Support direct import of Fun with Tsumego JSON (`*_tsumego.json`) OR Academy collection JSON (`*_progress.json` / `*_solved.json`)!
+      const bookImport = parseSolvedJsonForPoolImport(rawText, file.name, locale);
+      if (bookImport) {
+        if (!uid) {
+          throw new Error(
+            locale === 'zh' ? '请先登录后再导入题库。' : 'Please sign in first.'
+          );
+        }
+        if (bookImport.drafts.length === 0) {
+          throw new Error(
+            locale === 'zh'
+              ? `文件共 ${bookImport.totalInFile} 题，但还没有已标注答案的题目可导入。`
+              : `File has ${bookImport.totalInFile} problem(s) but 0 solved problems to import.`
+          );
+        }
+        const ok = window.confirm(
+          locale === 'zh'
+            ? `检测到题包「${bookImport.collectionTitle}」：共 ${bookImport.drafts.length} 道已标注题${bookImport.skippedUnsolved > 0 ? `（自动跳过 ${bookImport.skippedUnsolved} 道未解题）` : ''}。\n\n确定直接作为独立书目收录到「📚 经典死活名谱」吗？（重复导入会自动原地更新，不会产生重复题）`
+            : `Detected book pack "${bookImport.collectionTitle}" (${bookImport.drafts.length} solved problem(s)). Import directly into Classical Books?`
+        );
+        if (!ok) return;
+
+        setImporting(true);
+        try {
+          const saved = await saveBatchToPool(bookImport.drafts, uid);
+          await fetchPool();
+          setSectionTab('classical');
+          setActiveBookId(bookImport.collectionId);
+          setFeedback(
+            locale === 'zh'
+              ? `✅ 已成功将 ${saved} 道题目作为独立书目「${bookImport.collectionTitle}」导入「📚 经典死活名谱」！`
+              : `✅ Imported ${saved} problem(s) as "${bookImport.collectionTitle}" into Classical Books!`
+          );
+        } finally {
+          setImporting(false);
+        }
+        return;
+      }
+
+      // 2) Legacy Academy variation review pack (`{ puzzles: [...] }` or `AuthorDraftPuzzle[]`)
       let puzzles: AuthorDraftPuzzle[];
       try {
         puzzles = parsePuzzlePack(rawText).puzzles;
@@ -2752,7 +2794,11 @@ export function ProblemPoolView({
         ) {
           puzzles = (parsed as { puzzles: AuthorDraftPuzzle[] }).puzzles;
         } else {
-          throw new Error('Expected a *_solved.json pack with a puzzles array.');
+          throw new Error(
+            locale === 'zh'
+              ? '无法识别该 JSON 格式：支持 Fun with Tsumego 题包 (*_tsumego.json)、进度存档 (*_progress.json) 或旧版题包 (*_solved.json)。'
+              : 'Unsupported JSON format: expected *_tsumego.json, *_progress.json, or *_solved.json.'
+          );
         }
       }
       if (puzzles.length === 0) {
@@ -2761,7 +2807,7 @@ export function ProblemPoolView({
       setReviewingVariations(puzzles);
     } catch (err: unknown) {
       setError(
-        err instanceof Error ? err.message : 'Failed to parse variations JSON.'
+        err instanceof Error ? err.message : 'Failed to parse JSON file.'
       );
     }
   }
@@ -3113,10 +3159,19 @@ export function ProblemPoolView({
               />
               <button
                 type="button"
+                disabled={importing}
                 onClick={() => varInputRef.current?.click()}
-                className="cursor-pointer rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                className="cursor-pointer rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
               >
-                {t.curriculum.pool.importVarBtn}
+                {importing
+                  ? locale === 'zh'
+                    ? '正在导入题包…'
+                    : 'Importing…'
+                  : locale === 'zh'
+                    ? '+ 导入题集 / JSON'
+                    : locale === 'de'
+                      ? '+ Aufgaben-JSON importieren'
+                      : '+ Import Solved JSON'}
               </button>
             </>
           )}

@@ -2001,3 +2001,133 @@ export function buildSolvedCollectionSgf(params: {
     count: sgfBlocks.length,
   };
 }
+
+export interface ParsedPoolCollectionImport {
+  collectionId: string;
+  collectionTitle: string;
+  collectionAuthor: string;
+  totalInFile: number;
+  skippedUnsolved: number;
+  drafts: AuthorDraftPuzzle[];
+}
+
+function isFunWithTsumegoArrayElement(val: unknown): boolean {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const obj = val as Record<string, unknown>;
+  return (
+    Array.isArray(obj.blackStones) ||
+    Array.isArray(obj.whiteStones) ||
+    obj.playerToMove === 'B' ||
+    obj.playerToMove === 'W'
+  );
+}
+
+/**
+ * Detects and converts EITHER:
+ *  1) Fun with Tsumego native canonical JSON array (`*_tsumego.json`, `[...]`)
+ *  2) Academy auto-solve collection/progress JSON (`*_progress.json` / `*_solved.json`, `{ format: 'fun-with-tsumego-collection', problems: [...] }`)
+ * directly into independent `📚 经典死活名谱` `AuthorDraftPuzzle[]` ready for `saveBatchToPool`.
+ *
+ * Returns `null` for legacy Academy `{ puzzles: [...] }` packs so the caller can route them
+ * to `VariationReviewModal` as before.
+ */
+export function parseSolvedJsonForPoolImport(
+  rawText: string,
+  fileName = '',
+  locale: 'zh' | 'en' | 'de' = 'zh'
+): ParsedPoolCollectionImport | null {
+  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  const parsed: unknown = JSON.parse(cleaned);
+
+  const isCollectionObj =
+    Boolean(parsed) &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    (parsed as Record<string, unknown>).format === 'fun-with-tsumego-collection' &&
+    Array.isArray((parsed as Record<string, unknown>).problems);
+
+  const isTsumegoArray =
+    Array.isArray(parsed) &&
+    parsed.length > 0 &&
+    parsed.some(isFunWithTsumegoArrayElement);
+
+  if (!isCollectionObj && !isTsumegoArray) {
+    return null;
+  }
+
+  const { meta, problems } = parseCollectionExportJson(cleaned);
+  const fallbackTitleFromFile = fileName
+    .replace(/^.*[/\\]/, '')
+    .replace(/(?:_tsumego|_progress|_solved)?\.json$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .trim();
+
+  const effectiveTitle =
+    meta.title &&
+    meta.title !== 'Imported Tsumego Pack' &&
+    meta.title !== 'Untitled Collection'
+      ? meta.title
+      : fallbackTitleFromFile || meta.title || 'Classical Tsumego Book';
+  const effectiveId = slugifyCollectionId(
+    meta.id && meta.id !== 'imported-tsumego-pack' && meta.id !== 'collection'
+      ? meta.id
+      : effectiveTitle
+  );
+
+  const drafts: AuthorDraftPuzzle[] = [];
+  let skippedUnsolved = 0;
+
+  problems.forEach((prob, idx) => {
+    const cands = prob.candidates ?? [];
+    if (cands.length === 0) {
+      skippedUnsolved += 1;
+      return;
+    }
+
+    const parsedItem: ParsedSgfSolveItem = {
+      id: prob.id,
+      fileName: prob.fileName ?? `${prob.id}.sgf`,
+      title: prob.title,
+      boardSize: prob.boardSize,
+      stones: prob.stones,
+      toPlay: prob.toPlay,
+      comment: prob.objective,
+      hasExistingBranches: false,
+      existingMoveCount: 0,
+      rawSgf: '',
+    };
+
+    const draft = buildDraftFromSolvedCandidates({
+      item: parsedItem,
+      candidates: cands,
+      title: prob.title,
+      objective: prob.objective,
+      levels: prob.levels,
+      stage: prob.stage,
+      topics: prob.topics,
+      customFocusBox: prob.focusBox ?? null,
+      collection: {
+        id: effectiveId,
+        title: effectiveTitle,
+        author: meta.author || undefined,
+        index: idx + 1,
+      },
+      locale,
+    });
+
+    // Preserve the full original variation tree if the JSON already contained a rich `moves` tree
+    if (prob.moves && prob.moves.length > 0) {
+      draft.moves = prob.moves;
+    }
+    drafts.push(draft);
+  });
+
+  return {
+    collectionId: effectiveId,
+    collectionTitle: effectiveTitle,
+    collectionAuthor: meta.author,
+    totalInFile: problems.length,
+    skippedUnsolved,
+    drafts,
+  };
+}
