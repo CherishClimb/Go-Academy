@@ -358,7 +358,59 @@ export async function fetchPuzzlesByIds(
 
 export async function deletePuzzleFromPool(puzzleId: string): Promise<void> {
   const firestore = requireDb();
-  await deleteDoc(doc(firestore, 'problemPool', puzzleId));
+  await deleteDoc(doc(firestore, 'problemPool', toPoolDocId(puzzleId)));
+}
+
+/**
+ * Deletes an arbitrary list of problemPool documents in safe batches of 400.
+ */
+export async function deletePuzzlesBatchFromPool(
+  puzzleIds: readonly string[]
+): Promise<number> {
+  const uniqueIds = Array.from(
+    new Set(puzzleIds.map((id) => toPoolDocId(id)).filter(Boolean))
+  );
+  if (uniqueIds.length === 0) return 0;
+  const firestore = requireDb();
+  const CHUNK = 400;
+  let deleted = 0;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+    const slice = uniqueIds.slice(i, i + CHUNK);
+    const batch = writeBatch(firestore);
+    for (const docId of slice) {
+      batch.delete(doc(firestore, 'problemPool', docId));
+      deleted += 1;
+    }
+    await batch.commit();
+  }
+  return deleted;
+}
+
+/**
+ * Deletes EVERY puzzle belonging to a classical book pack (`collectionId`),
+ * querying Firestore directly so no puzzle is missed by client-side filters or pagination caps.
+ */
+export async function deleteClassicalBookFromPool(
+  collectionId: string,
+  fallbackIds: readonly string[] = []
+): Promise<{ deletedCount: number; deletedIds: string[] }> {
+  const firestore = requireDb();
+  const idSet = new Set<string>(fallbackIds.map((id) => toPoolDocId(id)).filter(Boolean));
+  const cleanColId = collectionId.trim();
+  if (cleanColId && cleanColId !== 'classical-misc') {
+    const snap = await getDocs(
+      query(
+        collection(firestore, 'problemPool'),
+        where('collectionId', '==', cleanColId)
+      )
+    );
+    for (const d of snap.docs) {
+      idSet.add(d.id);
+    }
+  }
+  const allIds = Array.from(idSet);
+  const deletedCount = await deletePuzzlesBatchFromPool(allIds);
+  return { deletedCount, deletedIds: allIds };
 }
 
 /**

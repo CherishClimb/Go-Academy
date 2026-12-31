@@ -87,7 +87,9 @@ import {
 } from '../services/originalGameService';
 import {
   batchUpdatePoolLevels,
+  deleteClassicalBookFromPool,
   deletePuzzleFromPool,
+  deletePuzzlesBatchFromPool,
   fetchPuzzlesByIds,
   queryProblemPool,
   saveBatchToPool,
@@ -3122,18 +3124,143 @@ export function ProblemPoolView({
     }
   }
 
+  function listReferencingLectureTitles(puzzleIds: readonly string[]): string[] {
+    const titles = new Set<string>();
+    for (const pid of puzzleIds) {
+      for (const lec of lecturesByPuzzleId.get(pid) ?? []) {
+        titles.add(lec.title);
+      }
+    }
+    return Array.from(titles);
+  }
+
   async function handleDeleteFromPool(puzzle: PoolPuzzleDoc) {
+    const refLectures = listReferencingLectureTitles([puzzle.id]);
+    const refWarn =
+      refLectures.length > 0
+        ? locale === 'zh'
+          ? `\n\n⚠️ 注意：该题正被 ${refLectures.length} 份讲义引用（${refLectures.slice(0, 5).join('、')}${refLectures.length > 5 ? '…' : ''}），删除后将从这些讲义中消失！`
+          : `\n\n⚠️ Warning: Referenced by ${refLectures.length} lecture(s): ${refLectures.slice(0, 5).join(', ')}.`
+        : '';
+    const ok = window.confirm(
+      locale === 'zh'
+        ? `确定从题库池永久删除「${puzzle.title}」吗？${refWarn}`
+        : `Permanently delete "${puzzle.title}" from the Problem Pool?${refWarn}`
+    );
+    if (!ok) return;
+
     setBusy(true);
     setFeedback(null);
     try {
       await deletePuzzleFromPool(puzzle.id);
       setPool((prev) => prev.filter((item) => item.id !== puzzle.id));
+      setSelectedPoolIds((prev) => {
+        if (!prev.has(puzzle.id)) return prev;
+        const next = new Set(prev);
+        next.delete(puzzle.id);
+        return next;
+      });
       setFeedback(
         fmt(t.curriculum.pool.deletedFromPoolMsg, { puzzle: puzzle.title })
       );
     } catch (err: unknown) {
       setFeedback(
         `Error: ${err instanceof Error ? err.message : 'Failed to delete puzzle.'}`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleBatchDeleteSelected() {
+    const ids = Array.from(selectedPoolIds);
+    if (ids.length === 0) return;
+    const refLectures = listReferencingLectureTitles(ids);
+    const refWarn =
+      refLectures.length > 0
+        ? locale === 'zh'
+          ? `\n\n⚠️ 注意：其中有题目正被 ${refLectures.length} 份讲义引用（${refLectures.slice(0, 5).join('、')}${refLectures.length > 5 ? '…' : ''}）！`
+          : `\n\n⚠️ Warning: Some selected puzzles are used in ${refLectures.length} lecture(s): ${refLectures.slice(0, 5).join(', ')}.`
+        : '';
+    const ok = window.confirm(
+      locale === 'zh'
+        ? `确定从题库池永久删除已选中的 ${ids.length} 道题目吗？此操作不可撤销。${refWarn}`
+        : `Permanently delete ${ids.length} selected puzzle(s) from the Problem Pool? This cannot be undone.${refWarn}`
+    );
+    if (!ok) return;
+
+    setBusy(true);
+    setFeedback(null);
+    setError(null);
+    try {
+      const deleted = await deletePuzzlesBatchFromPool(ids);
+      const removedSet = new Set(ids);
+      setPool((prev) => prev.filter((item) => !removedSet.has(item.id)));
+      setSelectedPoolIds(new Set());
+      setFeedback(
+        locale === 'zh'
+          ? `✅ 已从题库池批量删除 ${deleted} 道题目。`
+          : `✅ Deleted ${deleted} puzzle(s) from the Problem Pool.`
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to batch delete puzzles.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteClassicalBook(book: {
+    id: string;
+    title: string;
+    puzzles: PoolPuzzleDoc[];
+  }) {
+    const knownIds = book.puzzles.map((p) => p.id);
+    const refLectures = listReferencingLectureTitles(knownIds);
+    const refWarn =
+      refLectures.length > 0
+        ? locale === 'zh'
+          ? `\n\n⚠️ 注意：本书有题目正被 ${refLectures.length} 份讲义引用（${refLectures.slice(0, 5).join('、')}${refLectures.length > 5 ? '…' : ''}）！`
+          : `\n\n⚠️ Warning: Puzzles in this book are used in ${refLectures.length} lecture(s): ${refLectures.slice(0, 5).join(', ')}.`
+        : '';
+    const ok = window.confirm(
+      locale === 'zh'
+        ? `确定永久删除整本名谱题包《${book.title}》（当前已加载 ${book.puzzles.length} 题，将一并清空云端该书全部题目）吗？此操作不可撤销。${refWarn}`
+        : `Permanently delete the entire book pack "${book.title}" (${book.puzzles.length} loaded puzzles + any remaining docs in this pack)? This cannot be undone.${refWarn}`
+    );
+    if (!ok) return;
+
+    setBusy(true);
+    setFeedback(null);
+    setError(null);
+    try {
+      const { deletedCount, deletedIds } = await deleteClassicalBookFromPool(
+        book.id,
+        knownIds
+      );
+      const removedSet = new Set(deletedIds);
+      setPool((prev) =>
+        prev.filter(
+          (item) =>
+            !removedSet.has(item.id) &&
+            (book.id === 'classical-misc' || item.collectionId !== book.id)
+        )
+      );
+      setSelectedPoolIds((prev) => {
+        const next = new Set(prev);
+        for (const id of deletedIds) next.delete(id);
+        return next;
+      });
+      if (activeBookId === book.id) setActiveBookId(null);
+      setFeedback(
+        locale === 'zh'
+          ? `✅ 已彻底删除整本名谱题包《${book.title}》（共删除 ${deletedCount} 道题目）。`
+          : `✅ Deleted entire book pack "${book.title}" (${deletedCount} puzzles removed).`
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to delete book pack.'
       );
     } finally {
       setBusy(false);
@@ -3440,11 +3567,21 @@ export function ProblemPoolView({
                 </h3>
               </div>
             </div>
-            <span className="rounded-full bg-amber-600 px-2.5 py-0.5 text-xs font-bold text-white">
-              {locale === 'zh'
-                ? `共 ${activeClassicalBook.puzzles.length} 题`
-                : `${activeClassicalBook.puzzles.length} puzzles`}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="rounded-full bg-amber-600 px-2.5 py-0.5 text-xs font-bold text-white">
+                {locale === 'zh'
+                  ? `共 ${activeClassicalBook.puzzles.length} 题`
+                  : `${activeClassicalBook.puzzles.length} puzzles`}
+              </span>
+              <button
+                type="button"
+                disabled={busy || batchLevelingBook}
+                onClick={() => void handleDeleteClassicalBook(activeClassicalBook)}
+                className="cursor-pointer rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-bold text-red-700 hover:bg-red-50 disabled:opacity-40"
+              >
+                🗑️ {locale === 'zh' ? '删除整本题包' : 'Delete Pack'}
+              </button>
+            </div>
           </div>
 
           {/* One-Click Batch Leveling right inside the Classical Book pack */}
@@ -3752,9 +3889,8 @@ export function ProblemPoolView({
       </div>
       )}
 
-      {/* Multi-Select Batch Add to Lecture Bar */}
-      {lectures.length > 0 &&
-        visiblePool.length > 0 &&
+      {/* Multi-Select Batch Action Bar (Add to Lecture + Batch Delete) */}
+      {visiblePool.length > 0 &&
         (isStudy || sectionTab !== 'classical' || activeClassicalBook) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-2.5 text-xs">
           <div className="flex flex-wrap items-center gap-2">
@@ -3766,12 +3902,27 @@ export function ProblemPoolView({
             <button
               type="button"
               onClick={() =>
-                setSelectedPoolIds(new Set(visiblePool.map((p) => p.id)))
+                setSelectedPoolIds(new Set(pagedVisiblePool.map((p) => p.id)))
               }
               className="cursor-pointer rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100"
             >
-              {t.sgfLibrary.selectAllBtn}
+              {locale === 'zh'
+                ? `选本页 (${pagedVisiblePool.length})`
+                : `Select Page (${pagedVisiblePool.length})`}
             </button>
+            {visiblePool.length > pagedVisiblePool.length && (
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedPoolIds(new Set(visiblePool.map((p) => p.id)))
+                }
+                className="cursor-pointer rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100"
+              >
+                {locale === 'zh'
+                  ? `全选筛选结果 (${visiblePool.length})`
+                  : `Select All (${visiblePool.length})`}
+              </button>
+            )}
             {selectedPoolIds.size > 0 && (
               <button
                 type="button"
@@ -3784,60 +3935,76 @@ export function ProblemPoolView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={batchTargetLectureId}
-              onChange={(e) => setBatchTargetLectureId(e.target.value)}
-              className="max-w-[260px] rounded-lg border border-indigo-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
-            >
-              <option value="">
-                {t.curriculum.pool.batchPickLecturePlaceholder}
-              </option>
-              {lectures.map((lec) => (
-                <option key={lec.id} value={lec.id}>
-                  📘 [{t.common.puzzleLevels[lec.level]}] {lec.title} (
-                  {lec.puzzleIds.length})
-                </option>
-              ))}
-            </select>
+            {lectures.length > 0 && (
+              <>
+                <select
+                  value={batchTargetLectureId}
+                  onChange={(e) => setBatchTargetLectureId(e.target.value)}
+                  className="max-w-[260px] rounded-lg border border-indigo-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-800"
+                >
+                  <option value="">
+                    {t.curriculum.pool.batchPickLecturePlaceholder}
+                  </option>
+                  {lectures.map((lec) => (
+                    <option key={lec.id} value={lec.id}>
+                      📘 [{t.common.puzzleLevels[lec.level]}] {lec.title} (
+                      {lec.puzzleIds.length})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={
+                    batchAdding ||
+                    busy ||
+                    selectedPoolIds.size === 0 ||
+                    !batchTargetLectureId
+                  }
+                  onClick={async () => {
+                    if (selectedPoolIds.size === 0 || !batchTargetLectureId) return;
+                    setBatchAdding(true);
+                    setFeedback(null);
+                    try {
+                      const ids = Array.from(selectedPoolIds);
+                      await addPuzzlesBatchToLecture(batchTargetLectureId, ids);
+                      const targetLec = lectures.find(
+                        (l) => l.id === batchTargetLectureId
+                      );
+                      setSelectedPoolIds(new Set());
+                      onRefreshLectures();
+                      setFeedback(
+                        fmt(t.curriculum.pool.batchAddedToLectureNotice, {
+                          count: ids.length,
+                          lecture: targetLec?.title ?? '',
+                        })
+                      );
+                    } catch (err: unknown) {
+                      setFeedback(
+                        `Error: ${err instanceof Error ? err.message : 'Failed to batch add puzzles.'}`
+                      );
+                    } finally {
+                      setBatchAdding(false);
+                    }
+                  }}
+                  className="cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  📖{' '}
+                  {fmt(t.curriculum.pool.batchAddToLectureBtn, {
+                    count: selectedPoolIds.size,
+                  })}
+                </button>
+              </>
+            )}
             <button
               type="button"
-              disabled={
-                batchAdding ||
-                selectedPoolIds.size === 0 ||
-                !batchTargetLectureId
-              }
-              onClick={async () => {
-                if (selectedPoolIds.size === 0 || !batchTargetLectureId) return;
-                setBatchAdding(true);
-                setFeedback(null);
-                try {
-                  const ids = Array.from(selectedPoolIds);
-                  await addPuzzlesBatchToLecture(batchTargetLectureId, ids);
-                  const targetLec = lectures.find(
-                    (l) => l.id === batchTargetLectureId
-                  );
-                  setSelectedPoolIds(new Set());
-                  onRefreshLectures();
-                  setFeedback(
-                    fmt(t.curriculum.pool.batchAddedToLectureNotice, {
-                      count: ids.length,
-                      lecture: targetLec?.title ?? '',
-                    })
-                  );
-                } catch (err: unknown) {
-                  setFeedback(
-                    `Error: ${err instanceof Error ? err.message : 'Failed to batch add puzzles.'}`
-                  );
-                } finally {
-                  setBatchAdding(false);
-                }
-              }}
-              className="cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
+              disabled={busy || batchAdding || selectedPoolIds.size === 0}
+              onClick={() => void handleBatchDeleteSelected()}
+              className="cursor-pointer rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-bold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              📖{' '}
-              {fmt(t.curriculum.pool.batchAddToLectureBtn, {
-                count: selectedPoolIds.size,
-              })}
+              🗑️{' '}
+              {locale === 'zh'
+                ? `批量删除已选 (${selectedPoolIds.size})`
+                : `Delete Selected (${selectedPoolIds.size})`}
             </button>
           </div>
         </div>
@@ -3921,13 +4088,23 @@ export function ProblemPoolView({
                   </div>
                 </div>
 
-                <div className="mt-4 flex items-center justify-between border-t border-stone-100 pt-2.5 text-xs font-bold text-amber-800">
+                <div className="mt-4 flex items-center justify-between gap-2 border-t border-stone-100 pt-2.5 text-xs font-bold text-amber-800">
                   <span>
                     {locale === 'zh'
-                      ? '按原书顺序浏览与编入讲义'
-                      : 'Browse in book order & add to lectures'}
+                      ? '按原书顺序浏览与编入讲义 →'
+                      : 'Browse in book order →'}
                   </span>
-                  <span className="transition group-hover:translate-x-0.5">→</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDeleteClassicalBook(book);
+                    }}
+                    className="cursor-pointer rounded-md border border-red-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-red-600 hover:bg-red-50 disabled:opacity-40"
+                  >
+                    🗑️ {locale === 'zh' ? '删除整本' : 'Delete'}
+                  </button>
                 </div>
               </div>
             ))}
