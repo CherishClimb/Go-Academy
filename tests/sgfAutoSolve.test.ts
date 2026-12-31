@@ -529,12 +529,16 @@ test('buildFunWithTsumegoExport emits canonical Fun with Tsumego JSON array with
   // Intermediate node should omit duplicated comment to keep JSON tiny
   assert.equal(p.moves[0].children[0].comment, undefined);
 
-  // Verify round-trip back into Academy resume parser
+  // Verify round-trip back into Academy resume parser (MUST reconstruct candidates so status stays 'solved'!)
   const resumed = parseCollectionExportJson(JSON.stringify(puzzles));
   assert.equal(resumed.problems.length, 1);
   assert.equal(resumed.problems[0].toPlay, 'B');
   assert.equal(resumed.problems[0].levels[0], '8k-4k');
   assert.equal(resumed.problems[0].stones.length, 6);
+  assert.equal(resumed.problems[0].status, 'solved');
+  assert.equal(resumed.problems[0].candidates?.length, 2);
+  assert.equal(resumed.problems[0].candidates?.[0].outcome, 'right');
+  assert.equal(resumed.problems[0].candidates?.[1].outcome, 'wrong');
 
   // Also test rank mapping coverage
   assert.deepEqual(mapPuzzleLevelToTsumegoRank('beginner'), {
@@ -665,4 +669,38 @@ test('extractCandidatesFromKataGo ranks higher-score endgame moves (A7 +4.0, B3 
   assert.equal(cands[3].outcome, 'wrong');
   assert.equal(cands[4].gtp, 'B2');
   assert.equal(cands[4].outcome, 'wrong');
+});
+
+test('original branch outcome parser avoids false-positive 活/杀 tags and handles 正解 with 错误 explanation', () => {
+  const sgf =
+    '(;GM[1]FF[4]SZ[19]AB[qd][pe][qe]AW[pd][pc][qc]' +
+    '(;B[rc]C[正解：白若错误则黑活];W[rb])' +
+    '(;B[oc]C[白净活，黑棋被杀];W[rc]))';
+  const item = parseUnansweredSgfItem('tricky_comments.sgf', sgf);
+  assert.equal(item.originalBranches?.length, 2);
+  assert.equal(item.originalBranches?.[0].hintOutcome, 'right');
+  // Bare 活/杀 without 正解 must NOT be tagged as 'right'!
+  assert.equal(item.originalBranches?.[1].hintOutcome, 'unknown');
+});
+
+test('buildDraftFromSolvedCandidates uses deterministic book IDs and preserves customFocusBox', () => {
+  const item = parseUnansweredSgfItem(
+    'guanzipu_001.sgf',
+    '(;FF[4]GM[1]SZ[19]PL[W]AB[qd][pe]AW[pd][pc])'
+  );
+  const cands = extractCandidatesFromKataGo(19, item.stones, 'W', [
+    { gtp: 'S17', x: 17, y: 2, winrate: 60.0, scoreLead: 2.0, pv: ['S17'] },
+  ]);
+  const customBox = { minX: 12, maxX: 18, minY: 0, maxY: 6 };
+  const draft = buildDraftFromSolvedCandidates({
+    item,
+    candidates: cands,
+    levels: ['1d-3d'],
+    stage: '收官',
+    topics: ['官子'],
+    customFocusBox: customBox,
+    collection: { id: 'guanzipu', title: '官子谱', author: '过百龄', index: 7 },
+  });
+  assert.equal(draft.id, 'book-guanzipu-0007');
+  assert.deepEqual(draft.focusBox, customBox);
 });

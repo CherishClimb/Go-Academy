@@ -103,11 +103,11 @@ export async function checkPositionWhatIf(params: {
   const controller = new AbortController();
   const timeoutMs = params.expandTree
     ? isGpu
-      ? 90000
-      : 55000
+      ? 120000
+      : 60000
     : isGpu
-      ? 45000
-      : 22000;
+      ? 95000
+      : 28000;
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   const onExternalAbort = () => controller.abort();
   if (params.signal) {

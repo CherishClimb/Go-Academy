@@ -498,19 +498,26 @@ function inferOriginalBranchOutcome(
   isFirstBranch: boolean
 ): VariationOutcome {
   const lower = comment.toLowerCase();
-  if (
-    /\b(wrong|fail|failure|incorrect|bad|mistake)\b/.test(lower) ||
-    /失败|错解|错误|不行|失败图|恶手/.test(comment) ||
-    Boolean(extraProps?.BM)
-  ) {
+  const hasExplicitRight =
+    /正解图|正解|正确|正着|妙手/.test(comment) ||
+    /\b(right|correct|solved|solution|best)\b/.test(lower) ||
+    Boolean(extraProps?.TE || extraProps?.IT);
+  const hasExplicitWrong =
+    /失败图|失败|错解|错误|不行|恶手|坏着/.test(comment) ||
+    /\b(wrong|fail|failure|incorrect|mistake|bad)\b/.test(lower) ||
+    Boolean(extraProps?.BM);
+  const isVariationOnly = /变化图|参考图|变化/.test(comment) || /\bvariation\b/.test(lower);
+
+  // If a branch explicitly declares itself 正解图/正解/RIGHT even while explaining opponent's mistake
+  // (e.g. "正解：白若错误则黑活"), explicit right header wins unless explicit failure title leads!
+  if (hasExplicitRight && !/^(?:失败|错解|错误|wrong|fail)/i.test(comment.trim())) {
+    return 'right';
+  }
+  if (hasExplicitWrong) {
     return 'wrong';
   }
-  if (
-    /\b(right|correct|solved|success|good|best)\b/.test(lower) ||
-    /正解|正确|活|杀|成功|妙手/.test(comment) ||
-    Boolean(extraProps?.TE || extraProps?.IT)
-  ) {
-    return 'right';
+  if (isVariationOnly) {
+    return 'unknown';
   }
   return isFirstBranch ? 'right' : 'unknown';
 }
@@ -707,9 +714,11 @@ export function parseUnansweredSgfItem(
       if (extracted.length > 0) {
         originalBranches = extracted;
         // Classical Chinese SGF books (e.g. 官子谱) frequently leave a stale default `PL[B]`
-        // header even when move 1 is `;W[rh]`. The actual first move color is authoritative!
-        if (extracted[0].moves[0]?.color) {
-          toPlay = extracted[0].moves[0].color;
+        // header even when move 1 is `;W[rh]`. Prefer the primary right branch's first move color!
+        const primaryBranch =
+          extracted.find((b) => b.hintOutcome === 'right') ?? extracted[0];
+        if (primaryBranch.moves[0]?.color) {
+          toPlay = primaryBranch.moves[0].color;
         }
       }
     } else if (!anchor.toPlay && !root.toPlay && anchor.children.length > 0) {
@@ -1076,6 +1085,7 @@ export function buildDraftFromSolvedCandidates(params: {
   levels: readonly PuzzleLevel[];
   stage: PuzzleStage;
   topics: readonly PuzzleTopic[];
+  customFocusBox?: FocusBox | null;
   collection?: {
     id: string;
     title: string;
@@ -1155,7 +1165,9 @@ export function buildDraftFromSolvedCandidates(params: {
   const allExtraPts = candidates.flatMap((c) =>
     c.moves.map((m) => ({ x: m.x, y: m.y }))
   );
-  const focusBox = computeAutoFocusBox(item.boardSize, item.stones, allExtraPts);
+  const focusBox =
+    params.customFocusBox ??
+    computeAutoFocusBox(item.boardSize, item.stones, allExtraPts);
 
   const turnLabel =
     item.toPlay === 'B'
@@ -1186,8 +1198,12 @@ export function buildDraftFromSolvedCandidates(params: {
       : `正解 ${top.gtp}（先手胜率 ${top.winrate.toFixed(1)}%，目数 ${top.scoreLead >= 0 ? '+' : ''}${top.scoreLead.toFixed(1)}）`
     : undefined;
 
+  const deterministicId = params.collection
+    ? `book-${slugifyCollectionId(params.collection.id)}-${String(params.collection.index).padStart(4, '0')}`
+    : `sgfsolve-${item.id}`;
+
   return {
-    id: `sgfsolve-${item.id}`,
+    id: deterministicId,
     title: params.title?.trim() || item.title,
     kind: 'puzzle',
     boardSize: item.boardSize,
@@ -1644,6 +1660,83 @@ export function buildFunWithTsumegoExport(params: {
 }
 
 /**
+ * Reconstructs `AutoSolvedCandidate[]` directly from a persisted `VariationMoveNode[]` tree
+ * so re-importing a native Fun with Tsumego JSON pack (`[...]`) or lean published JSON
+ * restores ALL solved candidates & variations losslessly instead of dropping them!
+ */
+export function reconstructCandidatesFromMoveTree(
+  boardSize: BoardSize,
+  rootMoves: readonly VariationMoveNode[]
+): AutoSolvedCandidate[] {
+  const out: AutoSolvedCandidate[] = [];
+
+  function extractLine(
+    node: VariationMoveNode,
+    maxPlies = 20
+  ): Array<{ x: number; y: number; color: StoneColor }> {
+    const seq: Array<{ x: number; y: number; color: StoneColor }> = [];
+    let cur: VariationMoveNode | undefined = node;
+    while (cur && seq.length < maxPlies) {
+      if (typeof cur.x === 'number' && typeof cur.y === 'number') {
+        seq.push({ x: cur.x, y: cur.y, color: cur.color });
+      }
+      cur = cur.children?.[0];
+    }
+    return seq;
+  }
+
+  rootMoves.forEach((node, idx) => {
+    if (typeof node.x !== 'number' || typeof node.y !== 'number') return;
+    const primaryMoves = extractLine(node);
+    if (primaryMoves.length === 0) return;
+
+    const pv = primaryMoves.map((m) => pointToGtp(m.x, m.y, boardSize));
+    const outcome: VariationOutcome =
+      node.outcome === 'wrong' ? 'wrong' : 'right';
+    const isRight = outcome === 'right';
+
+    const extraMoves: Array<Array<{ x: number; y: number; color: StoneColor }>> =
+      [];
+    const extraPvs: string[][] = [];
+    if (node.children && node.children.length > 1) {
+      for (const altChild of node.children.slice(1, 3)) {
+        const tail = extractLine(altChild, 19);
+        if (tail.length > 0) {
+          const full = [primaryMoves[0], ...tail];
+          extraMoves.push(full);
+          extraPvs.push(full.map((m) => pointToGtp(m.x, m.y, boardSize)));
+        }
+      }
+    }
+
+    out.push({
+      id: `rebuilt-${idx}-${pv[0]}`,
+      gtp: pv[0],
+      x: node.x,
+      y: node.y,
+      winrate: isRight ? 95.0 : 10.0,
+      scoreLead: isRight ? 5.0 : -8.0,
+      winrateDrop: isRight ? 0 : 85.0,
+      scoreDrop: isRight ? 0 : 13.0,
+      outcome,
+      annotation: isRight ? (idx === 0 ? 'best' : 'good') : 'bad',
+      pv,
+      moves: primaryMoves,
+      ...(extraPvs.length > 0 ? { extraPvs, extraMoves } : {}),
+    });
+  });
+
+  // Ensure right candidates appear first
+  out.sort((a, b) => {
+    if (a.outcome === 'right' && b.outcome !== 'right') return -1;
+    if (a.outcome !== 'right' && b.outcome === 'right') return 1;
+    return 0;
+  });
+
+  return out;
+}
+
+/**
  * Parses either a `fun-with-tsumego-collection` progress JSON OR a native Fun with Tsumego
  * canonical JSON puzzle array (`[...]`) so admins can resume or re-edit any exported collection.
  */
@@ -1706,6 +1799,10 @@ export function parseCollectionExportJson(rawText: string): {
       const moves = Array.isArray(p.moves)
         ? (p.moves as VariationMoveNode[])
         : [];
+      const candidates =
+        moves.length > 0
+          ? reconstructCandidatesFromMoveTree(boardSize, moves)
+          : [];
       const lvl = mapTsumegoRankToPuzzleLevel(p.aiRank, p.difficulty);
       problems.push({
         index: problems.length + 1,
@@ -1725,8 +1822,9 @@ export function parseCollectionExportJson(rawText: string): {
         levels: [lvl],
         stage: '中盘',
         topics: ['死活'],
-        status: moves.length > 0 ? 'solved' : 'pending',
+        status: candidates.length > 0 ? 'solved' : 'pending',
         moves,
+        ...(candidates.length > 0 ? { candidates } : {}),
       });
     }
     return { meta, problems };
@@ -1784,9 +1882,18 @@ export function parseCollectionExportJson(rawText: string): {
           .map((s) => ({ x: s.x, y: s.y, color: s.color }))
       : [];
 
-    const candidates: AutoSolvedCandidate[] = Array.isArray(p.candidates)
+    const parsedMoves = Array.isArray(p.moves)
+      ? (p.moves as VariationMoveNode[])
+      : [];
+    const rawCandidates: AutoSolvedCandidate[] = Array.isArray(p.candidates)
       ? (p.candidates as AutoSolvedCandidate[])
       : [];
+    const candidates: AutoSolvedCandidate[] =
+      rawCandidates.length > 0
+        ? rawCandidates
+        : parsedMoves.length > 0
+          ? reconstructCandidatesFromMoveTree(boardSize, parsedMoves)
+          : [];
 
     problems.push({
       index: typeof p.index === 'number' ? p.index : problems.length + 1,

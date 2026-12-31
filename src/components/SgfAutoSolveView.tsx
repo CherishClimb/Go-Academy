@@ -71,6 +71,153 @@ interface AutoSolveQueueItem {
 }
 
 const CHECKPOINT_STORAGE_KEY = 'fwga_autosolve_checkpoint_v1';
+const PREFS_STORAGE_KEY = 'fwga_autosolve_prefs_v1';
+const IDB_NAME = 'fwga_autosolve_db_v1';
+const IDB_STORE = 'checkpoints';
+const IDB_KEY = 'latest';
+
+function openCheckpointDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function loadCheckpointPayload(): Promise<unknown | null> {
+  const db = await openCheckpointDb();
+  if (db) {
+    try {
+      const fromIdb = await new Promise<unknown>((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => resolve(null);
+      });
+      db.close();
+      if (fromIdb) return fromIdb;
+    } catch {
+      db.close();
+    }
+  }
+  try {
+    const raw = window.localStorage.getItem(CHECKPOINT_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveCheckpointPayload(payload: unknown): Promise<boolean> {
+  const db = await openCheckpointDb();
+  if (db) {
+    try {
+      const ok = await new Promise<boolean>((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(payload, IDB_KEY);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      });
+      db.close();
+      if (ok) {
+        try {
+          window.localStorage.removeItem(CHECKPOINT_STORAGE_KEY);
+        } catch {
+          // ignore cleanup failure
+        }
+        return true;
+      }
+    } catch {
+      db.close();
+    }
+  }
+  try {
+    window.localStorage.setItem(CHECKPOINT_STORAGE_KEY, JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function clearCheckpointPayload(): Promise<void> {
+  try {
+    window.localStorage.removeItem(CHECKPOINT_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  const db = await openCheckpointDb();
+  if (db) {
+    try {
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(IDB_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch {
+      // ignore
+    } finally {
+      db.close();
+    }
+  }
+}
+
+interface SavedSolvePrefs {
+  engineMode?: 'cpu' | 'gpu';
+  gpuVisits?: 220 | 450 | 1000 | 3000;
+  lockLocal?: boolean;
+  localPadding?: 1 | 2 | 3;
+  useTsumegoFrame?: boolean;
+  wallColor?: 'auto' | 'B' | 'W';
+  expandTree?: boolean;
+  wrongRefutationCount?: 2 | 3 | 4;
+}
+
+function readSavedSolvePrefs(): SavedSolvePrefs {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as SavedSolvePrefs) : {};
+  } catch {
+    return {};
+  }
+}
+
+function recalculateCandidateDrops(
+  cands: readonly AutoSolvedCandidate[]
+): AutoSolvedCandidate[] {
+  if (cands.length === 0) return [];
+  const ref = cands.find((c) => c.outcome === 'right') ?? cands[0];
+  return cands.map((c, idx) => {
+    if (c === ref) {
+      return { ...c, winrateDrop: 0, scoreDrop: 0 };
+    }
+    const winrateDrop = Math.max(0, Number((ref.winrate - c.winrate).toFixed(1)));
+    const scoreDrop = Math.max(0, Number((ref.scoreLead - c.scoreLead).toFixed(1)));
+    return {
+      ...c,
+      winrateDrop,
+      scoreDrop,
+      annotation:
+        c.outcome === 'right' ? (idx === 0 ? 'best' : 'good') : 'bad',
+    };
+  });
+}
 
 async function readSgfFileWithEncoding(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
@@ -116,20 +263,58 @@ export function SgfAutoSolveView() {
 
   const cpuReady = isCpuWhatIfConfigured();
   const gpuReady = isGpuWhatIfConfigured();
+  const initialPrefs = useMemo(() => readSavedSolvePrefs(), []);
   // Classical books (官子谱, 玄玄棋经) benefit from GPU deep reading when available
-  const [engineMode, setEngineMode] = useState<'cpu' | 'gpu'>(() =>
-    gpuReady ? 'gpu' : 'cpu'
+  const [engineMode, setEngineMode] = useState<'cpu' | 'gpu'>(() => {
+    if (initialPrefs.engineMode === 'cpu' && cpuReady) return 'cpu';
+    if (initialPrefs.engineMode === 'gpu' && gpuReady) return 'gpu';
+    return gpuReady ? 'gpu' : 'cpu';
+  });
+  const [gpuVisits, setGpuVisits] = useState<220 | 450 | 1000 | 3000>(() =>
+    initialPrefs.gpuVisits === 220 ||
+    initialPrefs.gpuVisits === 450 ||
+    initialPrefs.gpuVisits === 1000 ||
+    initialPrefs.gpuVisits === 3000
+      ? initialPrefs.gpuVisits
+      : 220
   );
-  const [gpuVisits, setGpuVisits] = useState<220 | 450 | 1000 | 3000>(220);
   // Lock KataGo strictly inside the local tsumego box (prevents tenuki to empty corners on 19x19!)
-  const [lockLocal, setLockLocal] = useState(true);
-  const [localPadding, setLocalPadding] = useState<1 | 2 | 3>(1);
+  const [lockLocal, setLockLocal] = useState(() =>
+    typeof initialPrefs.lockLocal === 'boolean' ? initialPrefs.lockLocal : true
+  );
+  const [localPadding, setLocalPadding] = useState<1 | 2 | 3>(() =>
+    initialPrefs.localPadding === 1 ||
+    initialPrefs.localPadding === 2 ||
+    initialPrefs.localPadding === 3
+      ? initialPrefs.localPadding
+      : 1
+  );
   // Liberty-safe Tsumego Frame: makes the outer enclosing wall 100% alive so KataGo won't attack outer cuts!
-  const [useTsumegoFrame, setUseTsumegoFrame] = useState(true);
-  const [wallColor, setWallColor] = useState<'auto' | 'B' | 'W'>('auto');
+  const [useTsumegoFrame, setUseTsumegoFrame] = useState(() =>
+    typeof initialPrefs.useTsumegoFrame === 'boolean'
+      ? initialPrefs.useTsumegoFrame
+      : true
+  );
+  const [wallColor, setWallColor] = useState<'auto' | 'B' | 'W'>(() =>
+    initialPrefs.wallColor === 'auto' ||
+    initialPrefs.wallColor === 'B' ||
+    initialPrefs.wallColor === 'W'
+      ? initialPrefs.wallColor
+      : 'auto'
+  );
   // Stage-2 Deep Tsumego Tree: refutes top 2-4 tempting wrong moves + extracts dual opponent defenses
-  const [expandTree, setExpandTree] = useState(() => gpuReady);
-  const [wrongRefutationCount, setWrongRefutationCount] = useState<2 | 3 | 4>(3);
+  const [expandTree, setExpandTree] = useState(() =>
+    typeof initialPrefs.expandTree === 'boolean'
+      ? initialPrefs.expandTree
+      : gpuReady
+  );
+  const [wrongRefutationCount, setWrongRefutationCount] = useState<2 | 3 | 4>(() =>
+    initialPrefs.wrongRefutationCount === 2 ||
+    initialPrefs.wrongRefutationCount === 3 ||
+    initialPrefs.wrongRefutationCount === 4
+      ? initialPrefs.wrongRefutationCount
+      : 3
+  );
   const [autoEstimateLevel, setAutoEstimateLevel] = useState(false);
   const [volumeLevelMap, setVolumeLevelMap] = useState<Record<string, PuzzleLevel>>({});
   const [rangeStart, setRangeStart] = useState(1);
@@ -140,6 +325,7 @@ export function SgfAutoSolveView() {
   const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
   const [autoSavedAt, setAutoSavedAt] = useState<number | null>(null);
+  const [checkpointSaveFailed, setCheckpointSaveFailed] = useState(false);
 
   // Clean collapsible drawers & unified dropdown menus
   const [openMenu, setOpenMenu] = useState<'none' | 'import' | 'export'>('none');
@@ -191,59 +377,96 @@ export function SgfAutoSolveView() {
   const [showMoveNums, setShowMoveNums] = useState(true);
   const checkpointRestoredRef = useRef(false);
 
-  // Auto-restore local browser checkpoint on mount (prevents accidental tab close/refresh data loss)
+  // Persist user solve settings across page refreshes (never silently reset 1000v -> 220v!)
+  useEffect(() => {
+    try {
+      const prefs: SavedSolvePrefs = {
+        engineMode,
+        gpuVisits,
+        lockLocal,
+        localPadding,
+        useTsumegoFrame,
+        wallColor,
+        expandTree,
+        wrongRefutationCount,
+      };
+      window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore
+    }
+  }, [
+    engineMode,
+    gpuVisits,
+    lockLocal,
+    localPadding,
+    useTsumegoFrame,
+    wallColor,
+    expandTree,
+    wrongRefutationCount,
+  ]);
+
+  // Auto-restore checkpoint from IndexedDB (supports 3,000+ problems cleanly; migrates legacy localStorage)
   useEffect(() => {
     if (checkpointRestoredRef.current) return;
-    checkpointRestoredRef.current = true;
-    try {
-      const raw = window.localStorage.getItem(CHECKPOINT_STORAGE_KEY);
-      if (!raw) return;
-      const saved = JSON.parse(raw) as {
-        collectionTitle?: string;
-        collectionId?: string;
-        collectionAuthor?: string;
-        collectionDesc?: string;
-        licenseScope?: CollectionLicenseScope;
-        items?: AutoSolveQueueItem[];
-      };
-      if (!Array.isArray(saved.items) || saved.items.length === 0) return;
-      const restored = saved.items.map((it) => ({
-        ...it,
-        status:
-          it.status === 'solving'
-            ? it.candidates.length > 0
-              ? ('solved' as const)
-              : ('pending' as const)
-            : it.status,
-      }));
-      setCollectionTitle(saved.collectionTitle ?? '');
-      setCollectionId(saved.collectionId ?? '');
-      setCollectionAuthor(saved.collectionAuthor ?? '');
-      setCollectionDesc(saved.collectionDesc ?? '');
-      if (
-        saved.licenseScope === 'public_domain_classical' ||
-        saved.licenseScope === 'external_non_original'
-      ) {
-        setLicenseScope(saved.licenseScope);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const saved = (await loadCheckpointPayload()) as {
+          collectionTitle?: string;
+          collectionId?: string;
+          collectionAuthor?: string;
+          collectionDesc?: string;
+          licenseScope?: CollectionLicenseScope;
+          items?: AutoSolveQueueItem[];
+        } | null;
+        if (cancelled) return;
+        checkpointRestoredRef.current = true;
+        if (!saved || !Array.isArray(saved.items) || saved.items.length === 0) {
+          return;
+        }
+        const restored = saved.items.map((it) => ({
+          ...it,
+          status:
+            it.status === 'solving'
+              ? it.candidates.length > 0
+                ? ('solved' as const)
+                : ('pending' as const)
+              : it.status,
+        }));
+        setCollectionTitle(saved.collectionTitle ?? '');
+        setCollectionId(saved.collectionId ?? '');
+        setCollectionAuthor(saved.collectionAuthor ?? '');
+        setCollectionDesc(saved.collectionDesc ?? '');
+        if (
+          saved.licenseScope === 'public_domain_classical' ||
+          saved.licenseScope === 'external_non_original'
+        ) {
+          setLicenseScope(saved.licenseScope);
+        }
+        setItems(restored);
+        setSelectedId(restored[0]?.parsed.id ?? null);
+        const solvedCnt = restored.filter((x) => x.status === 'solved').length;
+        setFeedback(
+          locale === 'zh'
+            ? `已自动恢复上次暂存的题集「${saved.collectionTitle || '未命名题集'}」（已标注 ${solvedCnt}/${restored.length} 题）。`
+            : `Restored auto-saved collection "${saved.collectionTitle || 'Untitled'}" (${solvedCnt}/${restored.length} solved).`
+        );
+      } catch {
+        checkpointRestoredRef.current = true;
       }
-      setItems(restored);
-      setSelectedId(restored[0]?.parsed.id ?? null);
-      const solvedCnt = restored.filter((x) => x.status === 'solved').length;
-      setFeedback(
-        locale === 'zh'
-          ? `已自动恢复上次暂存的题集「${saved.collectionTitle || '未命名题集'}」（已标注 ${solvedCnt}/${restored.length} 题）。`
-          : `Restored auto-saved collection "${saved.collectionTitle || 'Untitled'}" (${solvedCnt}/${restored.length} solved).`
-      );
-    } catch {
-      // ignore corrupted checkpoint
-    }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [locale]);
 
-  // Auto-save lean checkpoint (strips rawSgf & unused ownershipMap to fit 300-500 problems cleanly in localStorage)
+  // Debounced async IndexedDB checkpoint save (handles 1,500+ problems without blocking UI or hitting 5MB localStorage wall)
   useEffect(() => {
     if (!checkpointRestoredRef.current) return;
     if (items.length === 0) return;
-    try {
+    let cancelled = false;
+    const delayMs = batchRunning ? 1500 : 400;
+    const timer = window.setTimeout(() => {
       const leanItems = items.map((it) => ({
         ...it,
         parsed: { ...it.parsed, rawSgf: '' },
@@ -255,23 +478,31 @@ export function SgfAutoSolveView() {
             }
           : null,
       }));
-      window.localStorage.setItem(
-        CHECKPOINT_STORAGE_KEY,
-        JSON.stringify({
-          collectionTitle,
-          collectionId,
-          collectionAuthor,
-          collectionDesc,
-          licenseScope,
-          items: leanItems,
-        })
-      );
-      setAutoSavedAt(Date.now());
-    } catch {
-      // localStorage quota exceeded on massive books — admin can still use Export Progress JSON
-    }
+      void saveCheckpointPayload({
+        collectionTitle,
+        collectionId,
+        collectionAuthor,
+        collectionDesc,
+        licenseScope,
+        items: leanItems,
+      }).then((ok) => {
+        if (cancelled) return;
+        if (ok) {
+          setAutoSavedAt(Date.now());
+          setCheckpointSaveFailed(false);
+        } else {
+          setAutoSavedAt(null);
+          setCheckpointSaveFailed(true);
+        }
+      });
+    }, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
     items,
+    batchRunning,
     collectionTitle,
     collectionId,
     collectionAuthor,
@@ -1074,6 +1305,7 @@ export function SgfAutoSolveView() {
           levels: it.levels,
           stage: it.stage,
           topics: it.topics,
+          customFocusBox: it.customFocusBox,
           collection: {
             id: cleanId,
             title: cleanTitle,
@@ -1244,7 +1476,11 @@ export function SgfAutoSolveView() {
         annotation: 'best',
       };
       const rest = cur.candidates.filter((_, idx) => idx !== candIdx);
-      return { ...cur, candidates: [promoted, ...rest], status: 'solved' };
+      return {
+        ...cur,
+        candidates: recalculateCandidateDrops([promoted, ...rest]),
+        status: 'solved',
+      };
     });
     setActiveCandIdx(0);
     if (targetCand) {
@@ -1260,7 +1496,9 @@ export function SgfAutoSolveView() {
     const targetItem = items.find((x) => x.parsed.id === itemId);
     const removed = targetItem?.candidates[candIdx];
     updateItem(itemId, (cur) => {
-      const remaining = cur.candidates.filter((_, idx) => idx !== candIdx);
+      const remaining = recalculateCandidateDrops(
+        cur.candidates.filter((_, idx) => idx !== candIdx)
+      );
       return {
         ...cur,
         candidates: remaining,
@@ -1337,8 +1575,9 @@ export function SgfAutoSolveView() {
       const filtered = cur.candidates.filter(
         (c) => !(c.x === first.x && c.y === first.y)
       );
-      const next =
-        outcome === 'right' ? [manualCand, ...filtered] : [...filtered, manualCand];
+      const next = recalculateCandidateDrops(
+        outcome === 'right' ? [manualCand, ...filtered] : [...filtered, manualCand]
+      );
       return {
         ...cur,
         status: 'solved',
@@ -1383,8 +1622,9 @@ export function SgfAutoSolveView() {
       const filtered = cur.candidates.filter(
         (c) => !(c.x === first.x && c.y === first.y)
       );
-      const next =
-        outcome === 'right' ? [adopted, ...filtered] : [...filtered, adopted];
+      const next = recalculateCandidateDrops(
+        outcome === 'right' ? [adopted, ...filtered] : [...filtered, adopted]
+      );
       return {
         ...cur,
         status: 'solved',
@@ -1394,6 +1634,8 @@ export function SgfAutoSolveView() {
     });
     setActiveOrigBranchIdx(null);
     setActiveCandIdx(outcome === 'right' ? 0 : null);
+    setActiveVarIdx(0);
+    setPlayStep(0);
     setFeedback(
       locale === 'zh'
         ? `✓ 已采用原谱分支「${branch.firstGtp}」为${outcome === 'right' ? '第 1 正解' : '错解'}并自动保存。`
@@ -1650,6 +1892,8 @@ export function SgfAutoSolveView() {
     activeVariationMoves,
     playStep,
     showMoveNums,
+    recordingManual,
+    manualMoves,
   ]);
 
   const branchMarkers: BoardBranchMarker[] = useMemo(() => {
@@ -1871,12 +2115,24 @@ export function SgfAutoSolveView() {
                 {solvedCount}/{items.length}
               </span>
             )}
-            {autoSavedAt && (
+            {autoSavedAt && !checkpointSaveFailed && (
               <span
                 className="hidden shrink-0 text-[11px] font-medium text-emerald-700 sm:inline"
-                title={locale === 'zh' ? '已自动暂存在本地浏览器' : 'Auto-saved locally'}
+                title={locale === 'zh' ? '已自动暂存在本地浏览器（IndexedDB）' : 'Auto-saved locally'}
               >
                 ✓ {locale === 'zh' ? '已暂存' : 'Saved'}
+              </span>
+            )}
+            {checkpointSaveFailed && (
+              <span
+                className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900"
+                title={
+                  locale === 'zh'
+                    ? '本地自动暂存失败，请点右上角「导出 → 保存进度存档 JSON」手动备份！'
+                    : 'Local auto-save failed — export Progress JSON to back up!'
+                }
+              >
+                ⚠️ {locale === 'zh' ? '请导出备份' : 'Export Backup'}
               </span>
             )}
             <button
@@ -1973,11 +2229,8 @@ export function SgfAutoSolveView() {
                           setLevelAppliedNotice(null);
                           setFeedback(null);
                           setAutoSavedAt(null);
-                          try {
-                            window.localStorage.removeItem(CHECKPOINT_STORAGE_KEY);
-                          } catch {
-                            // ignore
-                          }
+                          setCheckpointSaveFailed(false);
+                          void clearCheckpointPayload();
                         }}
                         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-red-600 hover:bg-red-50"
                       >
@@ -2236,8 +2489,8 @@ export function SgfAutoSolveView() {
               </div>
               <p className="text-[10px] text-stone-500">
                 {locale === 'zh'
-                  ? '古谱死活推荐 GPU 220v；极难高段题选 450v。'
-                  : 'GPU 220v recommended for classical tsumego.'}
+                  ? '常规古谱选 220v / 450v；复杂劫争与官子谱推荐 1000v；疑难古谱用 3000v 深算。'
+                  : '220v/450v for standard tsumego; 1000v–3000v for deep ko & classical books.'}
               </p>
             </div>
 
@@ -3337,6 +3590,13 @@ export function SgfAutoSolveView() {
                       </div>
                     ) : (
                       <div className="space-y-1.5">
+                        {!activeItem.candidates.some((c) => c.outcome === 'right') && (
+                          <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11px] font-semibold text-amber-950">
+                            {locale === 'zh'
+                              ? '⚠️ 当前没有标记为「✓ 正解」的招法——导出 Fun with Tsumego JSON 时会跳过此题，请保留或录入至少 1 个正解。'
+                              : '⚠️ No move is marked Correct — this puzzle will be skipped on Fun with Tsumego export.'}
+                          </div>
+                        )}
                         {activeItem.candidates.map((cand, idx) => {
                           const letter = String.fromCharCode(65 + idx);
                           const isPreviewing = activeCandIdx === idx;
@@ -3483,7 +3743,7 @@ export function SgfAutoSolveView() {
                               const isPreviewingOrig = activeOrigBranchIdx === bIdx;
                               return (
                                 <div
-                                  key={`${ob.label}-${ob.firstGtp}`}
+                                  key={`${bIdx}-${ob.firstGtp}`}
                                   onClick={() => {
                                     playStoneClick();
                                     setActiveCandIdx(null);

@@ -115,7 +115,9 @@ export async function savePuzzleToPool(
 }
 
 /**
- * Batch-syncs multiple puzzles into Firestore problemPool in chunks of 400 (Spark-friendly).
+ * Batch-syncs multiple puzzles into Firestore problemPool with dual safety caps
+ * (<= 250 docs AND <= 4 MiB serialized bytes per batch) so huge classical books
+ * never hit Firestore's 10 MiB batch request limit.
  */
 export async function saveBatchToPool(
   puzzles: readonly AuthorDraftPuzzle[],
@@ -124,25 +126,44 @@ export async function saveBatchToPool(
   if (puzzles.length === 0) return 0;
   const firestore = requireDb();
 
+  const MAX_DOCS_PER_BATCH = 250;
+  const MAX_BYTES_PER_BATCH = 4 * 1024 * 1024;
   let saved = 0;
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < puzzles.length; i += CHUNK_SIZE) {
-    const chunk = puzzles.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(firestore);
-    for (const puzzle of chunk) {
-      const { docId, payload } = buildPoolPayload(puzzle, actorUid);
-      batch.set(
-        doc(firestore, 'problemPool', docId),
-        {
-          ...payload,
-          createdAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-      saved += 1;
-    }
+  let batch = writeBatch(firestore);
+  let batchCount = 0;
+  let batchBytes = 0;
+
+  async function flush() {
+    if (batchCount === 0) return;
     await batch.commit();
+    saved += batchCount;
+    batch = writeBatch(firestore);
+    batchCount = 0;
+    batchBytes = 0;
   }
+
+  for (const puzzle of puzzles) {
+    const { docId, payload } = buildPoolPayload(puzzle, actorUid);
+    const estBytes = JSON.stringify(payload).length * 2 + 512;
+    if (
+      batchCount > 0 &&
+      (batchCount >= MAX_DOCS_PER_BATCH ||
+        batchBytes + estBytes > MAX_BYTES_PER_BATCH)
+    ) {
+      await flush();
+    }
+    batch.set(
+      doc(firestore, 'problemPool', docId),
+      {
+        ...payload,
+        createdAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    batchCount += 1;
+    batchBytes += estBytes;
+  }
+  await flush();
   return saved;
 }
 

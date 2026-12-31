@@ -436,6 +436,7 @@ class KataGoGpuEngine:
                     "winrate": round(wr_m * 100.0, 1),
                     "scoreLead": round(sc_m, 1),
                     "prior": round(float(info.get("prior", 0.0)), 4),
+                    "_rootVisits": int(info.get("visits", 0)),
                     "pv": _trim_ko_pv(list(info.get("pv") or [gtp]), 18) or [gtp],
                 }
             )
@@ -483,7 +484,7 @@ class KataGoGpuEngine:
                         if p_val <= 0.008:
                             continue
                         gtp = xy_to_gtp(x, y, board_size)
-                        if gtp in seen_gtps:
+                        if gtp in seen_gtps or gtp in ko_gtp_set:
                             continue
                         policy_extras.append((p_val, x, y, gtp))
                 policy_extras.sort(key=lambda item: item[0], reverse=True)
@@ -499,6 +500,7 @@ class KataGoGpuEngine:
                             "winrate": round(max(0.1, top["winrate"] - 20.0), 1),
                             "scoreLead": round(top["scoreLead"] - 8.0, 1),
                             "prior": round(p_val, 4),
+                            "_rootVisits": 0,
                             "pv": [gtp],
                         }
                     )
@@ -595,11 +597,13 @@ class KataGoGpuEngine:
                     continue
                 sub_infos = sub_resp.get("moveInfos") or []
                 sub_root = sub_resp.get("rootInfo") or {}
+                sub_actual_visits = int(sub_root.get("visits", 0))
+                root_mv_visits = int(cand.get("_rootVisits", 0))
                 if kind == "right" and sub_infos:
-                    # Update #1 resistance PV and attach #2 resistance if meaningful
+                    # Only replace root PV if Stage-2 searched at least as deeply as root did on this move
                     opp1 = sub_infos[0]
                     opp1_pv = _trim_ko_pv([cand["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 18)
-                    if opp1_pv:
+                    if opp1_pv and (sub_actual_visits >= root_mv_visits or len(opp1_pv) > len(cand.get("pv") or [])):
                         cand["pv"] = opp1_pv
                     if len(sub_infos) >= 2:
                         opp2 = sub_infos[1]
@@ -614,12 +618,15 @@ class KataGoGpuEngine:
                 elif kind == "wrong" and sub_infos:
                     ref_info = sub_infos[0]
                     ref_pv = _trim_ko_pv([cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 16)
-                    if ref_pv:
+                    if ref_pv and (sub_actual_visits >= root_mv_visits or len(ref_pv) > len(cand.get("pv") or [])):
                         cand["pv"] = ref_pv
-                    wr_after = _mover_winrate(float(sub_root.get("winrate", 0.5)), to_play)
-                    sc_after = _mover_score_lead(float(sub_root.get("scoreLead", 0.0)), to_play)
-                    cand["winrate"] = round(wr_after * 100.0, 1)
-                    cand["scoreLead"] = round(sc_after, 1)
+                    # Only overwrite root's winrate/scoreLead when Stage-2 actually searched deeper than root
+                    # (e.g. policy-injected or low-visit wrong candidates), never downgrade a deep root eval!
+                    if sub_actual_visits >= root_mv_visits:
+                        wr_after = _mover_winrate(float(sub_root.get("winrate", 0.5)), to_play)
+                        sc_after = _mover_score_lead(float(sub_root.get("scoreLead", 0.0)), to_play)
+                        cand["winrate"] = round(wr_after * 100.0, 1)
+                        cand["scoreLead"] = round(sc_after, 1)
                     cand["deepRefuted"] = True
                     tree_expanded = True
 
@@ -628,6 +635,9 @@ class KataGoGpuEngine:
             _sort_candidates_tsumego(best_moves)
         else:
             best_moves = raw_candidates[:4]
+
+        for bm in best_moves:
+            bm.pop("_rootVisits", None)
 
         ownership_encoded = encode_ownership_map(resp.get("ownership"), board_size)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)

@@ -542,6 +542,7 @@ class PersistentKataGoScorer:
                     "winrate": round(wr_m * 100.0, 1),
                     "scoreLead": round(sc_m, 1),
                     "prior": round(float(info.get("prior", 0.0)), 4),
+                    "_rootVisits": int(info.get("visits", 0)),
                     "pv": _trim_ko_pv(list(info.get("pv") or [gtp]), 18) or [gtp],
                 }
             )
@@ -585,7 +586,7 @@ class PersistentKataGoScorer:
                         if p_val <= 0.008:
                             continue
                         gtp = to_gtp_coord(x, y, board_size)
-                        if gtp in seen_gtps:
+                        if gtp in seen_gtps or gtp in ko_gtp_set:
                             continue
                         policy_extras.append((p_val, x, y, gtp))
                 policy_extras.sort(key=lambda item: item[0], reverse=True)
@@ -601,6 +602,7 @@ class PersistentKataGoScorer:
                             "winrate": round(max(0.1, top["winrate"] - 20.0), 1),
                             "scoreLead": round(top["scoreLead"] - 8.0, 1),
                             "prior": round(p_val, 4),
+                            "_rootVisits": 0,
                             "pv": [gtp],
                         }
                     )
@@ -632,18 +634,21 @@ class PersistentKataGoScorer:
                         {"player": "W", "moves": outside_gtps, "untilDepth": sub_depth},
                     ]
                     sub_q["overrideSettings"]["ignorePreRootHistory"] = True
+                    sub_q["overrideSettings"]["dynamicScoreUtilityFactor"] = 0.5
+                    sub_q["overrideSettings"]["staticScoreUtilityFactor"] = 0.5
                 try:
                     return self._send_query(sub_q, timeout_sec=14.0)
                 except Exception:
                     return None
 
             # 1) Dual defense after top right move
-            sub_right = _run_sub(top["gtp"], 48)
+            sub_right = _run_sub(top["gtp"], max(48, visits // 2))
             if sub_right and sub_right.get("moveInfos"):
                 r_infos = sub_right["moveInfos"]
+                sub_r_visits = int((sub_right.get("rootInfo") or {}).get("visits", 0))
                 opp1 = r_infos[0]
                 opp1_pv = _trim_ko_pv([top["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 18)
-                if opp1_pv:
+                if opp1_pv and (sub_r_visits >= int(top.get("_rootVisits", 0)) or len(opp1_pv) > len(top.get("pv") or [])):
                     top["pv"] = opp1_pv
                 if len(r_infos) >= 2:
                     opp2 = r_infos[1]
@@ -659,13 +664,16 @@ class PersistentKataGoScorer:
                 if sub_w and sub_w.get("moveInfos"):
                     ref_info = sub_w["moveInfos"][0]
                     sub_root = sub_w.get("rootInfo") or {}
+                    sub_w_visits = int(sub_root.get("visits", 0))
+                    root_w_visits = int(w_cand.get("_rootVisits", 0))
                     ref_pv = _trim_ko_pv([w_cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 16)
-                    if ref_pv:
+                    if ref_pv and (sub_w_visits >= root_w_visits or len(ref_pv) > len(w_cand.get("pv") or [])):
                         w_cand["pv"] = ref_pv
-                    b_wr = float(sub_root.get("winrate", 0.5))
-                    b_sc = float(sub_root.get("scoreLead", 0.0))
-                    w_cand["winrate"] = round((b_wr if to_play == "B" else (1.0 - b_wr)) * 100.0, 1)
-                    w_cand["scoreLead"] = round((b_sc if to_play == "B" else -b_sc), 1)
+                    if sub_w_visits >= root_w_visits:
+                        b_wr = float(sub_root.get("winrate", 0.5))
+                        b_sc = float(sub_root.get("scoreLead", 0.0))
+                        w_cand["winrate"] = round((b_wr if to_play == "B" else (1.0 - b_wr)) * 100.0, 1)
+                        w_cand["scoreLead"] = round((b_sc if to_play == "B" else -b_sc), 1)
                     w_cand["deepRefuted"] = True
                     tree_expanded = True
 
@@ -673,6 +681,9 @@ class PersistentKataGoScorer:
             _sort_candidates_tsumego(best_moves)
         else:
             best_moves = raw_candidates[:4]
+
+        for bm in best_moves:
+            bm.pop("_rootVisits", None)
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return {
