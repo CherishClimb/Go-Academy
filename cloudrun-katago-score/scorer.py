@@ -511,7 +511,7 @@ class PersistentKataGoScorer:
                 probe_resp = self._send_query(probe_q, timeout_sec=10.0)
                 probe_sc = float((probe_resp.get("rootInfo") or {}).get("scoreLead", 0.0))
                 calibrated = round((float(query["komi"]) + probe_sc) * 2.0) / 2.0
-                query["komi"] = max(-45.0, min(45.0, calibrated))
+                query["komi"] = max(-140.0, min(140.0, calibrated))
             except Exception:
                 pass
 

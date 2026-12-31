@@ -338,9 +338,11 @@ class KataGoGpuEngine:
                         continue
                     if "error" not in pparsed and not pparsed.get("noResults"):
                         probe_sc = float((pparsed.get("rootInfo") or {}).get("scoreLead", 0.0))
-                        # Calibrate to 0.0 pts (~50% winrate): avoids 96% variance bias where a safe +2.6 move beats +4.0!
+                        # Calibrate to 0.0 pts (~50% winrate) across full KataGo komi range (±140):
+                        # Large whole-side Guanzipu problems easily have ±60..±90 pt base score,
+                        # so clamping at ±45 left them stuck at 100.0% (+35 pts) dead-zone!
                         calibrated = round((effective_komi + probe_sc) * 2.0) / 2.0
-                        effective_komi = max(-45.0, min(45.0, calibrated))
+                        effective_komi = max(-140.0, min(140.0, calibrated))
                     break
 
             self._qid += 1

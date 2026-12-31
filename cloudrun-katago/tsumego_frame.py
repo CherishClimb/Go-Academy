@@ -282,9 +282,10 @@ def build_tsumego_frame_stones(
     komi_wall_bonus = 7.5 if wall_color == "W" else -7.5
     wall_head_start = 0.55 * box_area + komi_wall_bonus
     n_out = len(outside_pts)
-    # Keep wall collar >= 28% (always >= 2-3 lines thick & unconditionally alive) and <= 62%
+    # Allow thinner wall collar (down to 16% on large whole-side problems, while split_d >= 4
+    # guarantees >= 3 lines thick & unconditionally alive) so global score stays balanced near 0!
     wall_target_count = int(round((n_out - wall_head_start) / 2.0))
-    wall_target_count = max(int(n_out * 0.28), min(int(n_out * 0.62), wall_target_count))
+    wall_target_count = max(int(n_out * 0.16), min(int(n_out * 0.62), wall_target_count))
 
     dists_sorted = sorted(d for d, _, _ in scored_pts)
     split_d = dists_sorted[wall_target_count]
