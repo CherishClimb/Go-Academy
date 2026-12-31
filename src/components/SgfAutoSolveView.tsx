@@ -989,13 +989,22 @@ export function SgfAutoSolveView() {
 
   async function handleImportToPool() {
     if (!firebaseUser?.uid || importingToPool) return;
+    const indexedItems = items.map((it, origIdx) => ({ it, origIdx }));
     const poolCandidates =
       checkedIds.size > 0
-        ? items.filter(
-            (it) => checkedIds.has(it.parsed.id) && it.candidates.length > 0
+        ? indexedItems.filter(
+            ({ it }) => checkedIds.has(it.parsed.id) && it.candidates.length > 0
           )
         : activeItem && activeItem.candidates.length > 0
-          ? [activeItem]
+          ? [
+              {
+                it: activeItem,
+                origIdx: Math.max(
+                  0,
+                  items.findIndex((x) => x.parsed.id === activeItem.parsed.id)
+                ),
+              },
+            ]
           : [];
 
     if (poolCandidates.length === 0) {
@@ -1007,15 +1016,20 @@ export function SgfAutoSolveView() {
       return;
     }
 
+    const cleanTitle =
+      collectionTitle.trim() ||
+      (locale === 'zh' ? '经典死活名谱' : 'Classical Tsumego Book');
+    const cleanId = slugifyCollectionId(collectionId || cleanTitle);
+
     const confirmMsg =
       locale === 'zh'
-        ? `确定将 ${poolCandidates.length} 道已标注题目导入「学院题库池」供课堂/作业使用吗？（古典外部书目通常建议导出为 Fun with Tsumego JSON 而非散入学院题库池）`
-        : `Import ${poolCandidates.length} solved problem(s) into the Academy Problem Pool?`;
+        ? `确定将 ${poolCandidates.length} 道已标注题目作为独立题包「${cleanTitle}」收录到「1. 题库池 → 📚 经典死活名谱」吗？（不会与实战精选或学院原创混淆）`
+        : `Import ${poolCandidates.length} solved problem(s) as independent pack "${cleanTitle}" into Classical Books?`;
     if (!window.confirm(confirmMsg)) return;
 
     setImportingToPool(true);
     try {
-      const drafts = poolCandidates.map((it) =>
+      const drafts = poolCandidates.map(({ it, origIdx }) =>
         buildDraftFromSolvedCandidates({
           item: it.parsed,
           candidates: it.candidates,
@@ -1025,14 +1039,20 @@ export function SgfAutoSolveView() {
           levels: it.levels,
           stage: it.stage,
           topics: it.topics,
+          collection: {
+            id: cleanId,
+            title: cleanTitle,
+            author: collectionAuthor.trim() || undefined,
+            index: origIdx + 1,
+          },
           locale,
         })
       );
       const saved = await saveBatchToPool(drafts, firebaseUser.uid);
       setFeedback(
         locale === 'zh'
-          ? `✅ 已将 ${saved} 道题目导入学院题库池（可在「1. 题库池」查看并加入讲义）。`
-          : `✅ Imported ${saved} problem(s) into the Academy Problem Pool.`
+          ? `✅ 已将 ${saved} 道题目收录至「1. 题库池 → 📚 经典死活名谱」独立题包「${cleanTitle}」。`
+          : `✅ Imported ${saved} problem(s) into Classical Books pack "${cleanTitle}".`
       );
     } catch (err: unknown) {
       setFeedback(

@@ -20,6 +20,7 @@ import {
   suggestLevelsForVolumes,
   validatePvMoves,
 } from '../src/lib/sgfAutoSolve.ts';
+import { classifyPoolSection, normalizeDraftPuzzle } from '../src/lib/packExport.ts';
 import type { LivePositionCheckResult } from '../src/services/positionCheckService.ts';
 
 test('parseUnansweredSgfItem parses standard AB/AW tsumego with PL turn', () => {
@@ -600,4 +601,42 @@ test('parseUnansweredSgfItem extracts original Guanzipu branches even with wrapp
   assert.equal(g1.originalBranches?.[0].moves.length, 5);
   assert.equal(g1.originalBranches?.[0].comment, '妙甚');
   assert.equal(extractVolumeKey(g1.title), '上卷');
+});
+
+test('classifyPoolSection and normalizeDraftPuzzle preserve independent classical book packs', () => {
+  assert.equal(
+    classifyPoolSection({ id: 'pro-001', sourceCategory: 'pro', moveNumber: 42 }),
+    'real_game'
+  );
+  assert.equal(
+    classifyPoolSection({ id: 'author-001', sourceCategory: 'teacher' }),
+    'original'
+  );
+  assert.equal(
+    classifyPoolSection({
+      id: 'sgfsolve-guanzipu-1',
+      collectionId: 'guanzipu',
+      poolSection: 'classical',
+    }),
+    'classical'
+  );
+
+  const normalized = normalizeDraftPuzzle({
+    id: 'sgfsolve-guanzipu-1',
+    title: '官子谱上卷第1题',
+    boardSize: 19,
+    toPlay: 'W',
+    objective: '白先',
+    stones: [{ x: 17, y: 1, color: 'W' }],
+    poolSection: 'classical',
+    collectionId: 'guanzipu',
+    collectionTitle: '官子谱',
+    collectionAuthor: '过百龄·清',
+    collectionIndex: 1,
+  });
+  assert.equal(normalized.poolSection, 'classical');
+  assert.equal(normalized.collectionId, 'guanzipu');
+  assert.equal(normalized.collectionTitle, '官子谱');
+  assert.equal(normalized.collectionAuthor, '过百龄·清');
+  assert.equal(normalized.collectionIndex, 1);
 });

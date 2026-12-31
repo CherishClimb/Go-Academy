@@ -1,4 +1,4 @@
-import type { AuthorDraftPuzzle, PuzzlePack } from '../types/curriculum.ts';
+import type { AuthorDraftPuzzle, PoolSection, PuzzlePack } from '../types/curriculum.ts';
 import type {
   FocusBox,
   MoveAnalysisMeta,
@@ -102,6 +102,44 @@ export function createDraftPack(drafts: readonly AuthorDraftPuzzle[]): PuzzlePac
   return { schemaVersion: 1, licenseScope: 'proprietary', commercialUse: true, puzzles };
 }
 
+/**
+ * Classifies any problemPool puzzle into one of the 3 Academy Problem Pool sections
+ * (`real_game`, `original`, `classical`), with 100% backward compatibility for legacy documents.
+ */
+export function classifyPoolSection(
+  puzzle: Pick<
+    AuthorDraftPuzzle,
+    | 'id'
+    | 'poolSection'
+    | 'collectionId'
+    | 'moveNumber'
+    | 'sourceGame'
+    | 'sourceCategory'
+    | 'playerTags'
+  >
+): PoolSection {
+  if (
+    puzzle.poolSection === 'real_game' ||
+    puzzle.poolSection === 'original' ||
+    puzzle.poolSection === 'classical'
+  ) {
+    return puzzle.poolSection;
+  }
+  if (puzzle.collectionId || puzzle.id.startsWith('sgfsolve-')) {
+    return 'classical';
+  }
+  if (
+    puzzle.moveNumber !== undefined ||
+    puzzle.sourceCategory === 'pro' ||
+    puzzle.sourceCategory === 'student' ||
+    (puzzle.playerTags && puzzle.playerTags.length > 0) ||
+    Boolean(puzzle.sourceGame)
+  ) {
+    return 'real_game';
+  }
+  return 'original';
+}
+
 /** Shared browser/CLI validation; only declared puzzle fields are serialized. */
 export function normalizeDraftPuzzle(value: unknown, path = 'puzzle'): AuthorDraftPuzzle {
   const draft = record(value, path);
@@ -160,6 +198,45 @@ export function normalizeDraftPuzzle(value: unknown, path = 'puzzle'): AuthorDra
       );
     }
     puzzle.sourceCategory = draft.sourceCategory;
+  }
+  if (draft.poolSection !== undefined) {
+    if (
+      draft.poolSection !== 'real_game' &&
+      draft.poolSection !== 'original' &&
+      draft.poolSection !== 'classical'
+    ) {
+      throw new Error(
+        `${path}.poolSection: expected real_game, original, or classical`
+      );
+    }
+    puzzle.poolSection = draft.poolSection;
+  }
+  const collectionId = optionalString(draft.collectionId, `${path}.collectionId`);
+  if (collectionId !== undefined && collectionId.trim()) {
+    puzzle.collectionId = collectionId.trim();
+  }
+  const collectionTitle = optionalString(
+    draft.collectionTitle,
+    `${path}.collectionTitle`
+  );
+  if (collectionTitle !== undefined && collectionTitle.trim()) {
+    puzzle.collectionTitle = collectionTitle.trim();
+  }
+  const collectionAuthor = optionalString(
+    draft.collectionAuthor,
+    `${path}.collectionAuthor`
+  );
+  if (collectionAuthor !== undefined && collectionAuthor.trim()) {
+    puzzle.collectionAuthor = collectionAuthor.trim();
+  }
+  if (draft.collectionIndex !== undefined && draft.collectionIndex !== null) {
+    if (
+      !Number.isSafeInteger(draft.collectionIndex) ||
+      (draft.collectionIndex as number) < 1
+    ) {
+      throw new Error(`${path}.collectionIndex: expected a positive integer`);
+    }
+    puzzle.collectionIndex = draft.collectionIndex as number;
   }
   if (draft.playerTags !== undefined && draft.playerTags !== null) {
     if (

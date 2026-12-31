@@ -29,7 +29,7 @@ import {
   resolveTreePath,
 } from '../lib/variationTree';
 import { getNodePosition, type BoardNode, type GameMove } from '../lib/goEngine';
-import { parsePuzzlePack } from '../lib/packExport';
+import { classifyPoolSection, parsePuzzlePack } from '../lib/packExport';
 import {
   CURRICULUM_UNITS_CATALOG,
   getCurriculumUnitTitle,
@@ -99,6 +99,7 @@ import type {
   CurriculumLevel,
   CurriculumPillar,
   CurriculumUnit,
+  PoolSection,
 } from '../types/curriculum';
 import type { ClassDoc } from '../types/models';
 import type {
@@ -2518,6 +2519,8 @@ export function ProblemPoolView({
   useEffect(() => {
     setLevelFilter(initialLevelFilter);
   }, [initialLevelFilter]);
+  const [sectionTab, setSectionTab] = useState<PoolSection>('real_game');
+  const [activeBookId, setActiveBookId] = useState<string | null>(null);
   const [sourceFilter, setSourceFilter] = useState<'all' | PuzzleSourceCategory>('all');
   const [playerFilter, setPlayerFilter] = useState<string>('all');
   const [assignmentFilter, setAssignmentFilter] = useState<string>('all');
@@ -2593,6 +2596,7 @@ export function ProblemPoolView({
   const [tagCustomTopic, setTagCustomTopic] = useState('');
   const [tagHighlights, setTagHighlights] = useState<AiHighlight[]>([]);
   const [tagSource, setTagSource] = useState<PuzzleSourceCategory | ''>('');
+  const [tagPoolSection, setTagPoolSection] = useState<PoolSection>('real_game');
   const [tagPlayersText, setTagPlayersText] = useState('');
   const [tagEvent, setTagEvent] = useState('');
   const [tagDate, setTagDate] = useState('');
@@ -2610,6 +2614,7 @@ export function ProblemPoolView({
       previewPuzzle.aiHighlight ? [...previewPuzzle.aiHighlight] : []
     );
     setTagSource(previewPuzzle.sourceCategory ?? '');
+    setTagPoolSection(classifyPoolSection(previewPuzzle));
     setTagPlayersText((previewPuzzle.playerTags ?? []).join(', '));
     setTagEvent(previewPuzzle.gameEvent ?? '');
     setTagDate(previewPuzzle.gameDate ?? '');
@@ -2635,6 +2640,7 @@ export function ProblemPoolView({
         topic: tagTopics.length > 0 ? tagTopics : undefined,
         aiHighlight: tagHighlights.length > 0 ? tagHighlights : undefined,
         sourceCategory: tagSource || undefined,
+        poolSection: tagPoolSection,
         playerTags: players.length > 0 ? players : undefined,
         gameEvent: tagEvent.trim() || undefined,
         gameDate: tagDate.trim() || undefined,
@@ -2666,6 +2672,7 @@ export function ProblemPoolView({
         kind,
         level: levelFilter === 'all' ? undefined : levelFilter,
         stage: stageFilter === 'all' ? undefined : stageFilter,
+        maxResults: 1000,
       });
       setPool(items);
     } catch (err: unknown) {
@@ -2787,6 +2794,89 @@ export function ProblemPoolView({
     return Array.from(set);
   }, [pool]);
 
+  const sectionCounts = useMemo(() => {
+    const counts: Record<PoolSection, number> = {
+      real_game: 0,
+      original: 0,
+      classical: 0,
+    };
+    for (const p of pool) {
+      counts[classifyPoolSection(p)] += 1;
+    }
+    return counts;
+  }, [pool]);
+
+  const classicalBooks = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        id: string;
+        title: string;
+        author: string;
+        puzzles: PoolPuzzleDoc[];
+        levelCounts: Partial<Record<PuzzleLevel, number>>;
+      }
+    >();
+    for (const p of pool) {
+      if (classifyPoolSection(p) !== 'classical') continue;
+      const cid = p.collectionId || 'classical-misc';
+      const title =
+        p.collectionTitle ||
+        (locale === 'zh'
+          ? '未分组经典死活'
+          : locale === 'de'
+            ? 'Klassiker (Allgemein)'
+            : 'General Classical Tsumego');
+      const existing = map.get(cid);
+      const primaryLvl = getPuzzleLevels(p)[0];
+      if (existing) {
+        existing.puzzles.push(p);
+        if (!existing.author && p.collectionAuthor) {
+          existing.author = p.collectionAuthor;
+        }
+        if (primaryLvl) {
+          existing.levelCounts[primaryLvl] =
+            (existing.levelCounts[primaryLvl] ?? 0) + 1;
+        }
+      } else {
+        map.set(cid, {
+          id: cid,
+          title,
+          author: p.collectionAuthor ?? '',
+          puzzles: [p],
+          levelCounts: primaryLvl ? { [primaryLvl]: 1 } : {},
+        });
+      }
+    }
+    const list = Array.from(map.values());
+    for (const book of list) {
+      book.puzzles.sort((a, b) => {
+        const ai = a.collectionIndex ?? Number.MAX_SAFE_INTEGER;
+        const bi = b.collectionIndex ?? Number.MAX_SAFE_INTEGER;
+        if (ai !== bi) return ai - bi;
+        return a.title.localeCompare(b.title, undefined, { numeric: true });
+      });
+    }
+    return list.sort((a, b) => b.puzzles.length - a.puzzles.length);
+  }, [pool, locale]);
+
+  const activeClassicalBook = useMemo(
+    () =>
+      activeBookId
+        ? classicalBooks.find((b) => b.id === activeBookId) ?? null
+        : null,
+    [classicalBooks, activeBookId]
+  );
+
+  useEffect(() => {
+    if (
+      activeBookId &&
+      !classicalBooks.some((b) => b.id === activeBookId)
+    ) {
+      setActiveBookId(null);
+    }
+  }, [activeBookId, classicalBooks]);
+
   const sourceCounts = useMemo(() => {
     const map: Record<PuzzleSourceCategory, number> = {
       teacher: 0,
@@ -2794,14 +2884,16 @@ export function ProblemPoolView({
       student: 0,
     };
     for (const p of pool) {
+      if (!isStudy && classifyPoolSection(p) !== 'real_game') continue;
       if (p.sourceCategory) map[p.sourceCategory] += 1;
     }
     return map;
-  }, [pool]);
+  }, [pool, isStudy]);
 
   const playerCounts = useMemo(() => {
     const map = new Map<string, number>();
     for (const p of pool) {
+      if (!isStudy && classifyPoolSection(p) !== 'real_game') continue;
       if (sourceFilter !== 'all' && p.sourceCategory !== sourceFilter) continue;
       for (const name of p.playerTags ?? []) {
         map.set(name, (map.get(name) ?? 0) + 1);
@@ -2810,7 +2902,7 @@ export function ProblemPoolView({
     return Array.from(map.entries()).sort(
       (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
     );
-  }, [pool, sourceFilter]);
+  }, [pool, sourceFilter, isStudy]);
 
   useEffect(() => {
     if (
@@ -2850,12 +2942,34 @@ export function ProblemPoolView({
 
   const visiblePool = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return pool.filter((p) => {
-      if (sourceFilter !== 'all' && p.sourceCategory !== sourceFilter) {
-        return false;
-      }
-      if (playerFilter !== 'all' && !(p.playerTags ?? []).includes(playerFilter)) {
-        return false;
+    const baseList =
+      !isStudy && sectionTab === 'classical' && activeClassicalBook
+        ? activeClassicalBook.puzzles
+        : pool;
+    return baseList.filter((p) => {
+      if (!isStudy) {
+        if (classifyPoolSection(p) !== sectionTab) return false;
+        if (sectionTab === 'real_game') {
+          if (sourceFilter !== 'all' && p.sourceCategory !== sourceFilter) {
+            return false;
+          }
+          if (
+            playerFilter !== 'all' &&
+            !(p.playerTags ?? []).includes(playerFilter)
+          ) {
+            return false;
+          }
+        }
+      } else {
+        if (sourceFilter !== 'all' && p.sourceCategory !== sourceFilter) {
+          return false;
+        }
+        if (
+          playerFilter !== 'all' &&
+          !(p.playerTags ?? []).includes(playerFilter)
+        ) {
+          return false;
+        }
       }
       if (assignmentFilter === 'unassigned') {
         const assignedLecs = lecturesByPuzzleId.get(p.id) ?? [];
@@ -2896,6 +3010,9 @@ export function ProblemPoolView({
     });
   }, [
     pool,
+    isStudy,
+    sectionTab,
+    activeClassicalBook,
     sourceFilter,
     playerFilter,
     assignmentFilter,
@@ -3013,8 +3130,118 @@ export function ProblemPoolView({
         </div>
       </div>
 
-      {/* Three-Source Quick Tabs (Teacher / Pro / Student Games) */}
+      {/* 3-Section Problem Pool Switcher: Real-Game Picks · Academy Originals · Classical Books */}
       {!isStudy && (
+        <div className="grid gap-2.5 sm:grid-cols-3">
+          {(
+            [
+              {
+                id: 'real_game' as const,
+                icon: '⚔️',
+                title:
+                  locale === 'de'
+                    ? 'Partie-Aufgaben'
+                    : locale === 'en'
+                      ? 'Real-Game Picks'
+                      : '实战精选',
+                subtitle:
+                  locale === 'de'
+                    ? 'Aus Lehrer-, Profi- & Schülerpartien'
+                    : locale === 'en'
+                      ? 'Extracted from real games'
+                      : '从职业 / 老师 / 学生实战提炼',
+                countLabel:
+                  locale === 'zh'
+                    ? `${sectionCounts.real_game} 题`
+                    : `${sectionCounts.real_game}`,
+                activeRing: 'border-indigo-600 bg-indigo-50/70 text-indigo-950',
+                badgeBg: 'bg-indigo-600 text-white',
+              },
+              {
+                id: 'original' as const,
+                icon: '✨',
+                title:
+                  locale === 'de'
+                    ? 'Akademie-Originale'
+                    : locale === 'en'
+                      ? 'Academy Originals'
+                      : '学院原创',
+                subtitle:
+                  locale === 'de'
+                    ? 'Handgefertigte eigene Aufgaben'
+                    : locale === 'en'
+                      ? 'Handcrafted teacher originals'
+                      : '老师在出题模式亲手创作',
+                countLabel:
+                  locale === 'zh'
+                    ? `${sectionCounts.original} 题`
+                    : `${sectionCounts.original}`,
+                activeRing: 'border-emerald-600 bg-emerald-50/70 text-emerald-950',
+                badgeBg: 'bg-emerald-600 text-white',
+              },
+              {
+                id: 'classical' as const,
+                icon: '📚',
+                title:
+                  locale === 'de'
+                    ? 'Klassiker-Bände'
+                    : locale === 'en'
+                      ? 'Classical Books'
+                      : '经典死活名谱',
+                subtitle:
+                  locale === 'de'
+                    ? 'Geordnete Einzelbände (nie gemischt)'
+                    : locale === 'en'
+                      ? 'Independent book packs (never scattered)'
+                      : '按独立书目题包收录，绝不打散',
+                countLabel:
+                  locale === 'zh'
+                    ? `${classicalBooks.length} 本 · ${sectionCounts.classical} 题`
+                    : `${classicalBooks.length} books · ${sectionCounts.classical}`,
+                activeRing: 'border-amber-600 bg-amber-50/70 text-amber-950',
+                badgeBg: 'bg-amber-600 text-white',
+              },
+            ] as const
+          ).map((sec) => {
+            const on = sectionTab === sec.id;
+            return (
+              <button
+                key={sec.id}
+                type="button"
+                onClick={() => {
+                  setSectionTab(sec.id);
+                  if (sec.id !== 'classical') setActiveBookId(null);
+                  setSelectedPoolIds(new Set());
+                }}
+                className={`flex cursor-pointer items-center justify-between gap-2 rounded-2xl border p-3.5 text-left transition ${
+                  on
+                    ? `${sec.activeRing} shadow-xs`
+                    : 'border-stone-200 bg-white text-stone-800 hover:border-stone-300 hover:bg-stone-50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <p className="text-sm font-bold">
+                    {sec.icon} {sec.title}
+                  </p>
+                  <p className="mt-0.5 truncate text-[11px] text-stone-500">
+                    {sec.subtitle}
+                  </p>
+                </div>
+                <span
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                    on ? sec.badgeBg : 'bg-stone-100 text-stone-700'
+                  }`}
+                >
+                  {sec.countLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Three-Source Quick Tabs (shown inside Real-Game Picks) */}
+      {!isStudy && sectionTab === 'real_game' && (
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -3025,7 +3252,7 @@ export function ProblemPoolView({
                 : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
             }`}
           >
-            {t.author.tagging.filterAllSources} ({pool.length})
+            {t.author.tagging.filterAllSources} ({sectionCounts.real_game})
           </button>
           {PUZZLE_SOURCE_CATEGORIES.map((src) => {
             const active = sourceFilter === src;
@@ -3053,8 +3280,8 @@ export function ProblemPoolView({
         </div>
       )}
 
-      {/* Player Name Quick Filter Bar (especially for Pro Games) */}
-      {!isStudy && playerCounts.length > 0 && (
+      {/* Player Name Quick Filter Bar (inside Real-Game Picks) */}
+      {!isStudy && sectionTab === 'real_game' && playerCounts.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-purple-200/80 bg-purple-50/40 px-3 py-2">
           <span className="text-[11px] font-bold text-purple-950">
             👤 {t.curriculum.pool.filterPlayersLabel}:
@@ -3104,7 +3331,41 @@ export function ProblemPoolView({
         </div>
       )}
 
-      {/* Filters */}
+      {/* Classical Books Independent Pack Header (when viewing inside a specific book) */}
+      {!isStudy && sectionTab === 'classical' && activeClassicalBook && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveBookId(null);
+                setSelectedPoolIds(new Set());
+              }}
+              className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-bold text-amber-950 hover:bg-amber-100"
+            >
+              ← {locale === 'zh' ? '返回全部名谱' : 'All Books'}
+            </button>
+            <div>
+              <h3 className="text-sm font-bold text-amber-950">
+                📖 {activeClassicalBook.title}
+                {activeClassicalBook.author ? (
+                  <span className="ml-2 text-xs font-normal text-amber-800">
+                    {activeClassicalBook.author}
+                  </span>
+                ) : null}
+              </h3>
+            </div>
+          </div>
+          <span className="rounded-full bg-amber-600 px-2.5 py-0.5 text-xs font-bold text-white">
+            {locale === 'zh'
+              ? `共 ${activeClassicalBook.puzzles.length} 题`
+              : `${activeClassicalBook.puzzles.length} puzzles`}
+          </span>
+        </div>
+      )}
+
+      {/* Filters (hidden on Classical Books shelf overview; shown inside a book or in Real-Game / Originals) */}
+      {(isStudy || sectionTab !== 'classical' || activeClassicalBook) && (
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-white p-3 shadow-xs">
         <select
           aria-label={t.curriculum.pool.filterAllAssignments}
@@ -3225,9 +3486,12 @@ export function ProblemPoolView({
           )}
         </span>
       </div>
+      )}
 
       {/* Multi-Select Batch Add to Lecture Bar */}
-      {lectures.length > 0 && visiblePool.length > 0 && (
+      {lectures.length > 0 &&
+        visiblePool.length > 0 &&
+        (isStudy || sectionTab !== 'classical' || activeClassicalBook) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-2.5 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-bold text-indigo-950">
@@ -3337,6 +3601,74 @@ export function ProblemPoolView({
         <div className="rounded-xl border border-stone-200 bg-white py-12 text-center text-sm text-stone-500">
           {t.common.loading}
         </div>
+      ) : !isStudy && sectionTab === 'classical' && !activeClassicalBook ? (
+        classicalBooks.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-amber-300 bg-amber-50/40 p-10 text-center text-xs text-amber-950">
+            <p className="text-sm font-bold">
+              {locale === 'zh'
+                ? '📚 还没有收录经典死活名谱题包'
+                : '📚 No classical book packs imported yet'}
+            </p>
+            <p className="mt-1.5 text-amber-900/80">
+              {locale === 'zh'
+                ? '可在「3. 题集标注答案」跑完《官子谱》《碁经众妙》等整本古谱后，点击右上角「📤 导出 ▾ → 🏛️ 将已选题目导入学院题库池」，即可按独立书目题包自动归档在这里。'
+                : 'Solve a classical SGF book in tab 3 and use Export → Import into Academy Pool to archive it here as an independent book pack.'}
+            </p>
+          </div>
+        ) : (
+          <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+            {classicalBooks.map((book) => (
+              <div
+                key={book.id}
+                onClick={() => setActiveBookId(book.id)}
+                className="group flex cursor-pointer flex-col justify-between rounded-2xl border border-amber-200/90 bg-white p-4 shadow-xs transition hover:border-amber-500 hover:shadow-md"
+              >
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="inline-block rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                        📚 {locale === 'zh' ? '独立名谱题包' : 'Classical Book Pack'}
+                      </span>
+                      <h3 className="mt-1.5 truncate text-base font-bold text-stone-900 group-hover:text-amber-800">
+                        {book.title}
+                      </h3>
+                      {book.author && (
+                        <p className="text-xs text-stone-500">{book.author}</p>
+                      )}
+                    </div>
+                    <span className="shrink-0 rounded-xl bg-amber-600 px-2.5 py-1 text-xs font-bold text-white">
+                      {locale === 'zh'
+                        ? `${book.puzzles.length} 题`
+                        : `${book.puzzles.length}`}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1 pt-1">
+                    {PUZZLE_LEVELS.filter((lvl) => (book.levelCounts[lvl] ?? 0) > 0).map(
+                      (lvl) => (
+                        <span
+                          key={lvl}
+                          className="rounded-full bg-stone-100 px-2 py-0.5 text-[10px] font-semibold text-stone-700"
+                        >
+                          {t.common.puzzleLevels[lvl]} · {book.levelCounts[lvl]}
+                        </span>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-4 flex items-center justify-between border-t border-stone-100 pt-2.5 text-xs font-bold text-amber-800">
+                  <span>
+                    {locale === 'zh'
+                      ? '按原书顺序浏览与编入讲义'
+                      : 'Browse in book order & add to lectures'}
+                  </span>
+                  <span className="transition group-hover:translate-x-0.5">→</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )
       ) : visiblePool.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-stone-300 bg-white p-10 text-center text-xs text-stone-500">
           {isStudy
@@ -3857,6 +4189,35 @@ export function ProblemPoolView({
                           {t.curriculum.pool.saveTagsBtn}
                         </button>
                       </div>
+
+                      {/* Pool Section (Real-Game / Original / Classical) */}
+                      {!isStudy && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="mr-1 text-[11px] font-semibold text-stone-500">
+                            {locale === 'zh' ? '题库分区:' : 'Section:'}
+                          </span>
+                          {(
+                            [
+                              ['real_game', locale === 'zh' ? '⚔️ 实战精选' : '⚔️ Real-Game'],
+                              ['original', locale === 'zh' ? '✨ 学院原创' : '✨ Original'],
+                              ['classical', locale === 'zh' ? '📚 经典死活名谱' : '📚 Classical'],
+                            ] as const
+                          ).map(([secId, secLabel]) => (
+                            <button
+                              key={secId}
+                              type="button"
+                              onClick={() => setTagPoolSection(secId)}
+                              className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                tagPoolSection === secId
+                                  ? 'bg-stone-900 text-white'
+                                  : 'border border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                              }`}
+                            >
+                              {secLabel}
+                            </button>
+                          ))}
+                        </div>
+                      )}
 
                       {/* Source Category */}
                       <div className="flex flex-wrap items-center gap-1">

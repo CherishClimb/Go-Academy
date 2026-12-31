@@ -38,6 +38,8 @@ export interface CurriculumData {
 
 export type StoneColor = 'B' | 'W';
 export type MistakeCategory = 'local_fight' | 'direction' | 'life_death' | 'endgame';
+/** Top-level Academy Problem Pool sections: real-game extractions, academy originals, or independent classical book packs. */
+export type PoolSection = 'real_game' | 'original' | 'classical';
 
 /** Unsolved original position for drafts.json and external solver processing. */
 export interface AuthorDraftPuzzle extends Partial<PuzzleTags>, Partial<CandidateSource> {
@@ -55,6 +57,16 @@ export interface AuthorDraftPuzzle extends Partial<PuzzleTags>, Partial<Candidat
   kind?: PuzzleKind;
   /** Origin game category: Teacher's own games, Pro games, or Student games. */
   sourceCategory?: PuzzleSourceCategory;
+  /** Top-level Academy Problem Pool section: real_game | original | classical. */
+  poolSection?: PoolSection;
+  /** Classical book pack ID (keeps imported book puzzles grouped as an independent pack). */
+  collectionId?: string;
+  /** Classical book pack display title (e.g. '官子谱', '碁经众妙'). */
+  collectionTitle?: string;
+  /** Classical book pack author/era (e.g. '过百龄·清'). */
+  collectionAuthor?: string;
+  /** 1-based problem order inside its classical book pack. */
+  collectionIndex?: number;
   /** Player name tags (especially for Pro Games, e.g. ['Lee Sedol', 'AlphaGo']). */
   playerTags?: string[];
   /** Optional tournament or match name (e.g. '45th Kisei Title Match'). */

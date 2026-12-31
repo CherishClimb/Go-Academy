@@ -1085,6 +1085,12 @@ export function buildDraftFromSolvedCandidates(params: {
   levels: readonly PuzzleLevel[];
   stage: PuzzleStage;
   topics: readonly PuzzleTopic[];
+  collection?: {
+    id: string;
+    title: string;
+    author?: string;
+    index: number;
+  };
   locale?: 'zh' | 'en' | 'de';
 }): AuthorDraftPuzzle {
   const {
@@ -1212,6 +1218,17 @@ export function buildDraftFromSolvedCandidates(params: {
     aiHighlight: [],
     sourceGame: item.fileName,
     sourceCategory: 'teacher',
+    poolSection: 'classical',
+    ...(params.collection
+      ? {
+          collectionId: params.collection.id,
+          collectionTitle: params.collection.title,
+          ...(params.collection.author?.trim()
+            ? { collectionAuthor: params.collection.author.trim() }
+            : {}),
+          collectionIndex: params.collection.index,
+        }
+      : {}),
     status: 'ready',
   };
 }
