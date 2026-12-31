@@ -784,4 +784,10 @@ test('parseSolvedJsonForPoolImport converts both Fun with Tsumego JSON array and
     parseSolvedJsonForPoolImport(JSON.stringify({ puzzles: [] }), 'legacy_solved.json'),
     null
   );
+
+  // 4) Classical Chinese 3-volume books (官子谱 上/中/下卷) never map 上卷 to beginner!
+  const gzLevels = suggestLevelsForVolumes(['上卷', '中卷', '下卷'], '官子谱');
+  assert.equal(gzLevels['上卷'], '1d-3d');
+  assert.equal(gzLevels['中卷'], '1d-3d');
+  assert.equal(gzLevels['下卷'], '4d+');
 });

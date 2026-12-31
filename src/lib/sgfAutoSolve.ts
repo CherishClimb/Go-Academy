@@ -167,16 +167,43 @@ export function extractVolumeKey(title: string, fileName = ''): string | null {
 }
 
 /**
- * Suggests a smooth progressive level mapping across N ordered volumes (e.g. Lee Chang-ho Vol 1..6).
+ * Suggests realistic progressive levels across N ordered volumes/chapters.
+ * Classical Go books (官子谱, 玄玄棋经, 碁经众妙, 发阳论, etc.) never start at 30k-16k beginner!
  */
 export function suggestLevelsForVolumes(
-  volumeKeys: readonly string[]
+  volumeKeys: readonly string[],
+  bookTitle = ''
 ): Record<string, PuzzleLevel> {
-  const sorted = [...volumeKeys].sort(compareSgfFileNames);
-  const scale: PuzzleLevel[] =
-    sorted.length === 6
-      ? ['15k-9k', '8k-4k', '8k-4k', '3k-1k', '1d-3d', '4d+']
-      : ['beginner', '15k-9k', '8k-4k', '3k-1k', '1d-3d', '4d+'];
+  const cnVolOrder: Record<string, number> = { 上卷: 1, 中卷: 2, 下卷: 3 };
+  const sorted = [...volumeKeys].sort((a, b) => {
+    const ca = cnVolOrder[a];
+    const cb = cnVolOrder[b];
+    if (ca !== undefined && cb !== undefined) return ca - cb;
+    return compareSgfFileNames(a, b);
+  });
+  const titleLower = bookTitle.toLowerCase();
+  const isAdvancedClassical =
+    /官子谱|玄玄棋经|发阳论|天龙图|棋经众妙|碁经众妙|死活辞典|guanzipu|xuanxuan|hatsuron|gokyo/.test(
+      titleLower
+    );
+  const isCnThreeVols =
+    sorted.length === 3 && sorted.every((k) => /^[上中下]卷$/.test(k));
+
+  let scale: PuzzleLevel[];
+  if (isCnThreeVols) {
+    // Classical 上/中/下卷 books (e.g. 官子谱) are high-kyu to dan level, never 30k beginner!
+    scale = isAdvancedClassical
+      ? ['1d-3d', '1d-3d', '4d+']
+      : ['3k-1k', '1d-3d', '4d+'];
+  } else if (sorted.length === 6) {
+    // e.g. Lee Chang-ho Vol 1..6
+    scale = ['15k-9k', '8k-4k', '8k-4k', '3k-1k', '1d-3d', '4d+'];
+  } else if (isAdvancedClassical) {
+    scale = ['8k-4k', '3k-1k', '1d-3d', '4d+'];
+  } else {
+    scale = ['15k-9k', '8k-4k', '3k-1k', '1d-3d', '4d+'];
+  }
+
   const out: Record<string, PuzzleLevel> = {};
   sorted.forEach((key, idx) => {
     if (sorted.length === scale.length) {

@@ -887,7 +887,10 @@ export function SgfAutoSolveView() {
         if (vk) volCounts.set(vk, (volCounts.get(vk) ?? 0) + 1);
       }
       if (volCounts.size >= 2) {
-        const suggested = suggestLevelsForVolumes(Array.from(volCounts.keys()));
+        const suggested = suggestLevelsForVolumes(
+          Array.from(volCounts.keys()),
+          effectiveTitle
+        );
         setVolumeLevelMap((prev) =>
           startingFresh ? suggested : { ...suggested, ...prev }
         );
@@ -1705,7 +1708,8 @@ export function SgfAutoSolveView() {
     if (detectedVolumes.length < 2) return;
     setVolumeLevelMap((prev) => {
       const suggested = suggestLevelsForVolumes(
-        detectedVolumes.map((v) => v.key)
+        detectedVolumes.map((v) => v.key),
+        collectionTitle
       );
       let changed = false;
       const next = { ...prev };
@@ -1773,17 +1777,25 @@ export function SgfAutoSolveView() {
     setFeedback(msg);
   }
 
-  function handleApplyProgressiveSixBands() {
+  function handleApplyLevelToAll() {
+    if (items.length === 0) return;
+    setItems((prev) => prev.map((it) => ({ ...it, levels: [rangeLevel] })));
+    setAutoEstimateLevel(false);
+    const msg =
+      locale === 'zh'
+        ? `✓ 已一键将整本全部 ${items.length} 题设为「${t.common.puzzleLevels[rangeLevel]}」！`
+        : `✓ Set all ${items.length} problem(s) to ${t.common.puzzleLevels[rangeLevel]}!`;
+    setLevelAppliedNotice(msg);
+    setFeedback(msg);
+  }
+
+  function handleApplyProgressiveBands(preset: 'kyu_to_dan' | 'classical_dan') {
     const total = items.length;
     if (total < 2) return;
-    const bands: PuzzleLevel[] = [
-      '15k-9k',
-      '8k-4k',
-      '8k-4k',
-      '3k-1k',
-      '1d-3d',
-      '4d+',
-    ];
+    const bands: PuzzleLevel[] =
+      preset === 'classical_dan'
+        ? ['3k-1k', '1d-3d', '1d-3d', '4d+']
+        : ['15k-9k', '8k-4k', '8k-4k', '3k-1k', '1d-3d', '4d+'];
     setItems((prev) =>
       prev.map((it, idx) => {
         const bandIdx = Math.min(
@@ -1796,8 +1808,10 @@ export function SgfAutoSolveView() {
     setAutoEstimateLevel(false);
     const msg =
       locale === 'zh'
-        ? `✓ 已按题序将全部 ${total} 题均分成 6 档渐进定级！`
-        : `✓ Applied progressive 6-band levels across all ${total} problems!`;
+        ? preset === 'classical_dan'
+          ? `✓ 已按古谱高段渐进定级（3k → 4d+）完成全部 ${total} 题！`
+          : `✓ 已按题序将全部 ${total} 题均分成 6 档渐进定级（15k → 4d+）！`
+        : `✓ Applied progressive levels across all ${total} problems!`;
     setLevelAppliedNotice(msg);
     setFeedback(msg);
   }
@@ -2266,6 +2280,25 @@ export function SgfAutoSolveView() {
                 ({settingsSummary})
               </span>
             </button>
+
+            {/* 2.5 Prominent One-Click Batch Leveling Toggle */}
+            {items.length > 0 && (
+              <button
+                type="button"
+                disabled={batchRunning}
+                onClick={() => {
+                  setShowBatchLevelDrawer((v) => !v);
+                  setOpenMenu('none');
+                }}
+                className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-bold transition disabled:opacity-40 ${
+                  showBatchLevelDrawer
+                    ? 'border-amber-600 bg-amber-600 text-white'
+                    : 'border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100'
+                }`}
+              >
+                🏷 {locale === 'zh' ? '一键定级' : 'Batch Rank'}
+              </button>
+            )}
 
             {/* 3. Unified Export / Import-to-Pool Dropdown */}
             <div className="relative">
@@ -2896,23 +2929,21 @@ export function SgfAutoSolveView() {
                 </div>
               </div>
 
-              {/* Collapsible Batch Level Assigner (clean, out of the way until opened!) */}
-              {showBatchLevelDrawer && items.length >= 2 && (
-                <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/70 p-2.5 text-[11px]">
-                  {/* Tag Checked Selection */}
-                  {checkedIds.size > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 border-b border-amber-200/70 pb-2">
-                      <span className="font-bold text-amber-950">
-                        {locale === 'zh'
-                          ? `已选 ${checkedIds.size} 题 →`
-                          : `${checkedIds.size} selected →`}
-                      </span>
+              {/* Collapsible Batch Level Assigner (ALL 3 methods always accessible!) */}
+              {showBatchLevelDrawer && items.length >= 1 && (
+                <div className="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/80 p-2.5 text-[11px]">
+                  {/* 1) One-click Whole Book / Selected Level */}
+                  <div className="space-y-1.5 border-b border-amber-200/70 pb-2">
+                    <p className="font-bold text-amber-950">
+                      {locale === 'zh' ? '⚡ 一键批量定级' : '⚡ Quick Level Assign'}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <select
                         value={rangeLevel}
                         onChange={(e) =>
                           setRangeLevel(e.target.value as PuzzleLevel)
                         }
-                        className="rounded border border-amber-300 bg-white px-1.5 py-0.5 text-[11px] font-semibold text-stone-900"
+                        className="rounded border border-amber-300 bg-white px-2 py-1 text-[11px] font-semibold text-stone-900"
                       >
                         {PUZZLE_LEVELS.map((lvl) => (
                           <option key={lvl} value={lvl}>
@@ -2923,22 +2954,36 @@ export function SgfAutoSolveView() {
                       <button
                         type="button"
                         disabled={batchRunning}
-                        onClick={handleApplyLevelToChecked}
-                        className="cursor-pointer rounded bg-stone-900 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-stone-800"
+                        onClick={handleApplyLevelToAll}
+                        className="cursor-pointer rounded bg-amber-700 px-2 py-1 text-[10px] font-bold text-white hover:bg-amber-800"
                       >
-                        {locale === 'zh' ? '套用' : 'Apply'}
+                        {locale === 'zh'
+                          ? `整本 (${items.length}题)`
+                          : `All (${items.length})`}
                       </button>
+                      {checkedIds.size > 0 && (
+                        <button
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={handleApplyLevelToChecked}
+                          className="cursor-pointer rounded bg-stone-900 px-2 py-1 text-[10px] font-bold text-white hover:bg-stone-800"
+                        >
+                          {locale === 'zh'
+                            ? `已选 (${checkedIds.size}题)`
+                            : `Selected (${checkedIds.size})`}
+                        </button>
+                      )}
                     </div>
-                  )}
+                  </div>
 
-                  {/* Per-Volume / Per-Chapter */}
-                  {detectedVolumes.length >= 2 ? (
-                    <div className="space-y-1.5">
+                  {/* 2) Per-Volume / Per-Chapter (when detected) */}
+                  {detectedVolumes.length >= 2 && (
+                    <div className="space-y-1.5 border-b border-amber-200/70 pb-2">
                       <div className="flex items-center justify-between">
                         <span className="font-bold text-amber-950">
                           {locale === 'zh'
-                            ? `检测到 ${detectedVolumes.length} 卷/章`
-                            : `${detectedVolumes.length} volumes/chapters`}
+                            ? `按卷定级（${detectedVolumes.length} 卷）`
+                            : `By Volume (${detectedVolumes.length})`}
                         </span>
                         <button
                           type="button"
@@ -2946,7 +2991,7 @@ export function SgfAutoSolveView() {
                           onClick={handleApplyVolumeLevels}
                           className="cursor-pointer rounded bg-amber-700 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-amber-800"
                         >
-                          {locale === 'zh' ? '一键套用全部' : 'Apply All'}
+                          {locale === 'zh' ? '一键套用各卷' : 'Apply Volumes'}
                         </button>
                       </div>
                       <div className="grid grid-cols-2 gap-1.5">
@@ -2980,19 +3025,31 @@ export function SgfAutoSolveView() {
                         ))}
                       </div>
                     </div>
-                  ) : (
+                  )}
+
+                  {/* 3) Progressive Bands & Custom #Range (ALWAYS available!) */}
+                  {items.length >= 2 && (
                     <div className="space-y-1.5">
-                      <button
-                        type="button"
-                        disabled={batchRunning}
-                        onClick={handleApplyProgressiveSixBands}
-                        className="w-full cursor-pointer rounded-lg bg-amber-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-amber-800"
-                      >
-                        {locale === 'zh'
-                          ? '✨ 按题序均分 6 档（15k → 4d+）'
-                          : '✨ Auto 6 Progressive Bands'}
-                      </button>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={() => handleApplyProgressiveBands('kyu_to_dan')}
+                          className="cursor-pointer rounded-lg bg-amber-600 px-2 py-1.5 text-[10px] font-bold text-white hover:bg-amber-700"
+                        >
+                          ✨ {locale === 'zh' ? '均分 15k→4d+' : '15k → 4d+'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={() => handleApplyProgressiveBands('classical_dan')}
+                          className="cursor-pointer rounded-lg bg-stone-900 px-2 py-1.5 text-[10px] font-bold text-white hover:bg-stone-800"
+                        >
+                          ✨ {locale === 'zh' ? '古谱 3k→4d+' : '3k → 4d+'}
+                        </button>
+                      </div>
                       <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[10px] font-semibold text-stone-600">#</span>
                         <input
                           type="number"
                           min={1}
@@ -3010,26 +3067,13 @@ export function SgfAutoSolveView() {
                           onChange={(e) => setRangeEnd(Number(e.target.value))}
                           className="w-12 rounded border border-amber-300 bg-white px-1 py-0.5 text-center text-[11px] font-bold"
                         />
-                        <select
-                          value={rangeLevel}
-                          onChange={(e) =>
-                            setRangeLevel(e.target.value as PuzzleLevel)
-                          }
-                          className="rounded border border-amber-300 bg-white px-1 py-0.5 text-[11px] font-semibold"
-                        >
-                          {PUZZLE_LEVELS.map((lvl) => (
-                            <option key={lvl} value={lvl}>
-                              {t.common.puzzleLevels[lvl]}
-                            </option>
-                          ))}
-                        </select>
                         <button
                           type="button"
                           disabled={batchRunning}
                           onClick={handleApplyRangeLevel}
-                          className="cursor-pointer rounded bg-stone-900 px-2 py-0.5 text-[10px] font-bold text-white"
+                          className="cursor-pointer rounded bg-stone-900 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-stone-800"
                         >
-                          ✓
+                          {locale === 'zh' ? '区间设级' : 'Set Range'}
                         </button>
                       </div>
                     </div>

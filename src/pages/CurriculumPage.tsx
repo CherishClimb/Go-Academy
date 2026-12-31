@@ -86,6 +86,7 @@ import {
   type OriginalGameEntry,
 } from '../services/originalGameService';
 import {
+  batchUpdatePoolLevels,
   deletePuzzleFromPool,
   fetchPuzzlesByIds,
   queryProblemPool,
@@ -2522,6 +2523,8 @@ export function ProblemPoolView({
   }, [initialLevelFilter]);
   const [sectionTab, setSectionTab] = useState<PoolSection>('real_game');
   const [activeBookId, setActiveBookId] = useState<string | null>(null);
+  const [bookBatchLevel, setBookBatchLevel] = useState<PuzzleLevel>('1d-3d');
+  const [batchLevelingBook, setBatchLevelingBook] = useState(false);
   const [poolPage, setPoolPage] = useState(1);
   const POOL_PAGE_SIZE = 48;
   const [sourceFilter, setSourceFilter] = useState<'all' | PuzzleSourceCategory>('all');
@@ -3413,34 +3416,215 @@ export function ProblemPoolView({
 
       {/* Classical Books Independent Pack Header (when viewing inside a specific book) */}
       {!isStudy && sectionTab === 'classical' && activeClassicalBook && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5">
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => {
-                setActiveBookId(null);
-                setSelectedPoolIds(new Set());
-              }}
-              className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-bold text-amber-950 hover:bg-amber-100"
-            >
-              ← {locale === 'zh' ? '返回全部名谱' : 'All Books'}
-            </button>
-            <div>
-              <h3 className="text-sm font-bold text-amber-950">
-                📖 {activeClassicalBook.title}
-                {activeClassicalBook.author ? (
-                  <span className="ml-2 text-xs font-normal text-amber-800">
-                    {activeClassicalBook.author}
-                  </span>
-                ) : null}
-              </h3>
+        <div className="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveBookId(null);
+                  setSelectedPoolIds(new Set());
+                }}
+                className="cursor-pointer rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-bold text-amber-950 hover:bg-amber-100"
+              >
+                ← {locale === 'zh' ? '返回全部名谱' : 'All Books'}
+              </button>
+              <div>
+                <h3 className="text-sm font-bold text-amber-950">
+                  📖 {activeClassicalBook.title}
+                  {activeClassicalBook.author ? (
+                    <span className="ml-2 text-xs font-normal text-amber-800">
+                      {activeClassicalBook.author}
+                    </span>
+                  ) : null}
+                </h3>
+              </div>
             </div>
+            <span className="rounded-full bg-amber-600 px-2.5 py-0.5 text-xs font-bold text-white">
+              {locale === 'zh'
+                ? `共 ${activeClassicalBook.puzzles.length} 题`
+                : `${activeClassicalBook.puzzles.length} puzzles`}
+            </span>
           </div>
-          <span className="rounded-full bg-amber-600 px-2.5 py-0.5 text-xs font-bold text-white">
-            {locale === 'zh'
-              ? `共 ${activeClassicalBook.puzzles.length} 题`
-              : `${activeClassicalBook.puzzles.length} puzzles`}
-          </span>
+
+          {/* One-Click Batch Leveling right inside the Classical Book pack */}
+          {uid && (
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-amber-200/80 pt-2 text-[11px]">
+              <span className="font-bold text-amber-950">
+                🏷 {locale === 'zh' ? '一键定级：' : 'Batch Rank:'}
+              </span>
+              <select
+                value={bookBatchLevel}
+                disabled={batchLevelingBook}
+                onChange={(e) =>
+                  setBookBatchLevel(e.target.value as PuzzleLevel)
+                }
+                className="rounded-lg border border-amber-300 bg-white px-2 py-1 text-xs font-semibold text-stone-900"
+              >
+                {PUZZLE_LEVELS.map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {t.common.puzzleLevels[lvl]}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={batchLevelingBook}
+                onClick={async () => {
+                  const targets =
+                    selectedPoolIds.size > 0
+                      ? activeClassicalBook.puzzles.filter((p) =>
+                          selectedPoolIds.has(p.id)
+                        )
+                      : activeClassicalBook.puzzles;
+                  if (targets.length === 0) return;
+                  const ok = window.confirm(
+                    locale === 'zh'
+                      ? `确定将${selectedPoolIds.size > 0 ? `已选的 ${targets.length} 题` : `本书全部 ${targets.length} 题`}统一设为「${t.common.puzzleLevels[bookBatchLevel]}」吗？`
+                      : `Set ${targets.length} puzzle(s) to ${t.common.puzzleLevels[bookBatchLevel]}?`
+                  );
+                  if (!ok) return;
+                  setBatchLevelingBook(true);
+                  setFeedback(null);
+                  try {
+                    const count = await batchUpdatePoolLevels(
+                      targets.map((p) => ({
+                        id: p.id,
+                        levels: [bookBatchLevel],
+                      })),
+                      uid
+                    );
+                    await fetchPool();
+                    setFeedback(
+                      locale === 'zh'
+                        ? `✅ 已一键更新 ${count} 题的级别为「${t.common.puzzleLevels[bookBatchLevel]}」。`
+                        : `✅ Updated ${count} puzzle(s) to ${t.common.puzzleLevels[bookBatchLevel]}.`
+                    );
+                  } catch (err: unknown) {
+                    setError(
+                      err instanceof Error ? err.message : 'Batch level update failed.'
+                    );
+                  } finally {
+                    setBatchLevelingBook(false);
+                  }
+                }}
+                className="cursor-pointer rounded-lg bg-amber-700 px-2.5 py-1 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-40"
+              >
+                {batchLevelingBook
+                  ? locale === 'zh'
+                    ? '更新中…'
+                    : 'Saving…'
+                  : selectedPoolIds.size > 0
+                    ? locale === 'zh'
+                      ? `套用到已选 (${selectedPoolIds.size}题)`
+                      : `Apply to Selected (${selectedPoolIds.size})`
+                    : locale === 'zh'
+                      ? `整本设为该级 (${activeClassicalBook.puzzles.length}题)`
+                      : `Apply to Whole Book`}
+              </button>
+              <button
+                type="button"
+                disabled={batchLevelingBook || activeClassicalBook.puzzles.length < 2}
+                onClick={async () => {
+                  const list = activeClassicalBook.puzzles;
+                  const bands: PuzzleLevel[] = [
+                    '15k-9k',
+                    '8k-4k',
+                    '8k-4k',
+                    '3k-1k',
+                    '1d-3d',
+                    '4d+',
+                  ];
+                  const ok = window.confirm(
+                    locale === 'zh'
+                      ? `确定按原书顺序将《${activeClassicalBook.title}》全部 ${list.length} 题一键均分定级（15k → 4d+）吗？`
+                      : `Apply progressive 6-band ranking (15k → 4d+) to all ${list.length} puzzles?`
+                  );
+                  if (!ok) return;
+                  setBatchLevelingBook(true);
+                  setFeedback(null);
+                  try {
+                    const count = await batchUpdatePoolLevels(
+                      list.map((p, idx) => ({
+                        id: p.id,
+                        levels: [
+                          bands[
+                            Math.min(
+                              bands.length - 1,
+                              Math.floor((idx / list.length) * bands.length)
+                            )
+                          ],
+                        ],
+                      })),
+                      uid
+                    );
+                    await fetchPool();
+                    setFeedback(
+                      locale === 'zh'
+                        ? `✅ 已按原书题序将 ${count} 题一键渐进定级（15k → 4d+）。`
+                        : `✅ Ranked ${count} puzzles progressively (15k → 4d+).`
+                    );
+                  } catch (err: unknown) {
+                    setError(
+                      err instanceof Error ? err.message : 'Batch level update failed.'
+                    );
+                  } finally {
+                    setBatchLevelingBook(false);
+                  }
+                }}
+                className="cursor-pointer rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-xs font-bold text-amber-950 hover:bg-amber-100 disabled:opacity-40"
+              >
+                ✨ {locale === 'zh' ? '按序均分 15k→4d+' : '15k → 4d+'}
+              </button>
+              <button
+                type="button"
+                disabled={batchLevelingBook || activeClassicalBook.puzzles.length < 2}
+                onClick={async () => {
+                  const list = activeClassicalBook.puzzles;
+                  const bands: PuzzleLevel[] = ['3k-1k', '1d-3d', '1d-3d', '4d+'];
+                  const ok = window.confirm(
+                    locale === 'zh'
+                      ? `确定按古谱高段渐进将《${activeClassicalBook.title}》全部 ${list.length} 题定级（3k → 4d+）吗？`
+                      : `Apply classical high-level ranking (3k → 4d+) to all ${list.length} puzzles?`
+                  );
+                  if (!ok) return;
+                  setBatchLevelingBook(true);
+                  setFeedback(null);
+                  try {
+                    const count = await batchUpdatePoolLevels(
+                      list.map((p, idx) => ({
+                        id: p.id,
+                        levels: [
+                          bands[
+                            Math.min(
+                              bands.length - 1,
+                              Math.floor((idx / list.length) * bands.length)
+                            )
+                          ],
+                        ],
+                      })),
+                      uid
+                    );
+                    await fetchPool();
+                    setFeedback(
+                      locale === 'zh'
+                        ? `✅ 已按古谱高段将 ${count} 题一键定级（3k → 4d+）。`
+                        : `✅ Ranked ${count} puzzles (3k → 4d+).`
+                    );
+                  } catch (err: unknown) {
+                    setError(
+                      err instanceof Error ? err.message : 'Batch level update failed.'
+                    );
+                  } finally {
+                    setBatchLevelingBook(false);
+                  }
+                }}
+                className="cursor-pointer rounded-lg bg-stone-900 px-2.5 py-1 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40"
+              >
+                ✨ {locale === 'zh' ? '古谱高段 3k→4d+' : '3k → 4d+'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 

@@ -362,6 +362,42 @@ export async function deletePuzzleFromPool(puzzleId: string): Promise<void> {
 }
 
 /**
+ * Fast batch level update for classical book packs in Firestore problemPool
+ * (updates ONLY `level`, `levels`, `updatedBy`, `updatedAt` in chunks of 400).
+ */
+export async function batchUpdatePoolLevels(
+  updates: ReadonlyArray<{ id: string; levels: readonly PuzzleLevel[] }>,
+  actorUid: string
+): Promise<number> {
+  if (updates.length === 0) return 0;
+  const firestore = requireDb();
+  const CHUNK = 400;
+  let updated = 0;
+
+  for (let i = 0; i < updates.length; i += CHUNK) {
+    const slice = updates.slice(i, i + CHUNK);
+    const batch = writeBatch(firestore);
+    for (const item of slice) {
+      const cleanLevels: PuzzleLevel[] =
+        item.levels.length > 0 ? [...item.levels] : ['1d-3d'];
+      batch.set(
+        doc(firestore, 'problemPool', toPoolDocId(item.id)),
+        {
+          level: cleanLevels[0],
+          levels: cleanLevels,
+          updatedBy: actorUid,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      updated += 1;
+    }
+    await batch.commit();
+  }
+  return updated;
+}
+
+/**
  * Fetches approved problemPool puzzles that originated from a specific sourceGame filename
  * (single equality filter — zero composite index needed, Spark-friendly).
  */
