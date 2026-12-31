@@ -791,3 +791,27 @@ test('parseSolvedJsonForPoolImport converts both Fun with Tsumego JSON array and
   assert.equal(gzLevels['中卷'], '1d-3d');
   assert.equal(gzLevels['下卷'], '4d+');
 });
+
+test('extractCandidatesFromKataGo blocks low-visit MCTS hallucinations (T11 +8.7 @ 3v) from beating verified moves (T17/S13/T10)', () => {
+  const stones = [
+    { x: 16, y: 2, color: 'W' as const },
+    { x: 17, y: 2, color: 'W' as const },
+    { x: 16, y: 3, color: 'B' as const },
+    { x: 17, y: 3, color: 'B' as const },
+  ];
+  const cands = extractCandidatesFromKataGo(19, stones, 'W', [
+    { gtp: 'T11', x: 18, y: 8, winrate: 87.3, scoreLead: 8.7, visits: 3, pv: ['T11'] },
+    { gtp: 'T17', x: 18, y: 2, winrate: 95.7, scoreLead: 2.8, visits: 320, pv: ['T17'] },
+    { gtp: 'S13', x: 17, y: 6, winrate: 96.4, scoreLead: 2.7, visits: 280, pv: ['S13'] },
+    { gtp: 'T10', x: 18, y: 9, winrate: 97.6, scoreLead: 2.2, visits: 380, pv: ['T10'] },
+  ]);
+  assert.equal(cands[0].gtp, 'T17');
+  assert.equal(cands[0].outcome, 'right');
+  assert.equal(cands[1].gtp, 'S13');
+  assert.equal(cands[1].outcome, 'right');
+  assert.equal(cands[2].gtp, 'T10');
+  assert.equal(cands[2].outcome, 'right');
+  // Unverified 3-visit hallucination T11 MUST be pushed behind all verified moves and marked wrong!
+  assert.equal(cands[3].gtp, 'T11');
+  assert.equal(cands[3].outcome, 'wrong');
+});

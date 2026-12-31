@@ -11,6 +11,8 @@ export interface LivePositionBestMove {
   winrate: number;
   scoreLead: number;
   prior?: number;
+  /** Number of MCTS search visits that verified this candidate move. */
+  visits?: number;
   pv: string[];
   /** Additional opponent defense continuations after this move (from expandTree). */
   extraPvs?: string[][];

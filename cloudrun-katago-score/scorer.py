@@ -550,8 +550,11 @@ class PersistentKataGoScorer:
         def _sort_candidates_tsumego(cands: list[dict[str, Any]]) -> None:
             if not cands:
                 return
+            max_v = max(int(c.get("_effectiveVisits", c.get("_rootVisits", 0))) for c in cands)
+            min_verified = max(8, int(max_v * 0.08))
             cands.sort(
                 key=lambda c: (
+                    0 if int(c.get("_effectiveVisits", c.get("_rootVisits", 0))) >= min_verified else 1,
                     -round(float(c["scoreLead"]) / 0.3),
                     -float(c["scoreLead"]),
                     -float(c["winrate"]),
@@ -564,11 +567,14 @@ class PersistentKataGoScorer:
         tree_expanded = False
         if expand_tree and raw_candidates:
             top = raw_candidates[0]
+            max_root_v = max(int(c.get("_rootVisits", 0)) for c in raw_candidates)
+            min_root_verified = max(8, int(max_root_v * 0.08))
             right_list = [top]
             wrong_pool: list[dict[str, Any]] = []
             for cand in raw_candidates[1:]:
                 sc_drop = top["scoreLead"] - cand["scoreLead"]
-                if len(right_list) < 2 and sc_drop <= 1.0:
+                is_ver = int(cand.get("_rootVisits", 0)) >= min_root_verified
+                if len(right_list) < 2 and is_ver and sc_drop <= 1.0:
                     right_list.append(cand)
                 else:
                     wrong_pool.append(cand)
@@ -645,11 +651,19 @@ class PersistentKataGoScorer:
             sub_right = _run_sub(top["gtp"], max(48, visits // 2))
             if sub_right and sub_right.get("moveInfos"):
                 r_infos = sub_right["moveInfos"]
-                sub_r_visits = int((sub_right.get("rootInfo") or {}).get("visits", 0))
+                sub_r_root = sub_right.get("rootInfo") or {}
+                sub_r_visits = int(sub_r_root.get("visits", 0))
+                root_top_visits = int(top.get("_rootVisits", 0))
+                top["_effectiveVisits"] = max(root_top_visits, sub_r_visits)
                 opp1 = r_infos[0]
                 opp1_pv = _trim_ko_pv([top["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 18)
-                if opp1_pv and (sub_r_visits >= int(top.get("_rootVisits", 0)) or len(opp1_pv) > len(top.get("pv") or [])):
+                if opp1_pv and (sub_r_visits >= root_top_visits or len(opp1_pv) > len(top.get("pv") or [])):
                     top["pv"] = opp1_pv
+                if sub_r_visits >= root_top_visits:
+                    b_wr = float(sub_r_root.get("winrate", 0.5))
+                    b_sc = float(sub_r_root.get("scoreLead", 0.0))
+                    top["winrate"] = round((b_wr if to_play == "B" else (1.0 - b_wr)) * 100.0, 1)
+                    top["scoreLead"] = round((b_sc if to_play == "B" else -b_sc), 1)
                 if len(r_infos) >= 2:
                     opp2 = r_infos[1]
                     if int(opp2.get("visits", 0)) >= 8 or abs(float(opp1.get("scoreLead", 0.0)) - float(opp2.get("scoreLead", 0.0))) <= 4.0:
@@ -666,6 +680,7 @@ class PersistentKataGoScorer:
                     sub_root = sub_w.get("rootInfo") or {}
                     sub_w_visits = int(sub_root.get("visits", 0))
                     root_w_visits = int(w_cand.get("_rootVisits", 0))
+                    w_cand["_effectiveVisits"] = max(root_w_visits, sub_w_visits)
                     ref_pv = _trim_ko_pv([w_cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 16)
                     if ref_pv and (sub_w_visits >= root_w_visits or len(ref_pv) > len(w_cand.get("pv") or [])):
                         w_cand["pv"] = ref_pv
@@ -683,7 +698,9 @@ class PersistentKataGoScorer:
             best_moves = raw_candidates[:4]
 
         for bm in best_moves:
+            eff_v = int(bm.pop("_effectiveVisits", bm.get("_rootVisits", 0)))
             bm.pop("_rootVisits", None)
+            bm["visits"] = eff_v
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return {

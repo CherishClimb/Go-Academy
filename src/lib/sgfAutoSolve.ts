@@ -881,9 +881,19 @@ export function extractCandidatesFromKataGo(
 ): AutoSolvedCandidate[] {
   if (bestMoves.length === 0) return [];
 
-  // Re-order by exact local expected points (`scoreLead`) first (tie-breaking within 0.3 pts by winrate):
-  // Prevents a low-variance +2.6 move (96.6% WR) from beating a sharper +4.0 (94.4%) or +3.1 (92.5%) move!
+  // Re-order by exact local expected points (`scoreLead`) first (tie-breaking within 0.3 pts by winrate),
+  // while NEVER allowing an unverified 1-5 visit MCTS hallucination to outrank deeply-verified moves!
+  const maxVisits = bestMoves.reduce(
+    (best, m) => (typeof m.visits === 'number' && m.visits > best ? m.visits : best),
+    0
+  );
+  const minVerifiedVisits = maxVisits > 0 ? Math.max(12, Math.floor(maxVisits * 0.08)) : 0;
   const orderedMoves = [...bestMoves].sort((a, b) => {
+    if (minVerifiedVisits > 0) {
+      const aOk = (a.visits ?? maxVisits) >= minVerifiedVisits ? 0 : 1;
+      const bOk = (b.visits ?? maxVisits) >= minVerifiedVisits ? 0 : 1;
+      if (aOk !== bOk) return aOk - bOk;
+    }
     const bucketDiff = Math.round(b.scoreLead / 0.3) - Math.round(a.scoreLead / 0.3);
     if (bucketDiff !== 0) return bucketDiff;
     if (b.scoreLead !== a.scoreLead) return b.scoreLead - a.scoreLead;
@@ -911,8 +921,11 @@ export function extractCandidatesFromKataGo(
     );
 
     const isTop = out.length === 0;
-    // On a local tsumego/yose board, scoreDrop <= 1.0 pt is genuinely co-optimal regardless of small winrate variance.
-    const isAlsoGood = !isTop && scoreDrop <= 1.0 && winrateDrop <= 10.0;
+    const isVerified =
+      minVerifiedVisits === 0 || (m.visits ?? maxVisits) >= minVerifiedVisits;
+    // On a local tsumego/yose board, scoreDrop <= 1.0 pt is genuinely co-optimal ONLY for search-verified moves.
+    const isAlsoGood =
+      !isTop && isVerified && scoreDrop <= 1.0 && winrateDrop <= 10.0;
     const outcome: VariationOutcome = isTop || isAlsoGood ? 'right' : 'wrong';
     const annotation: MoveAnnotationTag = isTop
       ? 'best'
