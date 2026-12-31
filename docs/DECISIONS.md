@@ -1,0 +1,38 @@
+# Architecture & Engineering Decision Log (ADR)
+
+> **Purpose:** Permanent institutional memory for **Fun with Go Academy**. Every AI agent (Claude, Codex, Antigravity) MUST read this before changing solver, storage, import/export, or curriculum code so resolved mistakes are never repeated.
+
+---
+
+### ADR-001 · Zero "AI" / "KataGo" Wording in Student-Facing UI
+- **Decision:** Never show "AI", "KataGo", or engine jargon on any student-facing screen. Keep internal analytics/auto-solve tools strictly scoped to active `teacher` / `admin` views.
+- **Reason:** Pedagogical trust and clean Academy UX (`EN | DE | 中文`).
+
+### ADR-002 · Problem Pool 3-Section Isolation & Independent Classical Book Packs
+- **Decision:** Problem Pool (`problemPool`) is strictly organized into 3 sections: `⚔️ 实战精选` (`real_game`), `✨ 学院原创` (`original`), and `📚 经典死活名谱` (`classical`). Classical/external books MUST stay grouped as independent book packs via `collectionId` + `collectionIndex`, never scattered into original puzzles.
+- **Reason:** Teachers need clean separation between real-game extracts, proprietary Academy originals, and classical collections (Guanzipu, Gokyo Shumyo, etc.).
+
+### ADR-003 · Permanent Stable IDs Across All Export / Import Formats
+- **Decision:** Once a book (`collectionId`) and problem (`id`) are ingested, that exact ID MUST be preserved unchanged across `_progress.json`, `_tsumego.json`, Studio Pool import, and Pool direct JSON import. Never re-index filtered solved subsets into `0001/0002`, and never re-derive `collectionId` from formatted `source` strings like `"Title (Author)"`.
+- **Reason:** Re-indexing shifted `book-*-0002` from Problem B to Problem C across formats, silently corrupting Lectures referencing `0002` (caught in Codex Audit #2).
+
+### ADR-004 · Single Canonical Storage Representation for `moves` vs `movesJson`
+- **Decision:** Firestore has a hard 20-level nesting cap. Trees ≤ 8 plies store in `moves` (and MUST explicitly delete `movesJson` via `deleteField()`); trees > 8 plies store in `movesJson` (and MUST explicitly delete `moves` via `deleteField()`). Clearing all branches MUST explicitly clear `moves`, `movesJson`, `rightMoves: []`, and `wrongMoves: []`.
+- **Reason:** Writing `movesJson` with `{ merge: true }` without deleting an older `moves` field caused the stale 2-ply tree to permanently shadow the new 10-ply tree (caught in Codex Audit #2).
+
+### ADR-005 · Canonical `moves` Tree as Source of Truth & Reversible Rank Mapping
+- **Decision:** The full `VariationMoveNode[]` tree is the single source of truth for editing, round-trip import/export, and publishing (preserving 3rd-ply+ branches, comments, `pass`, `unknown`, `unlistedMoves`). Never fabricate synthetic `winrate`/`scoreLead` values for unmeasured or manual moves. Rank mapping to Fun with Tsumego MUST be reversible (`beginner` ↔ `20k`, NOT `15k`).
+- **Reason:** Rebuilding from flattened candidates dropped deep branches and silently converted `beginner → 15k → 15k-9k` (caught in Codex Audit #2).
+
+### ADR-006 · KataGo Tsumego Pipeline: Empirical Simplicity Over Stacked Heuristics
+- **Decision:**
+  1. **Dynamic komi** and **far-corner ko-threat gadget** MUST be opt-in toggles (**default OFF**); fixed komi (`7.5` or SGF `KM[...]`) and default `localPadding = ±3` are the baseline.
+  2. **Single-color Tsumego Frame** MUST only auto-apply when one color clearly encloses the open perimeter; two-color open-perimeter problems (38% of 《官子谱》) MUST skip single-color framing by default unless manually overridden.
+  3. **No fabricated scores, no silent truncation, no shallow PV overwrite, and no labeling unverified moves as `wrong` or `right`.** Stage-2 updates `(pv, winrate, scoreLead, visits)` atomically ONLY when `sub_visits >= root_visits`.
+  4. **Never mix `select.select()` with buffered Python `readline()`** on KataGo stdout pipes.
+  5. **Original SGF answers** are treated as default reference when present; KataGo flags discrepancies for human verification rather than silently auto-overwriting.
+- **Reason:** Proven by Codex Audit #1 (fake-engine counterexamples) + Claude Empirical Audit (`guanzipu_kata1000v.json` + local `b18` benchmarks: single-color wall hit rate 62.2% vs two-color 27.9%; disabling dynamic komi improved policy hits +10/-2; `±3` reduced clipped follow-ups from 59 → 10).
+
+### ADR-007 · Versioned Client Checkpoints & Safe Destructive Actions
+- **Decision:** Browser auto-checkpoints stored across IndexedDB + `localStorage` fallback MUST carry a monotonic `savedAt` version and always restore the newest version; flush on tab switch / unmount / batch intervals. Every delete/clear action (Clear Collection, Delete Puzzle, Delete Book Pack) MUST require confirmation and warn about referencing Lectures.
+- **Reason:** IDB write failure with `localStorage` fallback previously restored the older IDB record while displaying "Saved" (caught in Codex Audit #2).
