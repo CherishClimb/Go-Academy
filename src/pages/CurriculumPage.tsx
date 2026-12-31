@@ -2522,6 +2522,8 @@ export function ProblemPoolView({
   }, [initialLevelFilter]);
   const [sectionTab, setSectionTab] = useState<PoolSection>('real_game');
   const [activeBookId, setActiveBookId] = useState<string | null>(null);
+  const [poolPage, setPoolPage] = useState(1);
+  const POOL_PAGE_SIZE = 48;
   const [sourceFilter, setSourceFilter] = useState<'all' | PuzzleSourceCategory>('all');
   const [playerFilter, setPlayerFilter] = useState<string>('all');
   const [assignmentFilter, setAssignmentFilter] = useState<string>('all');
@@ -3064,6 +3066,29 @@ export function ProblemPoolView({
     assignmentFilter,
     lecturesByPuzzleId,
     classesByPuzzleId,
+    unitFilter,
+    topicFilter,
+    highlightFilter,
+    search,
+  ]);
+
+  const totalPoolPages = Math.max(1, Math.ceil(visiblePool.length / POOL_PAGE_SIZE));
+  const safePoolPage = Math.min(poolPage, totalPoolPages);
+  const pagedVisiblePool = useMemo(() => {
+    const start = (safePoolPage - 1) * POOL_PAGE_SIZE;
+    return visiblePool.slice(start, start + POOL_PAGE_SIZE);
+  }, [visiblePool, safePoolPage]);
+
+  useEffect(() => {
+    setPoolPage(1);
+  }, [
+    sectionTab,
+    activeBookId,
+    sourceFilter,
+    playerFilter,
+    assignmentFilter,
+    levelFilter,
+    stageFilter,
     unitFilter,
     topicFilter,
     highlightFilter,
@@ -3731,8 +3756,9 @@ export function ProblemPoolView({
             : t.curriculum.pool.emptyPool}
         </div>
       ) : (
+        <>
         <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
-          {visiblePool.map((p) => {
+          {pagedVisiblePool.map((p) => {
             const rightPts: BoardPoint[] = (p.rightMoves ?? []).flatMap((m) =>
               'type' in m ? [] : [{ x: m.x, y: m.y }]
             );
@@ -4028,6 +4054,32 @@ export function ProblemPoolView({
             );
           })}
         </div>
+        {totalPoolPages > 1 && (
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-stone-200 bg-white px-4 py-2.5 text-xs">
+            <button
+              type="button"
+              disabled={safePoolPage <= 1}
+              onClick={() => setPoolPage((p) => Math.max(1, p - 1))}
+              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1 font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+            >
+              ← {locale === 'zh' ? '上一页' : 'Prev'}
+            </button>
+            <span className="font-semibold text-stone-700">
+              {locale === 'zh'
+                ? `第 ${safePoolPage} / ${totalPoolPages} 页（共 ${visiblePool.length} 题）`
+                : `Page ${safePoolPage} / ${totalPoolPages} (${visiblePool.length})`}
+            </span>
+            <button
+              type="button"
+              disabled={safePoolPage >= totalPoolPages}
+              onClick={() => setPoolPage((p) => Math.min(totalPoolPages, p + 1))}
+              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1 font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+            >
+              {locale === 'zh' ? '下一页' : 'Next'} →
+            </button>
+          </div>
+        )}
+        </>
       )}
 
       {/* Enlarged Full-Board Modal (click any pool board to inspect full board) */}

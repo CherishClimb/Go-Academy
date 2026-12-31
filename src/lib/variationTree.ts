@@ -210,7 +210,8 @@ export function flattenVariationBranches(
       const comment = node.comment ?? inheritedComment;
       const source = node.source ?? inheritedSource;
 
-      if (node.children.length === 0) {
+      const children = Array.isArray(node.children) ? node.children : [];
+      if (children.length === 0) {
         branches.push({
           path: nextPath,
           id: `tree-${nextPath.join('-')}`,
@@ -223,7 +224,7 @@ export function flattenVariationBranches(
           blackScoreLead: node.blackScoreLead,
         });
       } else {
-        walk(node.children, nextPath, nextMoves, nextGtp, comment, source);
+        walk(children, nextPath, nextMoves, nextGtp, comment, source);
       }
     }
   };

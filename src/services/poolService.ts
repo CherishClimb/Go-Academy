@@ -61,6 +61,17 @@ function stripUndefined<T>(value: T): T {
   return value;
 }
 
+function getMoveTreeMaxDepth(nodes: unknown): number {
+  if (!Array.isArray(nodes) || nodes.length === 0) return 0;
+  let max = 0;
+  for (const n of nodes) {
+    if (!n || typeof n !== 'object') continue;
+    const d = 1 + getMoveTreeMaxDepth((n as { children?: unknown }).children);
+    if (d > max) max = d;
+  }
+  return max;
+}
+
 function buildPoolPayload(
   puzzle: AuthorDraftPuzzle,
   actorUid: string
@@ -70,7 +81,15 @@ function buildPoolPayload(
     id: toPoolDocId(puzzle.id),
     status: puzzle.status ?? 'ready',
   });
-  const clean = stripUndefined(normalized);
+  const clean = stripUndefined(normalized) as unknown as Record<string, unknown>;
+  // Firestore enforces a hard 20-level nesting limit on maps/arrays.
+  // Each ply in `moves` adds 2 nesting levels (`children` array + node object),
+  // so trees > 8 plies are transparently stored in `movesJson` (depth 1, unlimited plies!)
+  // and restored back to `moves` in `mapPoolDoc`.
+  if (Array.isArray(clean.moves) && getMoveTreeMaxDepth(clean.moves) > 8) {
+    clean.movesJson = JSON.stringify(clean.moves);
+    delete clean.moves;
+  }
   return {
     docId: normalized.id,
     payload: {
@@ -221,7 +240,22 @@ export async function syncVariationsToPool(
 }
 
 function mapPoolDoc(id: string, data: Record<string, unknown>): PoolPuzzleDoc {
-  const normalized = normalizeDraftPuzzle({ ...data, id });
+  let hydrated: Record<string, unknown> = data;
+  if (
+    !Array.isArray(data.moves) &&
+    typeof data.movesJson === 'string' &&
+    data.movesJson.trim().startsWith('[')
+  ) {
+    try {
+      const parsedMoves = JSON.parse(data.movesJson);
+      if (Array.isArray(parsedMoves)) {
+        hydrated = { ...data, moves: parsedMoves };
+      }
+    } catch {
+      // ignore corrupted movesJson
+    }
+  }
+  const normalized = normalizeDraftPuzzle({ ...hydrated, id });
   return {
     ...normalized,
     commercialUse: true,
