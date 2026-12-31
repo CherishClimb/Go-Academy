@@ -640,3 +640,29 @@ test('classifyPoolSection and normalizeDraftPuzzle preserve independent classica
   assert.equal(normalized.collectionAuthor, '过百龄·清');
   assert.equal(normalized.collectionIndex, 1);
 });
+
+test('extractCandidatesFromKataGo ranks higher-score endgame moves (A7 +4.0, B3 +3.1) above lower-score high-WR move (A4 +2.6)', () => {
+  const stones = [
+    { x: 0, y: 13, color: 'W' as const },
+    { x: 1, y: 12, color: 'W' as const },
+    { x: 2, y: 12, color: 'W' as const },
+    { x: 1, y: 13, color: 'B' as const },
+  ];
+  const cands = extractCandidatesFromKataGo(19, stones, 'W', [
+    { gtp: 'A4', x: 0, y: 15, winrate: 96.6, scoreLead: 2.6, pv: ['A4'] },
+    { gtp: 'A7', x: 0, y: 12, winrate: 94.4, scoreLead: 4.0, pv: ['A7'] },
+    { gtp: 'B3', x: 1, y: 16, winrate: 92.5, scoreLead: 3.1, pv: ['B3'] },
+    { gtp: 'E1', x: 4, y: 18, winrate: 79.5, scoreLead: 2.7, pv: ['E1'] },
+    { gtp: 'B2', x: 1, y: 17, winrate: 22.2, scoreLead: -2.2, pv: ['B2'] },
+  ]);
+  assert.equal(cands[0].gtp, 'A7');
+  assert.equal(cands[0].outcome, 'right');
+  assert.equal(cands[1].gtp, 'B3');
+  assert.equal(cands[1].outcome, 'right');
+  assert.equal(cands[2].gtp, 'E1');
+  assert.equal(cands[2].outcome, 'wrong');
+  assert.equal(cands[3].gtp, 'A4');
+  assert.equal(cands[3].outcome, 'wrong');
+  assert.equal(cands[4].gtp, 'B2');
+  assert.equal(cands[4].outcome, 'wrong');
+});

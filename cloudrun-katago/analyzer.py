@@ -308,8 +308,8 @@ class KataGoGpuEngine:
                     "overrideSettings": {
                         "reportAnalysisWinratesAs": "BLACK",
                         "ignorePreRootHistory": True,
-                        "dynamicScoreUtilityFactor": 0.35,
-                        "staticScoreUtilityFactor": 0.15,
+                        "dynamicScoreUtilityFactor": 0.5,
+                        "staticScoreUtilityFactor": 0.5,
                     },
                     "avoidMoves": [
                         {"player": "B", "moves": outside_gtps, "untilDepth": depth},
@@ -338,9 +338,8 @@ class KataGoGpuEngine:
                         continue
                     if "error" not in pparsed and not pparsed.get("noResults"):
                         probe_sc = float((pparsed.get("rootInfo") or {}).get("scoreLead", 0.0))
-                        # Gentle fine-calibration (physical frame already balances near ~0, so komi stays natural!)
-                        target_black_lead = 3.0 if to_play == "B" else -3.0
-                        calibrated = round((effective_komi + probe_sc - target_black_lead) * 2.0) / 2.0
+                        # Calibrate to 0.0 pts (~50% winrate): avoids 96% variance bias where a safe +2.6 move beats +4.0!
+                        calibrated = round((effective_komi + probe_sc) * 2.0) / 2.0
                         effective_komi = max(-45.0, min(45.0, calibrated))
                     break
 
@@ -352,8 +351,8 @@ class KataGoGpuEngine:
                 override_settings.update(
                     {
                         "ignorePreRootHistory": True,
-                        "dynamicScoreUtilityFactor": 0.35,
-                        "staticScoreUtilityFactor": 0.15,
+                        "dynamicScoreUtilityFactor": 0.5,
+                        "staticScoreUtilityFactor": 0.5,
                         "wideRootNoise": 0.02,
                     }
                 )
@@ -444,19 +443,16 @@ class KataGoGpuEngine:
         def _sort_candidates_tsumego(cands: list[dict[str, Any]]) -> None:
             if not cands:
                 return
-            max_wr = max(float(c["winrate"]) for c in cands)
-            min_wr = min(float(c["winrate"]) for c in cands)
-            # If winrate is saturated (all <=5% or all >=95%), rank strictly by scoreLead so 0.2% noise never beats +13 pts!
-            if max_wr <= 5.0 or min_wr >= 95.0:
-                cands.sort(key=lambda c: (-float(c["scoreLead"]), -float(c["winrate"])))
-            else:
-                # Composite rank: blend winrate & scoreLead so close winrates prefer strictly higher score
-                cands.sort(
-                    key=lambda c: (
-                        -(float(c["winrate"]) + float(c["scoreLead"]) * 1.25),
-                        -float(c["scoreLead"]),
-                    )
+            # On local tsumego/yose boards with Tsumego Frame, scoreLead is exact expected points:
+            # rank strictly by scoreLead first (bucketed at 0.3 pt ties by winrate) so a low-variance
+            # +2.6 move at 96.6% NEVER outranks a +4.0 (94.4%) or +3.1 (92.5%) move!
+            cands.sort(
+                key=lambda c: (
+                    -round(float(c["scoreLead"]) / 0.3),
+                    -float(c["scoreLead"]),
+                    -float(c["winrate"]),
                 )
+            )
 
         if local_restricted:
             _sort_candidates_tsumego(raw_candidates)
@@ -464,18 +460,11 @@ class KataGoGpuEngine:
         tree_expanded = False
         if expand_tree and raw_candidates:
             top = raw_candidates[0]
-            wr_saturated = top["winrate"] <= 5.0 or top["winrate"] >= 95.0
             right_list = [top]
             wrong_pool: list[dict[str, Any]] = []
             for cand in raw_candidates[1:]:
-                wr_drop = top["winrate"] - cand["winrate"]
                 sc_drop = top["scoreLead"] - cand["scoreLead"]
-                is_close = (
-                    sc_drop <= 1.5
-                    if wr_saturated
-                    else (wr_drop <= 3.0 and sc_drop <= 1.5)
-                )
-                if len(right_list) < 2 and is_close:
+                if len(right_list) < 2 and sc_drop <= 1.0:
                     right_list.append(cand)
                 else:
                     wrong_pool.append(cand)
@@ -559,8 +548,8 @@ class KataGoGpuEngine:
                             {
                                 "reportAnalysisWinratesAs": "BLACK",
                                 "ignorePreRootHistory": True,
-                                "dynamicScoreUtilityFactor": 0.35,
-                                "staticScoreUtilityFactor": 0.15,
+                                "dynamicScoreUtilityFactor": 0.5,
+                                "staticScoreUtilityFactor": 0.5,
                             }
                             if local_restricted
                             else {"reportAnalysisWinratesAs": "BLACK"}

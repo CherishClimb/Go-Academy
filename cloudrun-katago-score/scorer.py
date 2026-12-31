@@ -493,14 +493,14 @@ class PersistentKataGoScorer:
                     {"player": to_play, "moves": ["pass"] + ko_gtps, "untilDepth": 1},
                 ]
                 query["overrideSettings"]["ignorePreRootHistory"] = True
-                query["overrideSettings"]["dynamicScoreUtilityFactor"] = 0.35
-                query["overrideSettings"]["staticScoreUtilityFactor"] = 0.15
+                query["overrideSettings"]["dynamicScoreUtilityFactor"] = 0.5
+                query["overrideSettings"]["staticScoreUtilityFactor"] = 0.5
                 query["overrideSettings"]["wideRootNoise"] = 0.02
                 local_restricted = True
 
         t0 = time.perf_counter()
 
-        # Dynamic Komi auto-calibration for local tsumego: shifts komi so `to_play` sits near +3.0 pts (~68% WR)
+        # Dynamic Komi auto-calibration to 0.0 pts (~50% winrate) to avoid 96% variance bias
         if local_restricted and not query.get("moves"):
             probe_q = dict(query)
             probe_q["id"] = f"pos-cal-{uuid.uuid4().hex[:8]}"
@@ -510,8 +510,7 @@ class PersistentKataGoScorer:
             try:
                 probe_resp = self._send_query(probe_q, timeout_sec=10.0)
                 probe_sc = float((probe_resp.get("rootInfo") or {}).get("scoreLead", 0.0))
-                target_black_lead = 3.0 if to_play == "B" else -3.0
-                calibrated = round((float(query["komi"]) + probe_sc - target_black_lead) * 2.0) / 2.0
+                calibrated = round((float(query["komi"]) + probe_sc) * 2.0) / 2.0
                 query["komi"] = max(-45.0, min(45.0, calibrated))
             except Exception:
                 pass
@@ -550,17 +549,13 @@ class PersistentKataGoScorer:
         def _sort_candidates_tsumego(cands: list[dict[str, Any]]) -> None:
             if not cands:
                 return
-            max_wr = max(float(c["winrate"]) for c in cands)
-            min_wr = min(float(c["winrate"]) for c in cands)
-            if max_wr <= 5.0 or min_wr >= 95.0:
-                cands.sort(key=lambda c: (-float(c["scoreLead"]), -float(c["winrate"])))
-            else:
-                cands.sort(
-                    key=lambda c: (
-                        -(float(c["winrate"]) + float(c["scoreLead"]) * 1.25),
-                        -float(c["scoreLead"]),
-                    )
+            cands.sort(
+                key=lambda c: (
+                    -round(float(c["scoreLead"]) / 0.3),
+                    -float(c["scoreLead"]),
+                    -float(c["winrate"]),
                 )
+            )
 
         if local_restricted:
             _sort_candidates_tsumego(raw_candidates)
@@ -568,18 +563,11 @@ class PersistentKataGoScorer:
         tree_expanded = False
         if expand_tree and raw_candidates:
             top = raw_candidates[0]
-            wr_saturated = top["winrate"] <= 5.0 or top["winrate"] >= 95.0
             right_list = [top]
             wrong_pool: list[dict[str, Any]] = []
             for cand in raw_candidates[1:]:
-                wr_drop = top["winrate"] - cand["winrate"]
                 sc_drop = top["scoreLead"] - cand["scoreLead"]
-                is_close = (
-                    sc_drop <= 1.5
-                    if wr_saturated
-                    else (wr_drop <= 3.0 and sc_drop <= 1.5)
-                )
-                if len(right_list) < 2 and is_close:
+                if len(right_list) < 2 and sc_drop <= 1.0:
                     right_list.append(cand)
                 else:
                     wrong_pool.append(cand)
