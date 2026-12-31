@@ -95,9 +95,9 @@ class PositionCheckRequest(BaseModel):
     komi: float = Field(default=7.5, ge=-50.0, le=50.0)
     handicap: int = Field(default=0, ge=0, le=9)
     moves: list[MoveItem] | None = None
-    maxVisits: int = Field(default=180, ge=24, le=2000)
+    maxVisits: int = Field(default=180, ge=24, le=5000)
     focusBox: FocusBoxItem | None = None
-    localDepth: int = Field(default=12, ge=1, le=20)
+    localDepth: int = Field(default=12, ge=1, le=30)
     expandTree: bool = False
     wrongRefutationCount: int = Field(default=3, ge=0, le=5)
     useTsumegoFrame: bool = False

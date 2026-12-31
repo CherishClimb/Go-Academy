@@ -801,7 +801,7 @@ export function validatePvMoves(
   stones: ReadonlyArray<{ x: number; y: number; color: StoneColor }>,
   toPlay: StoneColor,
   pv: readonly string[],
-  maxPlies = 10
+  maxPlies = 18
 ): Array<{ x: number; y: number; color: StoneColor }> {
   let pos = createPosition(boardSize, 0);
   for (const s of stones) {
@@ -841,7 +841,7 @@ export function extractCandidatesFromKataGo(
   stones: ReadonlyArray<{ x: number; y: number; color: StoneColor }>,
   toPlay: StoneColor,
   bestMoves: readonly LivePositionBestMove[],
-  maxPlies = 10
+  maxPlies = 18
 ): AutoSolvedCandidate[] {
   if (bestMoves.length === 0) return [];
 

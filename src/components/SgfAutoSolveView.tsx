@@ -120,7 +120,7 @@ export function SgfAutoSolveView() {
   const [engineMode, setEngineMode] = useState<'cpu' | 'gpu'>(() =>
     gpuReady ? 'gpu' : 'cpu'
   );
-  const [gpuVisits, setGpuVisits] = useState<220 | 450 | 1000>(220);
+  const [gpuVisits, setGpuVisits] = useState<220 | 450 | 1000 | 3000>(220);
   // Lock KataGo strictly inside the local tsumego box (prevents tenuki to empty corners on 19x19!)
   const [lockLocal, setLockLocal] = useState(true);
   const [localPadding, setLocalPadding] = useState<1 | 2 | 3>(1);
@@ -810,7 +810,7 @@ export function SgfAutoSolveView() {
         mode: engineMode,
         maxVisits: engineMode === 'gpu' ? gpuVisits : 60,
         focusBox: localBox,
-        localDepth: 12,
+        localDepth: 24,
         expandTree,
         wrongRefutationCount,
         useTsumegoFrame: lockLocal && useTsumegoFrame,
@@ -829,7 +829,7 @@ export function SgfAutoSolveView() {
         item.parsed.stones,
         item.parsed.toPlay,
         res.bestMoves,
-        10
+        18
       );
 
       if (candidates.length === 0) {
@@ -2156,6 +2156,21 @@ export function SgfAutoSolveView() {
                   }`}
                 >
                   {locale === 'zh' ? 'GPU 1000v 劫争/难题' : 'GPU 1000v'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!gpuReady || batchRunning}
+                  onClick={() => {
+                    setEngineMode('gpu');
+                    setGpuVisits(3000);
+                  }}
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-semibold disabled:opacity-40 ${
+                    engineMode === 'gpu' && gpuVisits === 3000
+                      ? 'border-purple-700 bg-purple-700 text-white'
+                      : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  {locale === 'zh' ? 'GPU 3000v 古谱深算' : 'GPU 3000v'}
                 </button>
               </div>
               <p className="text-[10px] text-stone-500">

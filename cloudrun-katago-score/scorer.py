@@ -472,7 +472,7 @@ class PersistentKataGoScorer:
         local_restricted = False
         local_bounds: tuple[int, int, int, int] | None = None
         outside_gtps: list[str] = []
-        depth = max(1, min(20, int(local_depth)))
+        depth = max(1, min(30, int(local_depth)))
         if focus_box is not None:
             min_x = max(0, min(board_size - 1, int(focus_box.get("minX", 0))))
             max_x = max(min_x, min(board_size - 1, int(focus_box.get("maxX", board_size - 1))))
@@ -543,7 +543,7 @@ class PersistentKataGoScorer:
                     "winrate": round(wr_m * 100.0, 1),
                     "scoreLead": round(sc_m, 1),
                     "prior": round(float(info.get("prior", 0.0)), 4),
-                    "pv": _trim_ko_pv(list(info.get("pv") or [gtp]), 10) or [gtp],
+                    "pv": _trim_ko_pv(list(info.get("pv") or [gtp]), 18) or [gtp],
                 }
             )
 
@@ -654,13 +654,13 @@ class PersistentKataGoScorer:
             if sub_right and sub_right.get("moveInfos"):
                 r_infos = sub_right["moveInfos"]
                 opp1 = r_infos[0]
-                opp1_pv = _trim_ko_pv([top["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 10)
+                opp1_pv = _trim_ko_pv([top["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 18)
                 if opp1_pv:
                     top["pv"] = opp1_pv
                 if len(r_infos) >= 2:
                     opp2 = r_infos[1]
                     if int(opp2.get("visits", 0)) >= 8 or abs(float(opp1.get("scoreLead", 0.0)) - float(opp2.get("scoreLead", 0.0))) <= 4.0:
-                        opp2_pv = _trim_ko_pv([top["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")]), 10)
+                        opp2_pv = _trim_ko_pv([top["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")]), 18)
                         if len(opp2_pv) >= 2:
                             top["extraPvs"] = [opp2_pv]
                 tree_expanded = True
@@ -671,7 +671,7 @@ class PersistentKataGoScorer:
                 if sub_w and sub_w.get("moveInfos"):
                     ref_info = sub_w["moveInfos"][0]
                     sub_root = sub_w.get("rootInfo") or {}
-                    ref_pv = _trim_ko_pv([w_cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 10)
+                    ref_pv = _trim_ko_pv([w_cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 16)
                     if ref_pv:
                         w_cand["pv"] = ref_pv
                     b_wr = float(sub_root.get("winrate", 0.5))

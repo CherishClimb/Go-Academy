@@ -142,7 +142,7 @@ class PositionCheckRequest(BaseModel):
     moves: list[MovePayload] | None = None
     maxVisits: int = Field(default=36, ge=12, le=120)
     focusBox: FocusBoxPayload | None = None
-    localDepth: int = Field(default=12, ge=1, le=20)
+    localDepth: int = Field(default=12, ge=1, le=30)
     expandTree: bool = False
     wrongRefutationCount: int = Field(default=3, ge=0, le=5)
     useTsumegoFrame: bool = False

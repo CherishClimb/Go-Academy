@@ -199,7 +199,7 @@ class KataGoGpuEngine:
         wall_color: str = "auto",
     ) -> dict[str, Any]:
         """Stateless single-position deep check (0 Firestore writes) for What-If & local Tsumego."""
-        visits = max(24, min(2000, int(max_visits)))
+        visits = max(24, min(5000, int(max_visits)))
         t0 = time.monotonic()
 
         frame_applied = False
@@ -268,7 +268,7 @@ class KataGoGpuEngine:
             local_restricted = False
             local_bounds: tuple[int, int, int, int] | None = None
             outside_gtps: list[str] = []
-            depth = max(1, min(20, int(local_depth)))
+            depth = max(1, min(30, int(local_depth)))
             if focus_box is not None:
                 min_x = max(0, min(board_size - 1, int(focus_box.get("minX", 0))))
                 max_x = max(min_x, min(board_size - 1, int(focus_box.get("maxX", board_size - 1))))
@@ -437,7 +437,7 @@ class KataGoGpuEngine:
                     "winrate": round(wr_m * 100.0, 1),
                     "scoreLead": round(sc_m, 1),
                     "prior": round(float(info.get("prior", 0.0)), 4),
-                    "pv": _trim_ko_pv(list(info.get("pv") or [gtp]), 12) or [gtp],
+                    "pv": _trim_ko_pv(list(info.get("pv") or [gtp]), 18) or [gtp],
                 }
             )
 
@@ -521,10 +521,14 @@ class KataGoGpuEngine:
             # Batch follow-up queries on L4 GPU:
             # 1) After top正解 -> capture opponent's top 2 toughest resistances (dual defense tree)
             # 2) After each tempting wrong move -> capture opponent's sharpest 6-10 move refutation!
+            # Scale Stage-2 follow-up visits proportionally with root visits so deep 1000v/3000v
+            # root lines are NEVER overwritten by a shallow 120v follow-up search!
+            right_sub_visits = max(160, min(1500, visits // 2))
+            wrong_sub_visits = max(120, min(800, visits // 3))
             followup_specs: list[tuple[str, dict[str, Any], int]] = []
-            followup_specs.append(("right", top, 120))
+            followup_specs.append(("right", top, right_sub_visits))
             for w_cand in chosen_wrongs:
-                followup_specs.append(("wrong", w_cand, 100))
+                followup_specs.append(("wrong", w_cand, wrong_sub_visits))
 
             followup_resps: dict[str, dict[str, Any]] = {}
             sent_specs: list[tuple[str, str, dict[str, Any]]] = []
@@ -605,7 +609,7 @@ class KataGoGpuEngine:
                 if kind == "right" and sub_infos:
                     # Update #1 resistance PV and attach #2 resistance if meaningful
                     opp1 = sub_infos[0]
-                    opp1_pv = _trim_ko_pv([cand["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 11)
+                    opp1_pv = _trim_ko_pv([cand["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 18)
                     if opp1_pv:
                         cand["pv"] = opp1_pv
                     if len(sub_infos) >= 2:
@@ -614,13 +618,13 @@ class KataGoGpuEngine:
                         opp1_sc = float(opp1.get("scoreLead", 0.0))
                         opp2_sc = float(opp2.get("scoreLead", 0.0))
                         if opp2_visits >= 12 or abs(opp1_sc - opp2_sc) <= 4.0:
-                            opp2_pv = _trim_ko_pv([cand["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")]), 11)
+                            opp2_pv = _trim_ko_pv([cand["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")]), 18)
                             if len(opp2_pv) >= 2:
                                 cand["extraPvs"] = [opp2_pv]
                     tree_expanded = True
                 elif kind == "wrong" and sub_infos:
                     ref_info = sub_infos[0]
-                    ref_pv = _trim_ko_pv([cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 10)
+                    ref_pv = _trim_ko_pv([cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 16)
                     if ref_pv:
                         cand["pv"] = ref_pv
                     wr_after = _mover_winrate(float(sub_root.get("winrate", 0.5)), to_play)
