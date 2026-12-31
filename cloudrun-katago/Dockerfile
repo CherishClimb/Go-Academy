@@ -28,7 +28,7 @@ RUN curl -fsSL "${MODEL_URL}" -o /app/model.bin.gz
 COPY requirements.txt /app/requirements.txt
 RUN pip3 install --no-cache-dir -r /app/requirements.txt
 
-COPY analysis.cfg sgf_core.py tsumego_frame.py analyzer.py main.py /app/
+COPY analysis.cfg sgf_core.py tsumego_frame.py solver_core.py analyzer.py main.py /app/
 RUN python3 -c "import main, uvicorn; print('main & uvicorn imported ok')"
 
 EXPOSE 8080

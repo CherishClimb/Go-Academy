@@ -36,3 +36,15 @@
 ### ADR-007 · Versioned Client Checkpoints & Safe Destructive Actions
 - **Decision:** Browser auto-checkpoints stored across IndexedDB + `localStorage` fallback MUST carry a monotonic `savedAt` version and always restore the newest version; flush on tab switch / unmount / batch intervals. Every delete/clear action (Clear Collection, Delete Puzzle, Delete Book Pack) MUST require confirmation and warn about referencing Lectures.
 - **Reason:** IDB write failure with `localStorage` fallback previously restored the older IDB record while displaying "Saved" (caught in Codex Audit #2).
+
+### ADR-008 · One Tree, One Way to Edit It
+- **Decision:** All answer edits (Studio, pool preview) go through `src/lib/solvedTree.ts`, and `rightMoves` / `wrongMoves` are always derived from the resulting `moves` tree. For saving, `moves: undefined` means "the caller knows nothing about the tree" (the stored one stays) and `moves: []` means "cleared on purpose" (every stored answer is removed). Moves searched too little are `unknown`: shown as 待确认, and in neither answer list. An automatic note that contradicts a changed outcome is removed; a teacher's own words stay.
+- **Reason:** Each view used to edit its own copy of the answers, so branches and answer lists drifted apart, and a cleared tree came back from the older answer lists.
+
+### ADR-009 · Book IDs Are Assigned Once; an ID Never Changes Its Position
+- **Decision:** New book problems get `book-<collectionId>-0001` (`src/lib/problemIdentity.ts`), based on their number in the original book. An imported ID is kept unless the collection ID is deliberately changed, which makes a different book. A batch import is checked completely before its first write and refuses an ID that is already stored with other starting stones.
+- **Reason:** Extends ADR-003. A silently replaced position would change lectures that reference that ID. To correct a position, delete the old problem first.
+
+### ADR-010 · Actions on a Whole Book Read the Whole Book
+- **Decision:** Whole-book actions in the pool query by `collectionId` (`fetchBookPuzzles`) and show the real count before writing. They never use the list on screen, which may be filtered or cut off. Problems whose title names no volume keep their level when leveling by volume. Pool loads carry a request token, so an older response never replaces a newer one.
+- **Reason:** With a level filter active, "level the whole book" ranked only the visible part, and by the wrong positions.

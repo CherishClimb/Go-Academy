@@ -15,6 +15,7 @@ import {
   type BoardPoint,
   type BoardStone,
 } from '../components/AuthorGoBoard';
+import { PoolAnswerEditor } from '../components/PoolAnswerEditor';
 import { VariationReviewModal } from '../components/VariationReviewModal';
 import { VariationTreeGraph } from '../components/VariationTreeGraph';
 import { useAuth } from '../context/AuthContext';
@@ -29,7 +30,7 @@ import {
   resolveTreePath,
 } from '../lib/variationTree';
 import { getNodePosition, type BoardNode, type GameMove } from '../lib/goEngine';
-import { classifyPoolSection, parsePuzzlePack } from '../lib/packExport';
+import { classifyPoolSection, readPuzzleList } from '../lib/packExport';
 import {
   CURRICULUM_UNITS_CATALOG,
   getCurriculumUnitTitle,
@@ -45,6 +46,20 @@ import {
 } from '../lib/puzzleTags';
 import { parseSgf, type ParsedSgf } from '../lib/sgf';
 import { parseSolvedJsonForPoolImport } from '../lib/sgfAutoSolve';
+import { describePoolSaveError } from '../lib/poolPayload';
+import {
+  bookVolumes,
+  CLASSICAL_DAN,
+  inBookOrder,
+  KYU_TO_DAN,
+  levelsByPosition,
+  levelsByVolume,
+  type BookEntry,
+  type BookVolume,
+  type LevelUpdate,
+} from '../lib/bookLevels';
+import { latestRequest, positionInList } from '../lib/listBrowsing';
+import { withEditedTree } from '../lib/solvedTree';
 import {
   assignLectureToClass,
   subscribeToClassesForUser,
@@ -88,6 +103,7 @@ import {
 import {
   batchUpdatePoolLevels,
   deleteClassicalBookFromPool,
+  fetchBookPuzzles,
   deletePuzzleFromPool,
   deletePuzzlesBatchFromPool,
   fetchPuzzlesByIds,
@@ -113,6 +129,7 @@ import type {
   PuzzleLevel,
   PuzzleSourceCategory,
   PuzzleStage,
+  VariationMoveNode,
 } from '../types/puzzle';
 
 type MainTab = 'lectures' | 'pool' | 'studies' | 'matrix';
@@ -148,6 +165,34 @@ const MODULE_SUGGESTIONS = [
   'Tesuji & Shape / 手筋与棋形',
   'Endgame / 官子',
 ];
+
+/** The editable tags of a puzzle, as the preview's input fields hold them. */
+function tagFieldsOf(puzzle: PoolPuzzleDoc) {
+  return {
+    levels: getPuzzleLevels(puzzle),
+    stage: puzzle.stage ?? ('' as const),
+    topics: [...(puzzle.topic ?? [])],
+    highlights: [...(puzzle.aiHighlight ?? [])],
+    source: puzzle.sourceCategory ?? ('' as const),
+    poolSection: classifyPoolSection(puzzle),
+    players: (puzzle.playerTags ?? []).join(', '),
+    event: puzzle.gameEvent ?? '',
+    date: puzzle.gameDate ?? '',
+    objective: puzzle.objective ?? '',
+    explanation: puzzle.explanation ?? '',
+  };
+}
+
+function invalidNote(
+  invalid: readonly { index: number; reason: string }[],
+  locale: 'zh' | 'en' | 'de'
+): string {
+  if (invalid.length === 0) return '';
+  const first = `#${invalid[0].index}: ${invalid[0].reason}`;
+  if (locale === 'zh') return ` ⚠️ 有 ${invalid.length} 题数据有误，已跳过（${first}）。`;
+  if (locale === 'de') return ` ⚠️ ${invalid.length} fehlerhafte Aufgabe(n) ausgelassen (${first}).`;
+  return ` ⚠️ ${invalid.length} invalid problem(s) skipped (${first}).`;
+}
 
 function isDefaultTopic(tag: string): tag is DefaultPuzzleTopic {
   return (PUZZLE_TOPICS as readonly string[]).includes(tag);
@@ -2526,6 +2571,11 @@ export function ProblemPoolView({
   const [sectionTab, setSectionTab] = useState<PoolSection>('real_game');
   const [activeBookId, setActiveBookId] = useState<string | null>(null);
   const [bookBatchLevel, setBookBatchLevel] = useState<PuzzleLevel>('1d-3d');
+  const [volumePlan, setVolumePlan] = useState<{
+    bookId: string;
+    volumes: BookVolume[];
+    withoutVolume: number;
+  } | null>(null);
   const [batchLevelingBook, setBatchLevelingBook] = useState(false);
   const [poolPage, setPoolPage] = useState(1);
   const POOL_PAGE_SIZE = 48;
@@ -2551,7 +2601,8 @@ export function ProblemPoolView({
   const [batchTargetLectureId, setBatchTargetLectureId] = useState('');
   const [batchAdding, setBatchAdding] = useState(false);
   const [previewPuzzle, setPreviewPuzzle] = useState<PoolPuzzleDoc | null>(null);
-  const [previewPath, setPreviewPath] = useState<number[]>([]);
+  const [previewIndex, setPreviewIndex] = useState(0);
+  const [unsavedLine, setUnsavedLine] = useState(false);
   const [busy, setBusy] = useState(false);
   const [homeHubConfig, setHomeHubConfig] = useState<HomeHubConfigDoc>(
     DEFAULT_HOME_HUB_CONFIG
@@ -2612,23 +2663,44 @@ export function ProblemPoolView({
   const [tagExplanation, setTagExplanation] = useState('');
   const [savingTags, setSavingTags] = useState(false);
 
-  useEffect(() => {
-    if (!previewPuzzle) return;
-    setTagLevels(getPuzzleLevels(previewPuzzle));
-    setTagStage(previewPuzzle.stage ?? '');
-    setTagTopics(previewPuzzle.topic ? [...previewPuzzle.topic] : []);
+  function loadTagFields(puzzle: PoolPuzzleDoc) {
+    const f = tagFieldsOf(puzzle);
+    setTagLevels(f.levels);
+    setTagStage(f.stage);
+    setTagTopics(f.topics);
     setTagCustomTopic('');
-    setTagHighlights(
-      previewPuzzle.aiHighlight ? [...previewPuzzle.aiHighlight] : []
-    );
-    setTagSource(previewPuzzle.sourceCategory ?? '');
-    setTagPoolSection(classifyPoolSection(previewPuzzle));
-    setTagPlayersText((previewPuzzle.playerTags ?? []).join(', '));
-    setTagEvent(previewPuzzle.gameEvent ?? '');
-    setTagDate(previewPuzzle.gameDate ?? '');
-    setTagObjective(previewPuzzle.objective ?? '');
-    setTagExplanation(previewPuzzle.explanation ?? '');
-  }, [previewPuzzle]);
+    setTagHighlights(f.highlights);
+    setTagSource(f.source);
+    setTagPoolSection(f.poolSection);
+    setTagPlayersText(f.players);
+    setTagEvent(f.event);
+    setTagDate(f.date);
+    setTagObjective(f.objective);
+    setTagExplanation(f.explanation);
+  }
+
+  // Only when another puzzle is opened: saving answers must not discard tags being edited.
+  useEffect(() => {
+    if (previewPuzzle) loadTagFields(previewPuzzle);
+  }, [previewPuzzle?.id]);
+
+  const unsavedTags =
+    previewPuzzle !== null &&
+    (tagCustomTopic.trim() !== '' ||
+      JSON.stringify(tagFieldsOf(previewPuzzle)) !==
+        JSON.stringify({
+          levels: tagLevels,
+          stage: tagStage,
+          topics: tagTopics,
+          highlights: tagHighlights,
+          source: tagSource,
+          poolSection: tagPoolSection,
+          players: tagPlayersText,
+          event: tagEvent,
+          date: tagDate,
+          objective: tagObjective,
+          explanation: tagExplanation,
+        }));
 
   async function handleSavePreviewTags() {
     if (!previewPuzzle || !uid) return;
@@ -2660,6 +2732,7 @@ export function ProblemPoolView({
         prev.map((item) => (item.id === updated.id ? updated : item))
       );
       setPreviewPuzzle(updated);
+      loadTagFields(updated);
       setFeedback(
         fmt(t.curriculum.pool.tagsSavedMsg, { puzzle: updated.title })
       );
@@ -2672,25 +2745,53 @@ export function ProblemPoolView({
     }
   }
 
+  /** Writes the edited answers to the pool; the list and the open preview follow at once. */
+  async function handleSavePreviewAnswers(roots: VariationMoveNode[]): Promise<boolean> {
+    if (!previewPuzzle || !uid) return false;
+    const updated: PoolPuzzleDoc = withEditedTree(previewPuzzle, roots);
+    setSavingTags(true);
+    setFeedback(null);
+    setError(null);
+    try {
+      await savePuzzleToPool(updated, uid);
+      setPool((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setPreviewPuzzle((cur) => (cur?.id === updated.id ? updated : cur));
+      return true;
+    } catch (err: unknown) {
+      setError(describePoolSaveError(err, locale));
+      return false;
+    } finally {
+      setSavingTags(false);
+    }
+  }
+
+  // Imports and saves reload the pool when they finish; by then the filters may have changed, so
+  // every load uses the current ones, and only the newest load may show its result.
+  const poolFiltersRef = useRef({ kind, levelFilter, stageFilter });
+  poolFiltersRef.current = { kind, levelFilter, stageFilter };
+  const [beginPoolLoad] = useState(() => latestRequest());
   const fetchPool = useCallback(async () => {
+    const isNewest = beginPoolLoad();
+    const filters = poolFiltersRef.current;
     setLoading(true);
     setError(null);
     try {
       const items = await queryProblemPool({
-        kind,
-        level: levelFilter === 'all' ? undefined : levelFilter,
-        stage: stageFilter === 'all' ? undefined : stageFilter,
+        kind: filters.kind,
+        level: filters.levelFilter === 'all' ? undefined : filters.levelFilter,
+        stage: filters.stageFilter === 'all' ? undefined : filters.stageFilter,
         maxResults: 3000,
       });
-      setPool(items);
+      if (isNewest()) setPool(items);
     } catch (err: unknown) {
+      if (!isNewest()) return;
       setError(
         err instanceof Error ? err.message : 'Failed to query Problem Pool.'
       );
     } finally {
-      setLoading(false);
+      if (isNewest()) setLoading(false);
     }
-  }, [kind, levelFilter, stageFilter]);
+  }, [beginPoolLoad, kind, levelFilter, stageFilter]);
 
   async function handleImportStudiesJson(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -2701,38 +2802,17 @@ export function ProblemPoolView({
     setError(null);
     try {
       const rawText = (await file.text()).replace(/^\uFEFF/, '');
-      let puzzles: AuthorDraftPuzzle[];
-      try {
-        puzzles = parsePuzzlePack(rawText).puzzles;
-      } catch {
-        const parsed = JSON.parse(rawText) as unknown;
-        if (Array.isArray(parsed)) {
-          puzzles = parsed as AuthorDraftPuzzle[];
-        } else if (
-          parsed &&
-          typeof parsed === 'object' &&
-          Array.isArray((parsed as { puzzles?: unknown }).puzzles)
-        ) {
-          puzzles = (parsed as { puzzles: AuthorDraftPuzzle[] }).puzzles;
-        } else {
-          throw new Error('Expected a *_joseki.json pack with a puzzles array.');
-        }
-      }
-      if (puzzles.length === 0) {
-        throw new Error('File contains 0 joseki studies.');
-      }
+      const { puzzles, invalid } = readPuzzleList(rawText);
       const tagged: AuthorDraftPuzzle[] = puzzles.map((item) => ({
         ...item,
         kind: 'study',
         status: 'ready',
       }));
       const saved = await saveBatchToPool(tagged, uid);
-      setFeedback(fmt(t.curriculum.studies.importedMsg, { count: saved }));
+      setFeedback(fmt(t.curriculum.studies.importedMsg, { count: saved }) + invalidNote(invalid, locale));
       await fetchPool();
     } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : 'Failed to import Joseki JSON.'
-      );
+      setError(describePoolSaveError(err, locale));
     } finally {
       setImporting(false);
     }
@@ -2758,27 +2838,72 @@ export function ProblemPoolView({
         if (bookImport.drafts.length === 0) {
           throw new Error(
             locale === 'zh'
-              ? `文件共 ${bookImport.totalInFile} 题，但还没有已标注答案的题目可导入。`
-              : `File has ${bookImport.totalInFile} problem(s) but 0 solved problems to import.`
+              ? `文件共 ${bookImport.totalInFile} 题，但没有一题有正解可导入。`
+              : locale === 'de'
+                ? `Die Datei enthält ${bookImport.totalInFile} Aufgabe(n), aber keine mit einer richtigen Antwort.`
+                : `The file has ${bookImport.totalInFile} problem(s), none with a correct answer.`
           );
         }
+        const left: string[] = [];
+        if (bookImport.skippedUnsolved > 0) {
+          left.push(
+            locale === 'zh'
+              ? `${bookImport.skippedUnsolved} 题还没有答案`
+              : locale === 'de'
+                ? `${bookImport.skippedUnsolved} ohne Antwort`
+                : `${bookImport.skippedUnsolved} without an answer`
+          );
+        }
+        if (bookImport.skippedNoRight > 0) {
+          left.push(
+            locale === 'zh'
+              ? `${bookImport.skippedNoRight} 题没有正解`
+              : locale === 'de'
+                ? `${bookImport.skippedNoRight} ohne richtige Antwort`
+                : `${bookImport.skippedNoRight} without a correct answer`
+          );
+        }
+        if (bookImport.invalid.length > 0) {
+          left.push(
+            locale === 'zh'
+              ? `${bookImport.invalid.length} 题数据损坏或编号重复`
+              : locale === 'de'
+                ? `${bookImport.invalid.length} beschädigt oder doppelt`
+                : `${bookImport.invalid.length} damaged or duplicate`
+          );
+        }
+        const suspicion = !bookImport.suspectedTitle
+          ? ''
+          : locale === 'zh'
+            ? `\n\n⚠️ 书名可能写错了：文件写的是「${bookImport.collectionTitle}」，但题目标题都是「${bookImport.suspectedTitle}」。建议先取消，在标注工作台里改好书名和题集编号再导入。`
+            : locale === 'de'
+              ? `\n\n⚠️ Der Buchname ist vermutlich falsch: angegeben ist „${bookImport.collectionTitle}“, die Titel nennen „${bookImport.suspectedTitle}“. Besser abbrechen und Name und Sammlungs-ID zuerst korrigieren.`
+              : `\n\n⚠️ The book name looks wrong: the file says "${bookImport.collectionTitle}", the titles say "${bookImport.suspectedTitle}". Better cancel and correct the name and collection ID first.`;
+        const count = bookImport.drafts.length;
         const ok = window.confirm(
-          locale === 'zh'
-            ? `检测到题包「${bookImport.collectionTitle}」：共 ${bookImport.drafts.length} 道已标注题${bookImport.skippedUnsolved > 0 ? `（自动跳过 ${bookImport.skippedUnsolved} 道未解题）` : ''}。\n\n确定直接作为独立书目收录到「📚 经典死活名谱」吗？（重复导入会自动原地更新，不会产生重复题）`
-            : `Detected book pack "${bookImport.collectionTitle}" (${bookImport.drafts.length} solved problem(s)). Import directly into Classical Books?`
+          (locale === 'zh'
+            ? `检测到题包「${bookImport.collectionTitle}」：${count} 题可以导入${left.length > 0 ? `，不导入：${left.join('、')}` : ''}。\n\n确定作为独立书目收录到「📚 经典死活名谱」吗？重复导入会原地更新，不会产生重复题。`
+            : locale === 'de'
+              ? `Buchpaket „${bookImport.collectionTitle}“: ${count} Aufgabe(n) importierbar${left.length > 0 ? `, ausgelassen: ${left.join(', ')}` : ''}.\n\nAls eigenes Buch übernehmen? Erneutes Importieren aktualisiert vorhandene Aufgaben.`
+              : `Book pack "${bookImport.collectionTitle}": ${count} problem(s) can be imported${left.length > 0 ? `, left out: ${left.join(', ')}` : ''}.\n\nAdd it as its own book? Importing again updates existing problems.`) +
+            suspicion
         );
         if (!ok) return;
 
         setImporting(true);
         try {
-          const saved = await saveBatchToPool(bookImport.drafts, uid);
+          const saved = await saveBatchToPool(bookImport.drafts, uid, (done, total) =>
+            setFeedback(`${done} / ${total} …`)
+          );
           await fetchPool();
           setSectionTab('classical');
           setActiveBookId(bookImport.collectionId);
           setFeedback(
             locale === 'zh'
-              ? `✅ 已成功将 ${saved} 道题目作为独立书目「${bookImport.collectionTitle}」导入「📚 经典死活名谱」！`
-              : `✅ Imported ${saved} problem(s) as "${bookImport.collectionTitle}" into Classical Books!`
+              ? `✅ 已将 ${saved} 道题目作为独立书目「${bookImport.collectionTitle}」导入「📚 经典死活名谱」！`
+              : locale === 'de'
+                ? `✅ ${saved} Aufgabe(n) als Buch „${bookImport.collectionTitle}“ importiert.`
+                : `✅ Imported ${saved} problem(s) as "${bookImport.collectionTitle}" into Classical Books!`
           );
         } finally {
           setImporting(false);
@@ -2787,35 +2912,12 @@ export function ProblemPoolView({
       }
 
       // 2) Legacy Academy variation review pack (`{ puzzles: [...] }` or `AuthorDraftPuzzle[]`)
-      let puzzles: AuthorDraftPuzzle[];
-      try {
-        puzzles = parsePuzzlePack(rawText).puzzles;
-      } catch {
-        const parsed = JSON.parse(rawText) as unknown;
-        if (Array.isArray(parsed)) {
-          puzzles = parsed as AuthorDraftPuzzle[];
-        } else if (
-          parsed &&
-          typeof parsed === 'object' &&
-          Array.isArray((parsed as { puzzles?: unknown }).puzzles)
-        ) {
-          puzzles = (parsed as { puzzles: AuthorDraftPuzzle[] }).puzzles;
-        } else {
-          throw new Error(
-            locale === 'zh'
-              ? '无法识别该 JSON 格式：支持 Fun with Tsumego 题包 (*_tsumego.json)、进度存档 (*_progress.json) 或旧版题包 (*_solved.json)。'
-              : 'Unsupported JSON format: expected *_tsumego.json, *_progress.json, or *_solved.json.'
-          );
-        }
-      }
-      if (puzzles.length === 0) {
-        throw new Error('File contains 0 puzzles.');
-      }
+      const { puzzles, invalid } = readPuzzleList(rawText);
+      if (invalid.length > 0) setError(invalidNote(invalid, locale).trim());
       setReviewingVariations(puzzles);
     } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : 'Failed to parse JSON file.'
-      );
+      setFeedback(null);
+      setError(describePoolSaveError(err, locale));
     }
   }
 
@@ -2829,9 +2931,7 @@ export function ProblemPoolView({
       setFeedback(fmt(t.curriculum.pool.varModal.syncedMsg, { count }));
       await fetchPool();
     } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : 'Failed to sync variations to Pool.'
-      );
+      setError(describePoolSaveError(err, locale));
     }
   }
 
@@ -2903,12 +3003,7 @@ export function ProblemPoolView({
     }
     const list = Array.from(map.values());
     for (const book of list) {
-      book.puzzles.sort((a, b) => {
-        const ai = a.collectionIndex ?? Number.MAX_SAFE_INTEGER;
-        const bi = b.collectionIndex ?? Number.MAX_SAFE_INTEGER;
-        if (ai !== bi) return ai - bi;
-        return a.title.localeCompare(b.title, undefined, { numeric: true });
-      });
+      book.puzzles = inBookOrder(book.puzzles);
     }
     return list.sort((a, b) => b.puzzles.length - a.puzzles.length);
   }, [pool, locale]);
@@ -3099,6 +3194,122 @@ export function ProblemPoolView({
     highlightFilter,
     search,
   ]);
+
+  const visibleIds = useMemo(() => visiblePool.map((p) => p.id), [visiblePool]);
+  const previewPos = previewPuzzle
+    ? positionInList(visibleIds, previewPuzzle.id, previewIndex)
+    : null;
+
+  /** False when the teacher wants to stay with changes that are not saved yet. */
+  function mayLeavePreview(): boolean {
+    if (savingTags) return false;
+    if (!unsavedLine && !(uid && unsavedTags)) return true;
+    return window.confirm(
+      locale === 'zh'
+        ? '这道题还有没保存的变化或标签，离开就会丢失。确定离开吗？'
+        : locale === 'de'
+          ? 'Es gibt nicht gespeicherte Züge oder Tags. Trotzdem verlassen?'
+          : 'This puzzle has unsaved moves or tags. Leave anyway?'
+    );
+  }
+
+  function openPreview(puzzle: PoolPuzzleDoc) {
+    const index = visibleIds.indexOf(puzzle.id);
+    setUnsavedLine(false);
+    setPreviewIndex(Math.max(0, index));
+    if (index >= 0) setPoolPage(Math.floor(index / POOL_PAGE_SIZE) + 1);
+    setPreviewPuzzle(puzzle);
+  }
+
+  function closePreview() {
+    if (mayLeavePreview()) setPreviewPuzzle(null);
+  }
+
+  function stepPreview(id: string | null | undefined) {
+    const target = id ? visiblePool.find((p) => p.id === id) : undefined;
+    if (target && mayLeavePreview()) openPreview(target);
+  }
+
+  const onPreviewKey = useRef<(e: KeyboardEvent) => void>(() => {});
+  onPreviewKey.current = (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.repeat) return;
+    const el = e.target as HTMLElement | null;
+    if (el?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    stepPreview(e.key === 'ArrowLeft' ? previewPos?.previousId : previewPos?.nextId);
+  };
+  const previewOpen = previewPuzzle !== null;
+  useEffect(() => {
+    if (!previewOpen) return;
+    const listener = (e: KeyboardEvent) => onPreviewKey.current(e);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, [previewOpen]);
+
+  const bookSelection = activeClassicalBook
+    ? activeClassicalBook.puzzles.filter((p) => selectedPoolIds.has(p.id))
+    : [];
+  const bookFiltered = levelFilter !== 'all' || stageFilter !== 'all';
+
+  /**
+   * Levels the open book. The complete book is read from the database first, because the list on
+   * screen may be filtered; the teacher confirms the real number before anything is written.
+   */
+  async function levelBook(
+    describe: (count: number) => string,
+    plan: (book: BookEntry[]) => LevelUpdate[],
+    onlySelected?: readonly BookEntry[]
+  ) {
+    if (!activeClassicalBook || !uid) return;
+    setBatchLevelingBook(true);
+    setFeedback(null);
+    setError(null);
+    try {
+      const book = onlySelected ?? (await fetchBookPuzzles(activeClassicalBook.id));
+      const updates = plan([...book]);
+      if (updates.length === 0 || !window.confirm(describe(updates.length))) return;
+      const count = await batchUpdatePoolLevels(updates, uid);
+      setVolumePlan(null);
+      await fetchPool();
+      setFeedback(
+        locale === 'zh'
+          ? `✅ 已更新《${activeClassicalBook.title}》${count} 题的级别。`
+          : locale === 'de'
+            ? `✅ Stufe von ${count} Aufgabe(n) aus „${activeClassicalBook.title}“ aktualisiert.`
+            : `✅ Updated the level of ${count} puzzle(s) in "${activeClassicalBook.title}".`
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Batch level update failed.');
+    } finally {
+      setBatchLevelingBook(false);
+    }
+  }
+
+  async function openVolumePlan() {
+    if (!activeClassicalBook) return;
+    const { id, title } = activeClassicalBook;
+    setBatchLevelingBook(true);
+    setError(null);
+    try {
+      const plan = bookVolumes(await fetchBookPuzzles(id), title);
+      if (plan.volumes.length === 0) {
+        setFeedback(
+          locale === 'zh'
+            ? '这本书的题目标题里没有卷号（如「上卷」「第2卷」），无法按卷定级。'
+            : locale === 'de'
+              ? 'Die Titel dieses Buches nennen keine Bände.'
+              : 'The titles in this book name no volumes.'
+        );
+        return;
+      }
+      setVolumePlan({ bookId: id, ...plan });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not load the book.');
+    } finally {
+      setBatchLevelingBook(false);
+    }
+  }
 
   async function handleAddToLecture(puzzle: PoolPuzzleDoc) {
     const lectureId = selectedLectureByPuzzle[puzzle.id];
@@ -3569,9 +3780,12 @@ export function ProblemPoolView({
             </div>
             <div className="flex items-center gap-2">
               <span className="rounded-full bg-amber-600 px-2.5 py-0.5 text-xs font-bold text-white">
-                {locale === 'zh'
-                  ? `共 ${activeClassicalBook.puzzles.length} 题`
-                  : `${activeClassicalBook.puzzles.length} puzzles`}
+                {fmt(
+                  bookFiltered
+                    ? t.curriculum.pool.bookCountFiltered
+                    : t.curriculum.pool.bookCount,
+                  { count: activeClassicalBook.puzzles.length }
+                )}
               </span>
               <button
                 type="button"
@@ -3607,159 +3821,125 @@ export function ProblemPoolView({
               <button
                 type="button"
                 disabled={batchLevelingBook}
-                onClick={async () => {
-                  const targets =
-                    selectedPoolIds.size > 0
-                      ? activeClassicalBook.puzzles.filter((p) =>
-                          selectedPoolIds.has(p.id)
-                        )
-                      : activeClassicalBook.puzzles;
-                  if (targets.length === 0) return;
-                  const ok = window.confirm(
-                    locale === 'zh'
-                      ? `确定将${selectedPoolIds.size > 0 ? `已选的 ${targets.length} 题` : `本书全部 ${targets.length} 题`}统一设为「${t.common.puzzleLevels[bookBatchLevel]}」吗？`
-                      : `Set ${targets.length} puzzle(s) to ${t.common.puzzleLevels[bookBatchLevel]}?`
-                  );
-                  if (!ok) return;
-                  setBatchLevelingBook(true);
-                  setFeedback(null);
-                  try {
-                    const count = await batchUpdatePoolLevels(
-                      targets.map((p) => ({
-                        id: p.id,
-                        levels: [bookBatchLevel],
-                      })),
-                      uid
+                onClick={() => {
+                  const level = t.common.puzzleLevels[bookBatchLevel];
+                  const same = (list: readonly BookEntry[]) =>
+                    list.map((p) => ({ id: p.id, levels: [bookBatchLevel] }));
+                  if (bookSelection.length > 0) {
+                    void levelBook(
+                      (n) => fmt(t.curriculum.pool.confirmLevelSelected, { count: n, level }),
+                      same,
+                      bookSelection
                     );
-                    await fetchPool();
-                    setFeedback(
-                      locale === 'zh'
-                        ? `✅ 已一键更新 ${count} 题的级别为「${t.common.puzzleLevels[bookBatchLevel]}」。`
-                        : `✅ Updated ${count} puzzle(s) to ${t.common.puzzleLevels[bookBatchLevel]}.`
+                  } else {
+                    void levelBook(
+                      (n) => fmt(t.curriculum.pool.confirmLevelBook, { count: n, level }),
+                      same
                     );
-                  } catch (err: unknown) {
-                    setError(
-                      err instanceof Error ? err.message : 'Batch level update failed.'
-                    );
-                  } finally {
-                    setBatchLevelingBook(false);
                   }
                 }}
                 className="cursor-pointer rounded-lg bg-amber-700 px-2.5 py-1 text-xs font-bold text-white hover:bg-amber-800 disabled:opacity-40"
               >
                 {batchLevelingBook
-                  ? locale === 'zh'
-                    ? '更新中…'
-                    : 'Saving…'
-                  : selectedPoolIds.size > 0
-                    ? locale === 'zh'
-                      ? `套用到已选 (${selectedPoolIds.size}题)`
-                      : `Apply to Selected (${selectedPoolIds.size})`
-                    : locale === 'zh'
-                      ? `整本设为该级 (${activeClassicalBook.puzzles.length}题)`
-                      : `Apply to Whole Book`}
+                  ? t.common.loading
+                  : bookSelection.length > 0
+                    ? fmt(t.curriculum.pool.levelSelectedBtn, { count: bookSelection.length })
+                    : t.curriculum.pool.levelBookBtn}
               </button>
+              {(
+                [
+                  [KYU_TO_DAN, '15k → 4d+'],
+                  [CLASSICAL_DAN, '3k → 4d+'],
+                ] as const
+              ).map(([bands, range]) => (
+                <button
+                  key={range}
+                  type="button"
+                  disabled={batchLevelingBook}
+                  onClick={() =>
+                    void levelBook(
+                      (n) => fmt(t.curriculum.pool.confirmLevelOrder, { count: n, range }),
+                      (book) => levelsByPosition(book, bands)
+                    )
+                  }
+                  className="cursor-pointer rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-xs font-bold text-amber-950 hover:bg-amber-100 disabled:opacity-40"
+                >
+                  {fmt(t.curriculum.pool.levelOrderBtn, { range })}
+                </button>
+              ))}
               <button
                 type="button"
-                disabled={batchLevelingBook || activeClassicalBook.puzzles.length < 2}
-                onClick={async () => {
-                  const list = activeClassicalBook.puzzles;
-                  const bands: PuzzleLevel[] = [
-                    '15k-9k',
-                    '8k-4k',
-                    '8k-4k',
-                    '3k-1k',
-                    '1d-3d',
-                    '4d+',
-                  ];
-                  const ok = window.confirm(
-                    locale === 'zh'
-                      ? `确定按原书顺序将《${activeClassicalBook.title}》全部 ${list.length} 题一键均分定级（15k → 4d+）吗？`
-                      : `Apply progressive 6-band ranking (15k → 4d+) to all ${list.length} puzzles?`
-                  );
-                  if (!ok) return;
-                  setBatchLevelingBook(true);
-                  setFeedback(null);
-                  try {
-                    const count = await batchUpdatePoolLevels(
-                      list.map((p, idx) => ({
-                        id: p.id,
-                        levels: [
-                          bands[
-                            Math.min(
-                              bands.length - 1,
-                              Math.floor((idx / list.length) * bands.length)
-                            )
-                          ],
-                        ],
-                      })),
-                      uid
-                    );
-                    await fetchPool();
-                    setFeedback(
-                      locale === 'zh'
-                        ? `✅ 已按原书题序将 ${count} 题一键渐进定级（15k → 4d+）。`
-                        : `✅ Ranked ${count} puzzles progressively (15k → 4d+).`
-                    );
-                  } catch (err: unknown) {
-                    setError(
-                      err instanceof Error ? err.message : 'Batch level update failed.'
-                    );
-                  } finally {
-                    setBatchLevelingBook(false);
-                  }
-                }}
+                disabled={batchLevelingBook}
+                onClick={() => void openVolumePlan()}
                 className="cursor-pointer rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-xs font-bold text-amber-950 hover:bg-amber-100 disabled:opacity-40"
               >
-                ✨ {locale === 'zh' ? '按序均分 15k→4d+' : '15k → 4d+'}
+                {t.curriculum.pool.levelVolumesBtn}
               </button>
-              <button
-                type="button"
-                disabled={batchLevelingBook || activeClassicalBook.puzzles.length < 2}
-                onClick={async () => {
-                  const list = activeClassicalBook.puzzles;
-                  const bands: PuzzleLevel[] = ['3k-1k', '1d-3d', '1d-3d', '4d+'];
-                  const ok = window.confirm(
-                    locale === 'zh'
-                      ? `确定按古谱高段渐进将《${activeClassicalBook.title}》全部 ${list.length} 题定级（3k → 4d+）吗？`
-                      : `Apply classical high-level ranking (3k → 4d+) to all ${list.length} puzzles?`
-                  );
-                  if (!ok) return;
-                  setBatchLevelingBook(true);
-                  setFeedback(null);
-                  try {
-                    const count = await batchUpdatePoolLevels(
-                      list.map((p, idx) => ({
-                        id: p.id,
-                        levels: [
-                          bands[
-                            Math.min(
-                              bands.length - 1,
-                              Math.floor((idx / list.length) * bands.length)
-                            )
-                          ],
-                        ],
-                      })),
-                      uid
-                    );
-                    await fetchPool();
-                    setFeedback(
-                      locale === 'zh'
-                        ? `✅ 已按古谱高段将 ${count} 题一键定级（3k → 4d+）。`
-                        : `✅ Ranked ${count} puzzles (3k → 4d+).`
-                    );
-                  } catch (err: unknown) {
-                    setError(
-                      err instanceof Error ? err.message : 'Batch level update failed.'
-                    );
-                  } finally {
-                    setBatchLevelingBook(false);
+            </div>
+          )}
+
+          {uid && volumePlan && volumePlan.bookId === activeClassicalBook.id && (
+            <div className="space-y-2 rounded-lg border border-amber-300 bg-white p-3 text-xs">
+              <div className="flex flex-wrap gap-2">
+                {volumePlan.volumes.map((vol) => (
+                  <label
+                    key={vol.key}
+                    className="flex items-center gap-1.5 rounded border border-amber-200 px-2 py-1"
+                  >
+                    <span className="font-bold text-stone-800">{vol.key}</span>
+                    <span className="text-stone-500">({vol.count})</span>
+                    <select
+                      value={vol.level}
+                      disabled={batchLevelingBook}
+                      onChange={(e) => {
+                        const level = e.target.value as PuzzleLevel;
+                        setVolumePlan((prev) =>
+                          prev && {
+                            ...prev,
+                            volumes: prev.volumes.map((v) =>
+                              v.key === vol.key ? { ...v, level } : v
+                            ),
+                          }
+                        );
+                      }}
+                      className="rounded border border-stone-300 bg-white px-1 py-0.5 font-semibold"
+                    >
+                      {PUZZLE_LEVELS.map((lvl) => (
+                        <option key={lvl} value={lvl}>
+                          {t.common.puzzleLevels[lvl]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+              </div>
+              {volumePlan.withoutVolume > 0 && (
+                <p className="text-stone-600">
+                  {fmt(t.curriculum.pool.levelNoVolume, { count: volumePlan.withoutVolume })}
+                </p>
+              )}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={batchLevelingBook}
+                  onClick={() =>
+                    void levelBook(
+                      (n) => fmt(t.curriculum.pool.confirmLevelVolumes, { count: n }),
+                      (book) => levelsByVolume(book, volumePlan.volumes)
+                    )
                   }
-                }}
-                className="cursor-pointer rounded-lg bg-stone-900 px-2.5 py-1 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40"
-              >
-                ✨ {locale === 'zh' ? '古谱高段 3k→4d+' : '3k → 4d+'}
-              </button>
+                  className="cursor-pointer rounded-lg bg-amber-700 px-2.5 py-1 font-bold text-white hover:bg-amber-800 disabled:opacity-40"
+                >
+                  {t.curriculum.pool.levelVolumesApply}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVolumePlan(null)}
+                  className="cursor-pointer rounded-lg border border-stone-300 px-2.5 py-1 font-semibold text-stone-700 hover:bg-stone-100"
+                >
+                  {t.common.cancel}
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -3906,9 +4086,7 @@ export function ProblemPoolView({
               }
               className="cursor-pointer rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100"
             >
-              {locale === 'zh'
-                ? `选本页 (${pagedVisiblePool.length})`
-                : `Select Page (${pagedVisiblePool.length})`}
+              {fmt(t.curriculum.pool.selectPageBtn, { count: pagedVisiblePool.length })}
             </button>
             {visiblePool.length > pagedVisiblePool.length && (
               <button
@@ -3918,9 +4096,7 @@ export function ProblemPoolView({
                 }
                 className="cursor-pointer rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] font-semibold text-indigo-900 hover:bg-indigo-100"
               >
-                {locale === 'zh'
-                  ? `全选筛选结果 (${visiblePool.length})`
-                  : `Select All (${visiblePool.length})`}
+                {fmt(t.curriculum.pool.selectAllBtn, { count: visiblePool.length })}
               </button>
             )}
             {selectedPoolIds.size > 0 && (
@@ -4254,8 +4430,7 @@ export function ProblemPoolView({
                 <button
                   type="button"
                   onClick={() => {
-                    setPreviewPuzzle(p);
-                    setPreviewPath([]);
+                    openPreview(p);
                   }}
                   className="mx-auto block w-full max-w-[210px] cursor-pointer overflow-hidden rounded-lg transition hover:opacity-95"
                   aria-label={caption}
@@ -4393,8 +4568,7 @@ export function ProblemPoolView({
                   <button
                     type="button"
                     onClick={() => {
-                      setPreviewPuzzle(p);
-                      setPreviewPath([]);
+                      openPreview(p);
                     }}
                     title={t.curriculum.pool.editTagsBtn}
                     className="cursor-pointer rounded border border-amber-300 bg-amber-50 px-1.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
@@ -4447,7 +4621,7 @@ export function ProblemPoolView({
       {previewPuzzle && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 p-4"
-          onClick={() => setPreviewPuzzle(null)}
+          onClick={closePreview}
         >
           <div
             className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl bg-white p-4 shadow-xl"
@@ -4533,115 +4707,48 @@ export function ProblemPoolView({
                   </span>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => setPreviewPuzzle(null)}
-                className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 text-xs font-semibold text-stone-700 hover:bg-stone-100"
-              >
-                {t.common.close}
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5 text-xs">
+                <button
+                  type="button"
+                  disabled={!previewPos?.previousId || savingTags}
+                  onClick={() => stepPreview(previewPos?.previousId)}
+                  className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                >
+                  {t.curriculum.pool.previousPuzzle}
+                </button>
+                <span className="font-mono text-stone-600">
+                  {previewPos && previewPos.index >= 0
+                    ? fmt(t.curriculum.pool.puzzlePosition, {
+                        index: previewPos.index + 1,
+                        count: visiblePool.length,
+                      })
+                    : t.curriculum.pool.puzzleOutsideFilter}
+                </span>
+                <button
+                  type="button"
+                  disabled={!previewPos?.nextId || savingTags}
+                  onClick={() => stepPreview(previewPos?.nextId)}
+                  className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                >
+                  {t.curriculum.pool.nextPuzzle}
+                </button>
+                <button
+                  type="button"
+                  onClick={closePreview}
+                  className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-semibold text-stone-700 hover:bg-stone-100"
+                >
+                  {t.common.close}
+                </button>
+              </div>
             </div>
 
-            {(() => {
-              const tree = buildUnifiedMoveTree(previewPuzzle);
-              const resolved = resolveTreePath(tree, previewPath);
-              const snap =
-                resolved.moves.length > 0
-                  ? replayVariationToStep(
-                      previewPuzzle.boardSize,
-                      previewPuzzle.stones,
-                      previewPuzzle.toPlay,
-                      resolved.moves,
-                      resolved.moves.length
-                    )
-                  : null;
-              const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-              const markers: BoardBranchMarker[] = [];
-              resolved.children.forEach((c, idx) => {
-                if (!c.pass && c.x !== undefined && c.y !== undefined) {
-                  markers.push({
-                    x: c.x,
-                    y: c.y,
-                    label: letters[idx] ?? String(idx + 1),
-                    outcome: c.outcome,
-                  });
-                }
-              });
-
-              return (
-                <div className="grid gap-4 md:grid-cols-[minmax(0,440px)_minmax(0,1fr)]">
-                  <div>
-                    <AuthorGoBoard
-                      boardSize={previewPuzzle.boardSize}
-                      stones={snap ? snap.stones : previewPuzzle.stones}
-                      lastMove={snap ? snap.lastMove : null}
-                      branchMarkers={markers}
-                      cropBounds={null}
-                      interactive
-                      activeTool="play"
-                      playColor={snap ? snap.toPlay : previewPuzzle.toPlay}
-                      onPointAction={(x, y, button) => {
-                        if (button === 'right') {
-                          setPreviewPath((prev) => prev.slice(0, -1));
-                          return;
-                        }
-                        const childIdx = resolved.children.findIndex(
-                          (c) => !c.pass && c.x === x && c.y === y
-                        );
-                        if (childIdx >= 0) {
-                          setPreviewPath((prev) => [...prev, childIdx]);
-                        }
-                      }}
-                    />
-
-                    {tree.length > 0 && (
-                      <div className="mt-2 flex items-center justify-between gap-2 text-xs">
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={previewPath.length === 0}
-                            onClick={() => setPreviewPath([])}
-                            className="cursor-pointer rounded border border-stone-300 px-2 py-0.5 font-mono hover:bg-stone-100 disabled:opacity-40"
-                          >
-                            |&lt;
-                          </button>
-                          <button
-                            type="button"
-                            disabled={previewPath.length === 0}
-                            onClick={() =>
-                              setPreviewPath((prev) => prev.slice(0, -1))
-                            }
-                            className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono font-bold hover:bg-stone-100 disabled:opacity-40"
-                          >
-                            &lt;
-                          </button>
-                          <button
-                            type="button"
-                            disabled={resolved.children.length === 0}
-                            onClick={() =>
-                              setPreviewPath((prev) => [...prev, 0])
-                            }
-                            className="cursor-pointer rounded border border-stone-300 px-2.5 py-0.5 font-mono font-bold hover:bg-stone-100 disabled:opacity-40"
-                          >
-                            &gt;
-                          </button>
-                        </div>
-                        <span className="font-mono text-stone-600">
-                          #{previewPath.length}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="min-w-0 space-y-3">
-                    <VariationTreeGraph
-                      roots={tree}
-                      boardSize={previewPuzzle.boardSize}
-                      activePath={previewPath}
-                      onSelectPath={setPreviewPath}
-                      compact
-                    />
-
+            <PoolAnswerEditor
+              key={previewPuzzle.id}
+              puzzle={previewPuzzle}
+              onSave={uid ? handleSavePreviewAnswers : undefined}
+              saving={savingTags}
+              onUnsavedChange={setUnsavedLine}
+            >
                     {/* Inline Teacher Tagging Panel (Pool Accumulation & Organization) */}
                     <div className="space-y-2.5 rounded-xl border border-stone-200 bg-stone-50/70 p-3 text-xs">
                       <div className="flex items-center justify-between gap-2">
@@ -4905,10 +5012,7 @@ export function ProblemPoolView({
                         className="w-full rounded border border-stone-300 bg-white px-2 py-1 text-[11px]"
                       />
                     </div>
-                  </div>
-                </div>
-              );
-            })()}
+            </PoolAnswerEditor>
 
             <p className="mt-2 truncate text-[11px] text-stone-400">
               {previewPuzzle.sourceGame

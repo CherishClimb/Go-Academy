@@ -147,6 +147,10 @@ class PositionCheckRequest(BaseModel):
     wrongRefutationCount: int = Field(default=3, ge=0, le=5)
     useTsumegoFrame: bool = False
     wallColor: Literal["auto", "B", "W"] = "auto"
+    useDynamicKomi: bool = False
+    includeKoThreat: bool = False
+    koThreatSide: Literal["opp", "self"] = "opp"
+    extraVerifyMoves: list[str] = Field(default_factory=list, max_length=4)
 
 
 def _validate_coords(
@@ -275,6 +279,10 @@ def analyze_position_cpu(
             wrong_refutation_count=req.wrongRefutationCount,
             use_tsumego_frame=req.useTsumegoFrame,
             wall_color=req.wallColor,
+            use_dynamic_komi=req.useDynamicKomi,
+            include_ko_threat=req.includeKoThreat,
+            ko_threat_side=req.koThreatSide,
+            extra_verify_moves=req.extraVerifyMoves,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

@@ -67,6 +67,11 @@ export interface AuthorDraftPuzzle extends Partial<PuzzleTags>, Partial<Candidat
   collectionAuthor?: string;
   /** 1-based problem order inside its classical book pack. */
   collectionIndex?: number;
+  /** Provenance of material we did not write (independent of the pool's `commercialUse` flag). */
+  licenseScope?: 'public_domain_classical' | 'external_non_original';
+  isOriginal?: false;
+  /** What a move missing from the tree means: 'wrong' or simply not covered by the author. */
+  unlistedMoves?: 'wrong' | 'uncovered';
   /** Player name tags (especially for Pro Games, e.g. ['Lee Sedol', 'AlphaGo']). */
   playerTags?: string[];
   /** Optional tournament or match name (e.g. '45th Kisei Title Match'). */

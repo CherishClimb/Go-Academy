@@ -102,6 +102,10 @@ class PositionCheckRequest(BaseModel):
     wrongRefutationCount: int = Field(default=3, ge=0, le=5)
     useTsumegoFrame: bool = False
     wallColor: Literal["auto", "B", "W"] = "auto"
+    useDynamicKomi: bool = False
+    includeKoThreat: bool = False
+    koThreatSide: Literal["opp", "self"] = "opp"
+    extraVerifyMoves: list[str] = Field(default_factory=list, max_length=4)
 
 
 def verify_staff_caller(authorization: str | None) -> str:
@@ -288,6 +292,10 @@ def analyze_position_endpoint(
             wrong_refutation_count=payload.wrongRefutationCount,
             use_tsumego_frame=payload.useTsumegoFrame,
             wall_color=payload.wallColor,
+            use_dynamic_komi=payload.useDynamicKomi,
+            include_ko_threat=payload.includeKoThreat,
+            ko_threat_side=payload.koThreatSide,
+            extra_verify_moves=payload.extraVerifyMoves,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Position check failed: {exc}") from exc

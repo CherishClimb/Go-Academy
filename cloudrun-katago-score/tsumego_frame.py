@@ -1,31 +1,63 @@
 """Liberty-safe Tsumego Frame generator for 13x13 and 19x19 local life-and-death problems.
 
+IMPORTANT: keep `cloudrun-katago/tsumego_frame.py` and `cloudrun-katago-score/tsumego_frame.py`
+byte-identical (enforced by tests/test_solver.py).
+
 Why this is needed:
-When a corner/side tsumego is placed on an otherwise empty 19x19 board, KataGo sees
-the enclosing outer wall as weak/floating in empty space, so it tries to cut/attack
-the enclosing wall or poke outside instead of solving the intended corner life-and-death.
+A corner/side tsumego on an otherwise empty 19x19 board leaves the enclosing wall floating in empty
+space, so KataGo attacks the wall or plays elsewhere instead of solving the corner.
 
 How this works (inspired by LizGoban / KaTrain tsumego_frame):
-1. Detects which color forms the outer enclosing wall facing the open board (or uses override).
-2. Preserves a clean buffer around all original problem stones so NO liberty of ANY
-   original stone is ever modified.
-3. Fills the remaining empty board outside the local box with two rock-solid,
-   unconditionally alive (2-eye) territories:
-   - The side adjacent to the problem box belongs to `wall_color` (so the enclosing
-     wall can connect out and is 100% alive, eliminating fake outside-attack / cut moves).
-   - The far side belongs to the opposite color (balancing global score near ~0 so
-     KataGo's neural network operates at maximum winrate/score sensitivity).
+1. Looks at which colors face the open board. If BOTH do (typical endgame problems), a single-color
+   wall would cut one side off from its outside connection, so NO frame is built unless a teacher
+   forces a wall color.
+2. Preserves a buffer around all original stones so no original liberty is ever modified.
+3. Fills the rest with two regions: `wall_color` next to the problem, the other color far away.
+4. Works in one canonical orientation, so rotated / mirrored problems get the same frame.
 """
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from collections import Counter
+from typing import Any, Literal, NamedTuple
 
 StoneColor = Literal["B", "W"]
+
+# Share of the open perimeter one color must hold before it counts as "the enclosing wall".
+SINGLE_WALL_SHARE = 0.75
+
+
+class FrameResult(NamedTuple):
+    stones: list[dict[str, Any]]
+    wall_color: StoneColor | None
+    applied: bool
+    ko_points: list[tuple[int, int]]
+    # None | board_too_small | empty_position | not_enough_space | two_color_perimeter | liberty_check_failed
+    skipped_reason: str | None
 
 
 def _opp(color: StoneColor) -> StoneColor:
     return "W" if color == "B" else "B"
+
+
+def open_perimeter(stones: list[dict[str, Any]], board_size: int) -> dict[StoneColor, int]:
+    """Counts which color is met first when looking inward from every side facing the open board."""
+    at = {(int(s["x"]), int(s["y"])): ("W" if s.get("color") == "W" else "B") for s in stones}
+    if not at:
+        return {"B": 0, "W": 0}
+    xs, ys = [p[0] for p in at], [p[1] for p in at]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    rays: list[list[tuple[int, int]]] = []
+    if x1 <= board_size - 4:
+        rays += [[(x, y) for x in range(x1, x0 - 1, -1)] for y in range(y0, y1 + 1)]
+    if x0 >= 3:
+        rays += [[(x, y) for x in range(x0, x1 + 1)] for y in range(y0, y1 + 1)]
+    if y1 <= board_size - 4:
+        rays += [[(x, y) for y in range(y1, y0 - 1, -1)] for x in range(x0, x1 + 1)]
+    if y0 >= 3:
+        rays += [[(x, y) for y in range(y0, y1 + 1)] for x in range(x0, x1 + 1)]
+    hits = Counter(next((at[p] for p in ray if p in at), None) for ray in rays)
+    return {"B": hits["B"], "W": hits["W"]}
 
 
 def detect_wall_color(
@@ -92,9 +124,9 @@ def detect_wall_color(
     return "B" if scores["B"] > scores["W"] else "W"
 
 
-def _build_opponent_ko_threat_gadget(
+def _build_ko_threat_gadget(
     board_size: int,
-    to_play: StoneColor,
+    victim: StoneColor,
     prot_min_x: int,
     prot_max_x: int,
     prot_min_y: int,
@@ -102,17 +134,13 @@ def _build_opponent_ko_threat_gadget(
     orig_adjacent: set[tuple[int, int]],
     occupied: set[tuple[int, int]],
 ) -> tuple[list[dict[str, Any]], set[tuple[int, int]], list[tuple[int, int]]]:
-    """Places a self-contained 6x8 ~10-point throw-in ko-threat gadget for `opp(to_play)`
-    in the far corner diagonally opposite the problem box (with a 1-line empty moat).
+    """Places a self-contained 6x8 ko-threat gadget (~10 points) against `victim` in the corner
+    diagonally opposite the problem box, surrounded by a 1-line empty moat.
 
-    Properties verified mathematically:
-    - Both O_anchor (14 stones, 2 real edge eyes) and T_anchor (12 stones, 2 real eyes) are 100% alive.
-    - Hostage group G (4 T stones) has exact liberties {a, b}.
-    - If O plays a (or b) when there is NO ko, T answers at b (or a), immediately capturing O's stone (-1 pt for O),
-      so O NEVER touches a/b unless fighting a ko.
-    - During a KO, O plays a as a ~10-pt ko threat: T loses ~10 pts (if ignoring) or loses the ko (if answering).
-    - Result: Unconditional life/kill beats Ko by ~10 pts (Ko -> marked WRONG!), while on genuine Ko problems
-      Ko still beats unconditional death by ~12-15 pts (Ko -> still wins #1 RIGHT!).
+    Notation: T = `victim`, O = the side that owns the threat.
+    - O's anchor (14 stones) and T's anchor (12 stones) each have two real eyes.
+    - The hostage group (4 T stones) has exactly two liberties {a, b}. O playing one threatens to
+      capture; T answers at the other. Under area scoring that exchange costs neither side a point.
     """
     if board_size < 13:
         return [], set(), []
@@ -140,8 +168,8 @@ def _build_opponent_ko_threat_gadget(
                 return [], set(), []
             reserved.add((px, py))
 
-    t_color: StoneColor = to_play
-    o_color: StoneColor = _opp(to_play)
+    t_color: StoneColor = victim
+    o_color: StoneColor = _opp(victim)
 
     o_uvs = [
         (0, 0), (2, 0), (3, 0), (5, 0),
@@ -168,24 +196,125 @@ def _build_opponent_ko_threat_gadget(
     return stones, reserved, ko_pts
 
 
+def _chains_have_liberties(
+    stones: list[dict[str, Any]],
+    added: list[dict[str, Any]],
+    board_size: int,
+    minimum: int = 2,
+) -> bool:
+    """True when every chain containing a generated stone has at least `minimum` liberties."""
+    at = {(int(s["x"]), int(s["y"])): s["color"] for s in [*stones, *added]}
+    seen: set[tuple[int, int]] = set()
+    for start in ((int(s["x"]), int(s["y"])) for s in added):
+        if start in seen:
+            continue
+        chain, liberties, stack = {start}, set(), [start]
+        while stack:
+            x, y = stack.pop()
+            for p in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if not (0 <= p[0] < board_size and 0 <= p[1] < board_size) or p in chain:
+                    continue
+                if p not in at:
+                    liberties.add(p)
+                elif at[p] == at[start]:
+                    chain.add(p)
+                    stack.append(p)
+        seen |= chain
+        if len(liberties) < minimum:
+            return False
+    return True
+
+
+# The 8 board symmetries: optional transpose, then optional horizontal / vertical mirror.
+_SYMMETRIES = [(t, fx, fy) for t in (False, True) for fx in (False, True) for fy in (False, True)]
+
+
+def _apply(sym: tuple[bool, bool, bool], x: int, y: int, n: int) -> tuple[int, int]:
+    if sym[0]:
+        x, y = y, x
+    return (n - 1 - x if sym[1] else x, n - 1 - y if sym[2] else y)
+
+
+def _undo(sym: tuple[bool, bool, bool], x: int, y: int, n: int) -> tuple[int, int]:
+    x, y = (n - 1 - x if sym[1] else x, n - 1 - y if sym[2] else y)
+    return (y, x) if sym[0] else (x, y)
+
+
 def build_tsumego_frame_stones(
     stones: list[dict[str, Any]],
     board_size: int,
     to_play: StoneColor,
     focus_box: dict[str, int] | None = None,
     wall_color_override: Literal["auto", "B", "W"] = "auto",
-) -> tuple[list[dict[str, Any]], StoneColor, bool, list[tuple[int, int]]]:
-    """Returns `(augmented_stones, wall_color, applied, ko_threat_points)`.
+    include_ko_threat: bool = False,
+    ko_threat_side: Literal["opp", "self"] = "opp",
+) -> FrameResult:
+    """Adds a frame around a local problem, or explains in `skipped_reason` why it did not."""
+    original = list(stones)
+    if board_size < 13:
+        return FrameResult(original, None, False, [], "board_too_small")
+    clean = [
+        {"x": int(s["x"]), "y": int(s["y"]), "color": "W" if s.get("color") == "W" else "B"}
+        for s in stones
+        if 0 <= int(s["x"]) < board_size and 0 <= int(s["y"]) < board_size
+    ]
+    if not clean:
+        return FrameResult(original, None, False, [], "empty_position")
 
-    Only applies on 13x13 / 19x19 local positions (when there is ample empty board
-    outside the problem region). Preserves a 1-intersection buffer around all
-    original problem stones so NO liberty is ever altered, and places a self-contained
-    ~10-pt opponent ko-threat gadget in the far corner so unconditional solutions strictly
-    beat ko variations.
-    """
-    if board_size < 13 or not stones:
-        return list(stones), _opp(to_play), False, []
+    if wall_color_override in ("B", "W"):
+        wall_color: StoneColor = wall_color_override  # type: ignore[assignment]
+    else:
+        seen = open_perimeter(clean, board_size)
+        total = seen["B"] + seen["W"]
+        if total == 0:
+            wall_color = detect_wall_color(clean, board_size, to_play)
+        else:
+            wall_color = "B" if seen["B"] > seen["W"] else "W"
+            if seen[wall_color] < SINGLE_WALL_SHARE * total:
+                return FrameResult(original, None, False, [], "two_color_perimeter")
 
+    # Solve in one canonical orientation so symmetric problems always get the same frame.
+    def oriented(sym: tuple[bool, bool, bool]) -> tuple[Any, Any]:
+        pts = sorted((*_apply(sym, s["x"], s["y"], board_size), s["color"]) for s in clean)
+        if focus_box is None:
+            return pts, ()
+        a = _apply(sym, int(focus_box["minX"]), int(focus_box["minY"]), board_size)
+        b = _apply(sym, int(focus_box["maxX"]), int(focus_box["maxY"]), board_size)
+        return pts, (min(a[0], b[0]), max(a[0], b[0]), min(a[1], b[1]), max(a[1], b[1]))
+
+    sym = min(_SYMMETRIES, key=oriented)
+    pts, box = oriented(sym)
+    result = _build_oriented(
+        [{"x": x, "y": y, "color": c} for x, y, c in pts],
+        board_size,
+        to_play,
+        dict(zip(("minX", "maxX", "minY", "maxY"), box)) if box else None,
+        wall_color,
+        include_ko_threat,
+        ko_threat_side,
+    )
+    if not result.applied:
+        return result._replace(stones=original)
+
+    def back(x: int, y: int) -> tuple[int, int]:
+        return _undo(sym, x, y, board_size)
+
+    added = []
+    for s in result.stones[len(pts):]:
+        x, y = back(s["x"], s["y"])
+        added.append({"x": x, "y": y, "color": s["color"]})
+    return result._replace(stones=original + added, ko_points=[back(*p) for p in result.ko_points])
+
+
+def _build_oriented(
+    stones: list[dict[str, Any]],
+    board_size: int,
+    to_play: StoneColor,
+    focus_box: dict[str, int] | None,
+    wall_color: StoneColor,
+    include_ko_threat: bool,
+    ko_threat_side: Literal["opp", "self"],
+) -> FrameResult:
     occupied: set[tuple[int, int]] = set()
     xs: list[int] = []
     ys: list[int] = []
@@ -197,7 +326,7 @@ def build_tsumego_frame_stones(
             ys.append(sy)
 
     if not occupied:
-        return list(stones), _opp(to_play), False, []
+        return FrameResult(list(stones), None, False, [], "empty_position")
 
     # Tight problem stone bounds
     p_min_x, p_max_x = min(xs), max(xs)
@@ -231,17 +360,21 @@ def build_tsumego_frame_stones(
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             orig_adjacent.add((ox + dx, oy + dy))
 
-    # Build self-contained ~10-pt opponent ko-threat gadget in far corner (19x19 / non-overlapping 13x13)
-    ko_stones, ko_reserved, ko_threat_pts = _build_opponent_ko_threat_gadget(
-        board_size,
-        to_play,
-        prot_min_x,
-        prot_max_x,
-        prot_min_y,
-        prot_max_y,
-        orig_adjacent,
-        occupied,
-    )
+    ko_stones: list[dict[str, Any]] = []
+    ko_reserved: set[tuple[int, int]] = set()
+    ko_threat_pts: list[tuple[int, int]] = []
+    if include_ko_threat:
+        # side "opp": the opponent owns the threat, so the mover is its victim (and vice versa).
+        ko_stones, ko_reserved, ko_threat_pts = _build_ko_threat_gadget(
+            board_size,
+            to_play if ko_threat_side == "opp" else _opp(to_play),
+            prot_min_x,
+            prot_max_x,
+            prot_min_y,
+            prot_max_y,
+            orig_adjacent,
+            occupied,
+        )
 
     outside_pts: list[tuple[int, int]] = []
     for y in range(board_size):
@@ -254,13 +387,8 @@ def build_tsumego_frame_stones(
 
     # Need enough space outside the problem to build two alive outer regions
     if len(outside_pts) < 30:
-        return list(stones), _opp(to_play), False, []
+        return FrameResult(list(stones), None, False, [], "not_enough_space")
 
-    wall_color: StoneColor = (
-        wall_color_override
-        if wall_color_override in ("B", "W")
-        else detect_wall_color(stones, board_size, to_play)
-    )
     far_color: StoneColor = _opp(wall_color)
 
     # Measure Manhattan distance of each outside point from the protected box
@@ -272,7 +400,7 @@ def build_tsumego_frame_stones(
     scored_pts = [(_dist_to_box(x, y), x, y) for x, y in outside_pts]
     max_d = max(d for d, _, _ in scored_pts)
     if max_d < 4:
-        return list(stones), wall_color, False, []
+        return FrameResult(list(stones), wall_color, False, [], "not_enough_space")
 
     # Pick split distance by natural area balance (true LizGoban Tsumego Frame principle):
     # `wall_color` already controls most of the protected problem box (+ komi if White),
@@ -313,6 +441,8 @@ def build_tsumego_frame_stones(
         frame_stones.append({"x": x, "y": y, "color": color})
 
     if not frame_stones:
-        return list(stones), wall_color, False, []
-
-    return list(stones) + frame_stones + ko_stones, wall_color, True, ko_threat_pts
+        return FrameResult(list(stones), wall_color, False, [], "not_enough_space")
+    added = frame_stones + ko_stones
+    if not _chains_have_liberties(stones, added, board_size):
+        return FrameResult(list(stones), wall_color, False, [], "liberty_check_failed")
+    return FrameResult(list(stones) + added, wall_color, True, ko_threat_pts, None)

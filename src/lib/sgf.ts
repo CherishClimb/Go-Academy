@@ -12,7 +12,14 @@ export interface SgfMetadata {
   whiteName: string;
   result: string;
 }
-export interface ParsedSgf { tree: GameTreeState; metadata: SgfMetadata }
+export interface ParsedSgf {
+  tree: GameTreeState;
+  metadata: SgfMetadata;
+  /** Only what the file itself states (`metadata` and `tree` fill in defaults). */
+  declared: { komi?: number; ruleset?: 'chinese' | 'japanese'; rootToPlay?: 'B' | 'W' };
+  /** Repairs made in lenient mode; always empty in strict mode. */
+  warnings: string[];
+}
 
 const escape = (text: string) => text.replace(/\\/g, '\\\\').replace(/\]/g, '\\]');
 const simpleText = (text: string) => text.replace(/\s/g, ' ');
@@ -109,8 +116,14 @@ export function exportGameToSgf(game: {
 const MANAGED = new Set(['FF', 'GM', 'CA', 'SZ', 'HA', 'KM', 'PB', 'PW', 'RE',
   'AB', 'AW', 'AE', 'PL', 'B', 'W', 'TR', 'SQ', 'CR', 'LB', 'C']);
 
-/** One FF4 Go game per import. Unknown properties are preserved on nodes. */
-export function parseSgf(sgf: string): ParsedSgf {
+/**
+ * One FF4 Go game per import. Unknown properties are preserved on nodes.
+ * `lenient` repairs flaws common in old book collections instead of rejecting the file, and
+ * lists each repair in `warnings`.
+ */
+export function parseSgf(sgf: string, options: { lenient?: boolean } = {}): ParsedSgf {
+  const lenient = options.lenient === true;
+  const warnings: string[] = [];
   if (sgf.length > 750_000) throw new Error('SGF exceeds the 750000 character import limit.');
   let offset = 0;
   const fail = (message: string): never => { throw new Error(`SGF at offset ${offset}: ${message}`); };
@@ -153,12 +166,16 @@ export function parseSgf(sgf: string): ParsedSgf {
         const start = offset;
         while (/[A-Z]/.test(sgf[offset] ?? '') && offset < sgf.length) offset++;
         const name = sgf.slice(start, offset);
-        if (Object.hasOwn(props, name)) fail(`duplicate property ${name}`);
+        const repeated = Object.hasOwn(props, name);
+        if (repeated && !lenient) fail(`duplicate property ${name}`);
         skip();
         const values: string[] = [];
         while (sgf[offset] === '[') { values.push(value()); skip(); }
         if (!values.length) fail(`missing value for ${name}`);
-        props[name] = values;
+        if (repeated) {
+          warnings.push(`repeated property ${name} merged`);
+          if (['AB', 'AW', 'AE', 'TR', 'SQ', 'CR', 'LB'].includes(name)) props[name].push(...values);
+        } else props[name] = values;
       }
       raw.push({ parentId: current, props });
       if (raw.length > 2000) fail('node limit is 2000');
@@ -178,8 +195,8 @@ export function parseSgf(sgf: string): ParsedSgf {
     if (values.length !== 1) return fail(`${name} requires exactly one value`);
     return values[0];
   }
-  if (single(rootProps, 'FF', '4') !== '4' || single(rootProps, 'GM', '1') !== '1') fail('only FF[4] GM[1] is supported');
-  if (!['UTF-8', 'UTF8'].includes(single(rootProps, 'CA', 'UTF-8').toUpperCase())) fail('only decoded UTF-8 SGF is supported');
+  if ((!lenient && single(rootProps, 'FF', '4') !== '4') || single(rootProps, 'GM', '1') !== '1') fail('only FF[4] GM[1] is supported');
+  if (!lenient && !['UTF-8', 'UTF8'].includes(single(rootProps, 'CA', 'UTF-8').toUpperCase())) fail('only decoded UTF-8 SGF is supported');
   const sizeText = single(rootProps, 'SZ', '19');
   if (!/^(9|13|19)$/.test(sizeText)) fail('SZ must be 9, 13 or 19');
   const parsedSize = Number(sizeText);
@@ -189,8 +206,18 @@ export function parseSgf(sgf: string): ParsedSgf {
   if (!/^\d+$/.test(handicapText)) fail('invalid handicap');
   const handicap = Number(handicapText);
   createRoot(boardSize, handicap);
-  const komiText = single(rootProps, 'KM', handicap >= 2 ? '0.5' : '6.5');
-  if (!/^[+-]?\d+(\.\d+)?$/.test(komiText) || !Number.isFinite(Number(komiText))) fail('invalid komi');
+  const defaultKomi = handicap >= 2 ? '0.5' : '6.5';
+  let komiText = single(rootProps, 'KM', defaultKomi);
+  let komiDeclared = rootProps.KM !== undefined;
+  if (!/^[+-]?\d+(\.\d+)?$/.test(komiText) || !Number.isFinite(Number(komiText))) {
+    if (!lenient) fail('invalid komi');
+    warnings.push(`invalid komi "${komiText}" ignored`);
+    komiText = defaultKomi;
+    komiDeclared = false;
+  }
+  const rulesText = (rootProps.RU?.[0] ?? '').trim().toLowerCase();
+  const ruleset = /^(japanese|jp|日本)/.test(rulesText) ? 'japanese' as const
+    : /^(chinese|cn|中国)/.test(rulesText) ? 'chinese' as const : undefined;
   function point(text: string): Point {
     if (!/^[a-s]{2}$/.test(text)) return fail(`invalid point ${text}`);
     const p = { x: text.charCodeAt(0) - 97, y: text.charCodeAt(1) - 97 };
@@ -214,7 +241,8 @@ export function parseSgf(sgf: string): ParsedSgf {
     const id = `sgf${index}`;
     const node: BoardNode = { id, parentId, children: [], markers: [] };
     if (index > 0 && ['FF', 'GM', 'CA', 'SZ', 'HA', 'KM', 'PB', 'PW', 'RE'].some(p => props[p])) {
-      fail('root/game metadata is supported only at the root');
+      if (!lenient) fail('root/game metadata is supported only at the root');
+      warnings.push(`node ${index}: game metadata outside the root ignored`);
     }
     if (props.B && props.W) fail('B and W cannot share a node');
     for (const color of ['B', 'W'] as const) {
@@ -225,15 +253,23 @@ export function parseSgf(sgf: string): ParsedSgf {
       }
     }
     if (['AB', 'AW', 'AE'].some(p => props[p])) {
-      node.setup = {};
-      const occupied = new Set<string>();
-      for (const prop of ['AB', 'AW', 'AE'] as const) if (props[prop]) {
-        node.setup[prop] = points(props[prop]);
-        for (const p of node.setup[prop]!) {
+      // The last statement about a point wins, in the order the file lists them (lenient only).
+      const occupied = new Map<string, { prop: 'AB' | 'AW' | 'AE'; point: Point }>();
+      for (const prop of Object.keys(props)) {
+        if (prop !== 'AB' && prop !== 'AW' && prop !== 'AE') continue;
+        for (const p of points(props[prop])) {
           const key = `${p.x},${p.y}`;
-          if (occupied.has(key)) fail('duplicate setup point');
-          occupied.add(key);
+          if (occupied.has(key)) {
+            if (!lenient) fail('duplicate setup point');
+            warnings.push(`node ${index}: point ${pointText(p)} is set twice, last value kept`);
+          }
+          occupied.set(key, { prop, point: p });
         }
+      }
+      node.setup = {};
+      for (const prop of ['AB', 'AW', 'AE'] as const) {
+        const list = [...occupied.values()].filter(entry => entry.prop === prop).map(entry => entry.point);
+        if (list.length) node.setup[prop] = list;
       }
     }
     if (props.PL) {
@@ -241,7 +277,12 @@ export function parseSgf(sgf: string): ParsedSgf {
       if (player !== 'B' && player !== 'W') fail('invalid PL');
       node.toPlay = player as 'B' | 'W';
     }
-    if (node.move && (node.setup || props.PL)) fail('move and setup properties cannot share a node');
+    if (node.move && (node.setup || props.PL)) {
+      if (!lenient) fail('move and setup properties cannot share a node');
+      warnings.push(`node ${index}: setup next to a move ignored`);
+      delete node.setup;
+      delete node.toPlay;
+    }
     if (index === 0 && !node.move && !node.toPlay) node.toPlay = handicap >= 2 ? 'W' : 'B';
     for (const type of ['TR', 'SQ', 'CR'] as const) {
       if (props[type]) node.markers.push(...points(props[type]).map(p => ({ ...p, type })));
@@ -250,8 +291,10 @@ export function parseSgf(sgf: string): ParsedSgf {
       if (text[2] !== ':' || text.length < 4) fail('invalid LB label');
       node.markers.push({ ...point(text.slice(0, 2)), type: 'LB', label: simpleText(text.slice(3)) });
     }
-    if (new Set(node.markers.map(marker => `${marker.x},${marker.y}`)).size !== node.markers.length) {
-      fail('duplicate marker point');
+    const marked = new Set(node.markers.map(marker => `${marker.x},${marker.y}`));
+    if (marked.size !== node.markers.length) {
+      if (!lenient) fail('duplicate marker point');
+      node.markers = node.markers.filter(marker => marked.delete(`${marker.x},${marker.y}`));
     }
     if (props.C) node.comment = single(props, 'C');
     const extras = Object.fromEntries(Object.entries(props).filter(([name]) => !MANAGED.has(name)));
@@ -263,5 +306,8 @@ export function parseSgf(sgf: string): ParsedSgf {
   const tree: GameTreeState = { boardSize, handicap, rootNodeId: 'sgf0', activeNodeId: 'sgf0', nodes };
   return { tree, metadata: { boardSize, handicap, komi: Number(komiText),
     blackName: simpleText(single(rootProps, 'PB')), whiteName: simpleText(single(rootProps, 'PW')),
-    result: simpleText(single(rootProps, 'RE')) } };
+    result: simpleText(single(rootProps, 'RE')) },
+    declared: { ...(komiDeclared ? { komi: Number(komiText) } : {}), ...(ruleset ? { ruleset } : {}),
+      ...(rootProps.PL && nodes.sgf0.toPlay ? { rootToPlay: nodes.sgf0.toPlay } : {}) },
+    warnings };
 }

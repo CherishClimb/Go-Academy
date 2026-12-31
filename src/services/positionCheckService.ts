@@ -13,6 +13,14 @@ export interface LivePositionBestMove {
   prior?: number;
   /** Number of MCTS search visits that verified this candidate move. */
   visits?: number;
+  /** False when the move was searched too little to be judged. */
+  verified?: boolean;
+  /** Rank in the engine's own ordering; null when it was only searched on request. */
+  order?: number | null;
+  /** True for moves asked for through `extraVerifyMoves`. */
+  requested?: boolean;
+  /** True when the line ended early because it used the artificial ko threat. */
+  pvTruncatedByKo?: boolean;
   pv: string[];
   /** Additional opponent defense continuations after this move (from expandTree). */
   extraPvs?: string[][];
@@ -36,6 +44,22 @@ export interface LivePositionCheckResult {
   /** True when a liberty-safe Tsumego Frame was placed outside the local box to make the outer wall alive. */
   tsumegoFrameApplied?: boolean;
   wallColor?: StoneColor | null;
+  /** Why no frame was placed although one was requested. */
+  frameSkippedReason?:
+    | 'game_record'
+    | 'board_too_small'
+    | 'empty_position'
+    | 'not_enough_space'
+    | 'two_color_perimeter'
+    | 'liberty_check_failed'
+    | null;
+  koThreatApplied?: boolean;
+  ruleset?: string;
+  /** Komi actually used; differs from the requested one only with `useDynamicKomi`. */
+  effectiveKomi?: number;
+  probeScoreLead?: number | null;
+  /** Requested moves that could not be searched. */
+  failedVerifyMoves?: string[];
 }
 
 function getCpuBaseUrl(): string {
@@ -81,6 +105,13 @@ export async function checkPositionWhatIf(params: {
   useTsumegoFrame?: boolean;
   /** Outer enclosing wall color for the Tsumego Frame ('auto' detects automatically). */
   wallColor?: 'auto' | 'B' | 'W';
+  /** Shift komi so that the framed board starts out balanced (default off). */
+  useDynamicKomi?: boolean;
+  /** Add an outside ko threat, owned by the opponent or by the side to move (default off). */
+  includeKoThreat?: boolean;
+  koThreatSide?: 'opp' | 'self';
+  /** GTP moves to evaluate as thoroughly as the best one, e.g. the book's own answer (max 4). */
+  extraVerifyMoves?: readonly string[];
   signal?: AbortSignal;
 }): Promise<LivePositionCheckResult> {
   const isGpu = params.mode === 'gpu';
@@ -157,7 +188,14 @@ export async function checkPositionWhatIf(params: {
           ? {
               useTsumegoFrame: true,
               wallColor: params.wallColor ?? 'auto',
+              ...(params.includeKoThreat
+                ? { includeKoThreat: true, koThreatSide: params.koThreatSide ?? 'opp' }
+                : {}),
             }
+          : {}),
+        ...(params.useDynamicKomi ? { useDynamicKomi: true } : {}),
+        ...(params.extraVerifyMoves?.length
+          ? { extraVerifyMoves: params.extraVerifyMoves.slice(0, 4) }
           : {}),
       }),
     });

@@ -238,6 +238,16 @@ export function normalizeDraftPuzzle(value: unknown, path = 'puzzle'): AuthorDra
     }
     puzzle.collectionIndex = draft.collectionIndex as number;
   }
+  if (
+    draft.licenseScope === 'public_domain_classical' ||
+    draft.licenseScope === 'external_non_original'
+  ) {
+    puzzle.licenseScope = draft.licenseScope;
+    puzzle.isOriginal = false;
+  }
+  if (draft.unlistedMoves === 'wrong' || draft.unlistedMoves === 'uncovered') {
+    puzzle.unlistedMoves = draft.unlistedMoves;
+  }
   if (draft.playerTags !== undefined && draft.playerTags !== null) {
     if (
       !Array.isArray(draft.playerTags) ||
@@ -303,14 +313,8 @@ export function normalizeDraftPuzzle(value: unknown, path = 'puzzle'): AuthorDra
     }
   }
   if (draft.moves !== undefined) {
-    const normalizedMoves = normalizeVariationTree(
-      draft.moves,
-      boardSize,
-      `${path}.moves`
-    );
-    if (normalizedMoves.length > 0) {
-      puzzle.moves = normalizedMoves;
-    }
+    // An empty list is kept: it says that the tree was cleared, not that it is unknown.
+    puzzle.moves = normalizeVariationTree(draft.moves, boardSize, `${path}.moves`);
   }
   if (draft.focusBox !== undefined && draft.focusBox !== null) {
     puzzle.focusBox = normalizeFocusBox(
@@ -349,10 +353,11 @@ function normalizeAnswers(value: unknown, boardSize: number, path: string): Puzz
   });
 }
 
-const MAX_VARIATION_DEPTH = 30;
-const MAX_VARIATION_NODES = 400;
+// Same depth limit as Fun with Tsumego, so any pack it accepts can be stored here too.
+const MAX_VARIATION_DEPTH = 128;
+const MAX_VARIATION_NODES = 5000;
 
-function normalizeVariationTree(
+export function normalizeVariationTree(
   value: unknown,
   boardSize: number,
   path: string
@@ -460,4 +465,34 @@ export function parsePuzzlePack(json: string): PuzzlePack {
   }
   if (!Array.isArray(pack.puzzles)) throw new Error('pack.puzzles: expected an array');
   return createDraftPack(pack.puzzles);
+}
+
+/**
+ * Reads an array of puzzles, or any object with a `puzzles` array, checking every entry.
+ * Damaged entries are reported instead of reaching the UI; the others stay usable.
+ */
+export function readPuzzleList(rawText: string): {
+  puzzles: AuthorDraftPuzzle[];
+  invalid: Array<{ index: number; reason: string }>;
+} {
+  const parsed: unknown = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+  const entries = Array.isArray(parsed)
+    ? (parsed as unknown[])
+    : record(parsed, 'file').puzzles;
+  if (!Array.isArray(entries)) throw new Error('file.puzzles: expected an array');
+  const puzzles: AuthorDraftPuzzle[] = [];
+  const invalid: Array<{ index: number; reason: string }> = [];
+  const ids = new Set<string>();
+  entries.forEach((entry: unknown, index) => {
+    try {
+      const puzzle = normalizeDraftPuzzle(entry, `puzzles[${index}]`);
+      if (ids.has(puzzle.id)) throw new Error(`puzzles[${index}].id: duplicate ID "${puzzle.id}"`);
+      ids.add(puzzle.id);
+      puzzles.push(puzzle);
+    } catch (err: unknown) {
+      invalid.push({ index: index + 1, reason: err instanceof Error ? err.message : 'invalid' });
+    }
+  });
+  if (puzzles.length === 0) throw new Error(invalid[0]?.reason ?? 'The file contains no puzzles.');
+  return { puzzles, invalid };
 }

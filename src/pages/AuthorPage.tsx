@@ -76,6 +76,7 @@ import {
   type OriginalGameEntry,
 } from '../services/originalGameService';
 import { savePuzzleToPool } from '../services/poolService';
+import { describePoolSaveError } from '../lib/poolPayload';
 import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum';
 import type {
   AiHighlight,
@@ -910,12 +911,13 @@ export function AuthorPage({
             delete next.level;
             delete next.levels;
           }
-          if (clearMoves) delete next.moves;
+          // An empty list also clears the tree stored in the pool; a missing one would not.
+          if (clearMoves) next.moves = [];
           if (clearFocusBox) delete next.focusBox;
           if (clearAnalysis) {
-            delete next.rightMoves;
-            delete next.wrongMoves;
-            delete next.moves;
+            next.rightMoves = [];
+            next.wrongMoves = [];
+            next.moves = [];
             delete next.focusBox;
             delete next.scoreLead;
             delete next.aiSummary;
@@ -1907,11 +1909,11 @@ export function AuthorPage({
           );
         })
         .catch((err: unknown) => {
-          setValidationError(
-            err instanceof Error
-              ? err.message
-              : 'Failed to save puzzle to Problem Pool.'
+          // Not in the pool after all: mark it again so that it can be retried.
+          setDirtyReadyIds((prev) =>
+            prev.includes(current.id) ? prev : [...prev, current.id]
           );
+          setValidationError(describePoolSaveError(err, locale));
         })
         .finally(() => setSyncingPool(false));
     } else {
@@ -2015,7 +2017,7 @@ export function AuthorPage({
     if (wrongMoves.length > 0) candidate.wrongMoves = wrongMoves;
     else delete candidate.wrongMoves;
     if (variationMoves.length > 0) candidate.moves = variationMoves;
-    else delete candidate.moves;
+    else if (candidate.moves) candidate.moves = [];
     if (focusBox) candidate.focusBox = focusBox;
     else delete candidate.focusBox;
 

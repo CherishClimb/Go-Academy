@@ -181,7 +181,7 @@ test('buildCollectionExport and parseCollectionExportJson round-trip non-origina
   assert.equal(exported.licenseScope, 'public_domain_classical');
   assert.equal(exported.collection.totalProblems, 2);
   assert.equal(exported.collection.solvedCount, 1);
-  assert.equal(exported.problems[0].id, 'guanzipu-001');
+  assert.equal(exported.problems[0].id, 'book-guanzipu-0001');
   assert.equal(exported.problems[0].status, 'solved');
   assert.equal(exported.problems[1].status, 'pending');
 
@@ -513,7 +513,7 @@ test('buildFunWithTsumegoExport emits canonical Fun with Tsumego JSON array with
   assert.equal(puzzles.length, 1);
 
   const p = puzzles[0];
-  assert.equal(p.id, 'gokyo-shumyo-001');
+  assert.equal(p.id, 'book-gokyo-shumyo-0001');
   assert.equal(p.difficulty, 'intermediate');
   assert.equal(p.aiRank, '6k');
   assert.equal(p.playerToMove, 'B');
@@ -544,7 +544,7 @@ test('buildFunWithTsumegoExport emits canonical Fun with Tsumego JSON array with
   // Also test rank mapping coverage
   assert.deepEqual(mapPuzzleLevelToTsumegoRank('beginner'), {
     difficulty: 'easy',
-    aiRank: '15k',
+    aiRank: '20k',
   });
   assert.deepEqual(mapPuzzleLevelToTsumegoRank('4d+'), {
     difficulty: 'hard',
@@ -553,33 +553,17 @@ test('buildFunWithTsumegoExport emits canonical Fun with Tsumego JSON array with
   assert.equal(typeof convertCollectionExportToFunWithTsumego, 'function');
 });
 
-test('extractCandidatesFromKataGo ranks by scoreLead when winrate is saturated (0.2% noise cannot beat +13pt move)', () => {
-  const stones = [
-    { x: 1, y: 1, color: 'W' as const },
-    { x: 1, y: 2, color: 'B' as const },
-    { x: 2, y: 2, color: 'B' as const },
-    { x: 3, y: 2, color: 'B' as const },
-    { x: 4, y: 2, color: 'B' as const },
-    { x: 4, y: 1, color: 'B' as const },
-  ];
+test('extractCandidatesFromKataGo keeps the order the service decided on', () => {
+  const stones = [{ x: 1, y: 1, color: 'W' as const }];
   const cands = extractCandidatesFromKataGo(19, stones, 'B', [
-    { gtp: 'C16', x: 2, y: 3, winrate: 0.2, scoreLead: -62.1, pv: ['C16', 'A18'] },
-    { gtp: 'A18', x: 0, y: 1, winrate: 0.0, scoreLead: -48.7, pv: ['A18', 'C18'] },
-    { gtp: 'A17', x: 0, y: 2, winrate: 0.0, scoreLead: -49.6, pv: ['A17', 'E19'] },
-    { gtp: 'B19', x: 1, y: 0, winrate: 0.0, scoreLead: -58.2, pv: ['B19', 'A17'] },
-    { gtp: 'C18', x: 2, y: 1, winrate: 0.0, scoreLead: -72.6, pv: ['C18', 'A17'] },
+    { gtp: 'C16', x: 2, y: 3, winrate: 60, scoreLead: 2.0, visits: 400, verified: true, pv: ['C16'] },
+    { gtp: 'A18', x: 0, y: 1, winrate: 58, scoreLead: 2.6, visits: 90, verified: true, pv: ['A18'] },
+    { gtp: 'A17', x: 0, y: 2, winrate: 20, scoreLead: -9, visits: 80, verified: true, pv: ['A17'] },
   ]);
-  assert.equal(cands[0].gtp, 'A18');
-  assert.equal(cands[0].outcome, 'right');
-  assert.equal(cands[1].gtp, 'A17');
-  assert.equal(cands[1].outcome, 'right');
-  // B19 (-9.5), C16 (-13.4), C18 (-23.9) MUST all be wrong!
-  assert.equal(cands[2].gtp, 'B19');
-  assert.equal(cands[2].outcome, 'wrong');
-  assert.equal(cands[3].gtp, 'C16');
-  assert.equal(cands[3].outcome, 'wrong');
-  assert.equal(cands[4].gtp, 'C18');
-  assert.equal(cands[4].outcome, 'wrong');
+  assert.deepEqual(cands.map((c) => c.gtp), ['C16', 'A18', 'A17']);
+  assert.deepEqual(cands.map((c) => c.outcome), ['right', 'right', 'wrong']);
+  assert.equal(cands[1].scoreDrop, 0);
+  assert.equal(cands[2].scoreDrop, 11);
 });
 
 test('parseUnansweredSgfItem extracts original Guanzipu branches even with wrapper comment nodes or child setup node', () => {
@@ -644,32 +628,6 @@ test('classifyPoolSection and normalizeDraftPuzzle preserve independent classica
   assert.equal(normalized.collectionTitle, '官子谱');
   assert.equal(normalized.collectionAuthor, '过百龄·清');
   assert.equal(normalized.collectionIndex, 1);
-});
-
-test('extractCandidatesFromKataGo ranks higher-score endgame moves (A7 +4.0, B3 +3.1) above lower-score high-WR move (A4 +2.6)', () => {
-  const stones = [
-    { x: 0, y: 13, color: 'W' as const },
-    { x: 1, y: 12, color: 'W' as const },
-    { x: 2, y: 12, color: 'W' as const },
-    { x: 1, y: 13, color: 'B' as const },
-  ];
-  const cands = extractCandidatesFromKataGo(19, stones, 'W', [
-    { gtp: 'A4', x: 0, y: 15, winrate: 96.6, scoreLead: 2.6, pv: ['A4'] },
-    { gtp: 'A7', x: 0, y: 12, winrate: 94.4, scoreLead: 4.0, pv: ['A7'] },
-    { gtp: 'B3', x: 1, y: 16, winrate: 92.5, scoreLead: 3.1, pv: ['B3'] },
-    { gtp: 'E1', x: 4, y: 18, winrate: 79.5, scoreLead: 2.7, pv: ['E1'] },
-    { gtp: 'B2', x: 1, y: 17, winrate: 22.2, scoreLead: -2.2, pv: ['B2'] },
-  ]);
-  assert.equal(cands[0].gtp, 'A7');
-  assert.equal(cands[0].outcome, 'right');
-  assert.equal(cands[1].gtp, 'B3');
-  assert.equal(cands[1].outcome, 'right');
-  assert.equal(cands[2].gtp, 'E1');
-  assert.equal(cands[2].outcome, 'wrong');
-  assert.equal(cands[3].gtp, 'A4');
-  assert.equal(cands[3].outcome, 'wrong');
-  assert.equal(cands[4].gtp, 'B2');
-  assert.equal(cands[4].outcome, 'wrong');
 });
 
 test('original branch outcome parser avoids false-positive 活/杀 tags and handles 正解 with 错误 explanation', () => {
@@ -792,26 +750,30 @@ test('parseSolvedJsonForPoolImport converts both Fun with Tsumego JSON array and
   assert.equal(gzLevels['下卷'], '4d+');
 });
 
-test('extractCandidatesFromKataGo blocks low-visit MCTS hallucinations (T11 +8.7 @ 3v) from beating verified moves (T17/S13/T10)', () => {
-  const stones = [
-    { x: 16, y: 2, color: 'W' as const },
-    { x: 17, y: 2, color: 'W' as const },
-    { x: 16, y: 3, color: 'B' as const },
-    { x: 17, y: 3, color: 'B' as const },
-  ];
-  const cands = extractCandidatesFromKataGo(19, stones, 'W', [
-    { gtp: 'T11', x: 18, y: 8, winrate: 87.3, scoreLead: 8.7, visits: 3, pv: ['T11'] },
-    { gtp: 'T17', x: 18, y: 2, winrate: 95.7, scoreLead: 2.8, visits: 320, pv: ['T17'] },
-    { gtp: 'S13', x: 17, y: 6, winrate: 96.4, scoreLead: 2.7, visits: 280, pv: ['S13'] },
-    { gtp: 'T10', x: 18, y: 9, winrate: 97.6, scoreLead: 2.2, visits: 380, pv: ['T10'] },
+test('extractCandidatesFromKataGo leaves barely searched moves unknown instead of calling them wrong or right', () => {
+  const stones = [{ x: 16, y: 2, color: 'W' as const }];
+  const move = (gtp: string, x: number, y: number, scoreLead: number, visits: number, verified?: boolean) => ({
+    gtp, x, y, winrate: 95, scoreLead, visits, ...(verified === undefined ? {} : { verified }), pv: [gtp],
+  });
+  // Even in first place: a 3-visit move is not an answer.
+  const byVisits = extractCandidatesFromKataGo(19, stones, 'W', [
+    move('T11', 18, 8, 8.7, 3),
+    move('T17', 18, 2, 2.8, 320),
+    move('S13', 17, 6, 2.7, 280),
   ]);
-  assert.equal(cands[0].gtp, 'T17');
-  assert.equal(cands[0].outcome, 'right');
-  assert.equal(cands[1].gtp, 'S13');
-  assert.equal(cands[1].outcome, 'right');
-  assert.equal(cands[2].gtp, 'T10');
-  assert.equal(cands[2].outcome, 'right');
-  // Unverified 3-visit hallucination T11 MUST be pushed behind all verified moves and marked wrong!
-  assert.equal(cands[3].gtp, 'T11');
-  assert.equal(cands[3].outcome, 'wrong');
+  assert.deepEqual(byVisits.map((c) => c.outcome), ['unknown', 'right', 'right']);
+  assert.equal(byVisits[0].annotation, undefined);
+  // The service's own flag decides when it is there.
+  const byFlag = extractCandidatesFromKataGo(19, stones, 'W', [
+    move('T17', 18, 2, 2.8, 5, false),
+    move('S13', 17, 6, -9, 4, false),
+  ]);
+  assert.deepEqual(byFlag.map((c) => c.outcome), ['unknown', 'unknown']);
+  // And nothing unverified reaches the pool as an answer.
+  const draft = buildDraftFromSolvedCandidates({
+    item: parseUnansweredSgfItem('x.sgf', '(;SZ[19]PL[W]AW[qc])'),
+    candidates: byFlag, levels: ['1d-3d'], stage: '中盘', topics: ['死活'],
+  });
+  assert.deepEqual([draft.rightMoves, draft.wrongMoves, draft.status], [[], [], 'draft']);
+  assert.deepEqual(draft.moves?.map((m) => m.outcome), ['unknown', 'unknown']);
 });

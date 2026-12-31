@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type MouseEvent } from 'react';
 import {
   AuthorGoBoard,
   computeCropBounds,
   type BoardBranchMarker,
   type BoardMoveNumber,
 } from './AuthorGoBoard';
+import type { GoRuleset } from '../lib/goScoring';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
@@ -28,6 +29,7 @@ import {
   extractVolumeKey,
   parseCollectionExportJson,
   parseSgfCollectionText,
+  restoreAnswers,
   slugifyCollectionId,
   suggestLevelsForVolumes,
   type AutoSolvedCandidate,
@@ -35,7 +37,25 @@ import {
   type EstimatedDifficultyResult,
   type OriginalSgfBranch,
   type ParsedSgfSolveItem,
+  type UnlistedMoves,
 } from '../lib/sgfAutoSolve';
+import { resolveProblemId, type AssignedProblemId } from '../lib/problemIdentity';
+import {
+  candidatesFromTree,
+  hasRightAnswer,
+  mergeTeacherLines,
+  mergeVariation,
+  promoteFirstMove,
+  removeFirstMove,
+  setFirstMoveOutcome,
+  treeFromCandidates,
+} from '../lib/solvedTree';
+import {
+  createCheckpointStore,
+  indexedDbBackend,
+  localStorageBackend,
+} from '../lib/checkpointStore';
+import { describePoolSaveError } from '../lib/poolPayload';
 import { playStoneClick } from '../lib/stoneSound';
 import { saveBatchToPool } from '../services/poolService';
 import {
@@ -49,6 +69,7 @@ import type {
   PuzzleLevel,
   PuzzleStage,
   PuzzleTopic,
+  VariationMoveNode,
 } from '../types/puzzle';
 
 type SolveStatus = 'pending' | 'solving' | 'solved' | 'error';
@@ -67,7 +88,112 @@ interface AutoSolveQueueItem {
   status: SolveStatus;
   errorMsg: string | null;
   kataResult: LivePositionCheckResult | null;
+  /** The answers. Every edit changes this tree; `candidates` is only the list made from it. */
+  moves: VariationMoveNode[];
   candidates: AutoSolvedCandidate[];
+  unlistedMoves?: UnlistedMoves;
+  /** 1-based place in the complete book. Never changes when other problems are removed. */
+  collectionIndex: number;
+  /** ID the problem was imported with. */
+  assignedId?: AssignedProblemId;
+}
+
+/** Replaces an item's answers and refreshes everything derived from them. */
+function withAnswers(item: AutoSolveQueueItem, moves: VariationMoveNode[]): AutoSolveQueueItem {
+  return {
+    ...item,
+    moves,
+    candidates: candidatesFromTree(item.parsed.boardSize, moves, item.candidates),
+    status: moves.length > 0 ? 'solved' : 'pending',
+    errorMsg: null,
+  };
+}
+
+const lastCollectionIndex = (items: readonly AutoSolveQueueItem[]) =>
+  items.reduce((max, it) => Math.max(max, it.collectionIndex), 0);
+
+/** First moves the book itself gives as answers (GTP), at most 4. */
+function bookAnswerMoves(parsed: ParsedSgfSolveItem): string[] {
+  const answers = (parsed.originalBranches ?? []).filter((b) => b.hintOutcome === 'right');
+  return [...new Set(answers.map((b) => b.firstGtp))].slice(0, 4);
+}
+
+function importRemarks(
+  locale: string,
+  invalid: readonly { index: number; reason: string }[],
+  suspectedTitle: string | undefined,
+  statedTitle: string
+): string {
+  const parts: string[] = [];
+  if (invalid.length > 0) {
+    const first = `#${invalid[0].index}: ${invalid[0].reason}`;
+    parts.push(
+      locale === 'zh'
+        ? `⚠️ 有 ${invalid.length} 题损坏或编号重复，未载入（${first}）。`
+        : locale === 'de'
+          ? `⚠️ ${invalid.length} Aufgabe(n) beschädigt oder doppelt, nicht geladen (${first}).`
+          : `⚠️ ${invalid.length} damaged or duplicate problem(s) were not loaded (${first}).`
+    );
+  }
+  if (suspectedTitle) {
+    parts.push(
+      locale === 'zh'
+        ? `⚠️ 文件写的书名是「${statedTitle}」，但题目标题都是「${suspectedTitle}」。导出或收录前请核对书名和题集编号。`
+        : locale === 'de'
+          ? `⚠️ Als Buch ist „${statedTitle}“ angegeben, die Titel nennen aber „${suspectedTitle}“. Bitte Name und Sammlungs-ID prüfen.`
+          : `⚠️ The file says the book is "${statedTitle}", but the titles say "${suspectedTitle}". Check the name and collection ID before exporting or importing.`
+    );
+  }
+  return parts.length > 0 ? ` ${parts.join(' ')}` : '';
+}
+
+/** How the shown answers were computed: wall, komi and search effort. */
+function solveConditions(res: LivePositionCheckResult, locale: string): string {
+  const say = (zh: string, en: string, de: string) =>
+    locale === 'zh' ? zh : locale === 'de' ? de : en;
+  const skipped = {
+    game_record: say('有手顺', 'position has a move record', 'Zugfolge vorhanden'),
+    board_too_small: say('棋盘太小', 'board too small', 'Brett zu klein'),
+    empty_position: say('空棋盘', 'empty position', 'leere Stellung'),
+    not_enough_space: say('外围空间不够', 'too little room outside', 'zu wenig Platz außen'),
+    two_color_perimeter: say('外围双方都有子', 'both colours on the outside', 'beide Farben außen'),
+    liberty_check_failed: say('会改变原局面的气', 'it would change liberties', 'Freiheiten würden sich ändern'),
+  };
+  const parts: string[] = [];
+  if (res.tsumegoFrameApplied) {
+    parts.push(
+      res.wallColor === 'W'
+        ? say('🧱 白墙', '🧱 white wall', '🧱 weiße Mauer')
+        : say('🧱 黑墙', '🧱 black wall', '🧱 schwarze Mauer')
+    );
+  } else if (res.frameSkippedReason) {
+    parts.push(`${say('未封墙', 'no wall', 'keine Mauer')}: ${skipped[res.frameSkippedReason]}`);
+  }
+  if (res.effectiveKomi !== undefined) {
+    parts.push(`${say('贴目', 'komi', 'Komi')} ${res.effectiveKomi}`);
+  }
+  if (res.koThreatApplied) parts.push(say('含远程劫材', 'with ko threat', 'mit Ko-Drohung'));
+  parts.push(
+    `${res.engine.toUpperCase()} ${res.visits}v`,
+    `${(res.elapsedMs / 1000).toFixed(1)}s`
+  );
+  return parts.join(' · ');
+}
+
+/** Brings items saved by an earlier version up to date. */
+function upgradeSavedItem(item: AutoSolveQueueItem, position: number): AutoSolveQueueItem {
+  const answers = restoreAnswers(item.parsed.boardSize, item.moves, item.candidates);
+  return {
+    ...item,
+    ...answers,
+    collectionIndex: item.collectionIndex ?? position + 1,
+    status:
+      item.status === 'solving' || item.status === 'solved'
+        ? answers.moves.length > 0
+          ? 'solved'
+          : 'pending'
+        : item.status,
+  };
 }
 
 const CHECKPOINT_STORAGE_KEY = 'fwga_autosolve_checkpoint_v1';
@@ -76,111 +202,37 @@ const IDB_NAME = 'fwga_autosolve_db_v1';
 const IDB_STORE = 'checkpoints';
 const IDB_KEY = 'latest';
 
-function openCheckpointDb(): Promise<IDBDatabase | null> {
-  if (typeof window === 'undefined' || !('indexedDB' in window)) {
-    return Promise.resolve(null);
-  }
-  return new Promise((resolve) => {
-    try {
-      const req = window.indexedDB.open(IDB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(IDB_STORE)) {
-          db.createObjectStore(IDB_STORE);
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
+interface CheckpointPayload {
+  collectionTitle?: string;
+  collectionId?: string;
+  collectionAuthor?: string;
+  collectionDesc?: string;
+  licenseScope?: CollectionLicenseScope;
+  items?: AutoSolveQueueItem[];
 }
 
-async function loadCheckpointPayload(): Promise<unknown | null> {
-  const db = await openCheckpointDb();
-  if (db) {
-    try {
-      const fromIdb = await new Promise<unknown>((resolve) => {
-        const tx = db.transaction(IDB_STORE, 'readonly');
-        const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
-        req.onsuccess = () => resolve(req.result ?? null);
-        req.onerror = () => resolve(null);
-      });
-      db.close();
-      if (fromIdb) return fromIdb;
-    } catch {
-      db.close();
-    }
-  }
-  try {
-    const raw = window.localStorage.getItem(CHECKPOINT_STORAGE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
+const checkpointStore = createCheckpointStore<CheckpointPayload>(
+  indexedDbBackend(IDB_NAME, IDB_STORE, IDB_KEY),
+  localStorageBackend(CHECKPOINT_STORAGE_KEY)
+);
 
-async function saveCheckpointPayload(payload: unknown): Promise<boolean> {
-  const db = await openCheckpointDb();
-  if (db) {
-    try {
-      const ok = await new Promise<boolean>((resolve) => {
-        const tx = db.transaction(IDB_STORE, 'readwrite');
-        tx.objectStore(IDB_STORE).put(payload, IDB_KEY);
-        tx.oncomplete = () => resolve(true);
-        tx.onerror = () => resolve(false);
-        tx.onabort = () => resolve(false);
-      });
-      db.close();
-      if (ok) {
-        try {
-          window.localStorage.removeItem(CHECKPOINT_STORAGE_KEY);
-        } catch {
-          // ignore cleanup failure
-        }
-        return true;
-      }
-    } catch {
-      db.close();
-    }
-  }
-  try {
-    window.localStorage.setItem(CHECKPOINT_STORAGE_KEY, JSON.stringify(payload));
-    return true;
-  } catch {
-    return false;
-  }
-}
+/** Saves at the latest after this many newly solved problems during a batch run. */
+const SAVE_EVERY_SOLVED = 5;
 
-async function clearCheckpointPayload(): Promise<void> {
-  try {
-    window.localStorage.removeItem(CHECKPOINT_STORAGE_KEY);
-  } catch {
-    // ignore
-  }
-  const db = await openCheckpointDb();
-  if (db) {
-    try {
-      await new Promise<void>((resolve) => {
-        const tx = db.transaction(IDB_STORE, 'readwrite');
-        tx.objectStore(IDB_STORE).delete(IDB_KEY);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      });
-    } catch {
-      // ignore
-    } finally {
-      db.close();
-    }
-  }
-}
+const QUEUE_PAGE_SIZE = 50;
+
+type ReplaceChoice = 'replace' | 'append' | 'cancel';
 
 interface SavedSolvePrefs {
   engineMode?: 'cpu' | 'gpu';
   gpuVisits?: 220 | 450 | 1000 | 3000;
   lockLocal?: boolean;
   localPadding?: 1 | 2 | 3;
+  /** 2 since the default margin is 3; a saved margin of 1 from before was just the old default. */
+  version?: number;
+  ruleset?: GoRuleset;
+  useDynamicKomi?: boolean;
+  koThreat?: 'off' | 'opp' | 'self';
   useTsumegoFrame?: boolean;
   wallColor?: 'auto' | 'B' | 'W';
   expandTree?: boolean;
@@ -192,31 +244,14 @@ function readSavedSolvePrefs(): SavedSolvePrefs {
     const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as SavedSolvePrefs) : {};
+    if (!parsed || typeof parsed !== 'object') return {};
+    const prefs = parsed as SavedSolvePrefs;
+    return prefs.version === undefined && prefs.localPadding === 1
+      ? { ...prefs, localPadding: 3 }
+      : prefs;
   } catch {
     return {};
   }
-}
-
-function recalculateCandidateDrops(
-  cands: readonly AutoSolvedCandidate[]
-): AutoSolvedCandidate[] {
-  if (cands.length === 0) return [];
-  const ref = cands.find((c) => c.outcome === 'right') ?? cands[0];
-  return cands.map((c, idx) => {
-    if (c === ref) {
-      return { ...c, winrateDrop: 0, scoreDrop: 0 };
-    }
-    const winrateDrop = Math.max(0, Number((ref.winrate - c.winrate).toFixed(1)));
-    const scoreDrop = Math.max(0, Number((ref.scoreLead - c.scoreLead).toFixed(1)));
-    return {
-      ...c,
-      winrateDrop,
-      scoreDrop,
-      annotation:
-        c.outcome === 'right' ? (idx === 0 ? 'best' : 'good') : 'bad',
-    };
-  });
 }
 
 async function readSgfFileWithEncoding(file: File): Promise<string> {
@@ -287,7 +322,17 @@ export function SgfAutoSolveView() {
     initialPrefs.localPadding === 2 ||
     initialPrefs.localPadding === 3
       ? initialPrefs.localPadding
-      : 1
+      : 3
+  );
+  // Used for problems whose SGF names no ruleset.
+  const [ruleset, setRuleset] = useState<GoRuleset>(() =>
+    initialPrefs.ruleset === 'japanese' ? 'japanese' : 'chinese'
+  );
+  const [useDynamicKomi, setUseDynamicKomi] = useState(initialPrefs.useDynamicKomi === true);
+  const [koThreat, setKoThreat] = useState<'off' | 'opp' | 'self'>(() =>
+    initialPrefs.koThreat === 'opp' || initialPrefs.koThreat === 'self'
+      ? initialPrefs.koThreat
+      : 'off'
   );
   // Liberty-safe Tsumego Frame: makes the outer enclosing wall 100% alive so KataGo won't attack outer cuts!
   const [useTsumegoFrame, setUseTsumegoFrame] = useState(() =>
@@ -324,8 +369,14 @@ export function SgfAutoSolveView() {
   const [pickingBox, setPickingBox] = useState(false);
   const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
-  const [autoSavedAt, setAutoSavedAt] = useState<number | null>(null);
-  const [checkpointSaveFailed, setCheckpointSaveFailed] = useState(false);
+  const [saveState, setSaveState] = useState<'none' | 'pending' | 'saved' | 'failed'>('none');
+  // Until the last checkpoint is back, nothing may be loaded on top of it.
+  const [restoring, setRestoring] = useState(true);
+  const [replacePrompt, setReplacePrompt] = useState<{
+    incoming: number;
+    canAppend: boolean;
+    answer: (choice: ReplaceChoice) => void;
+  } | null>(null);
 
   // Clean collapsible drawers & unified dropdown menus
   const [openMenu, setOpenMenu] = useState<'none' | 'import' | 'export'>('none');
@@ -356,6 +407,7 @@ export function SgfAutoSolveView() {
   const [items, setItems] = useState<AutoSolveQueueItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [queueSearch, setQueueSearch] = useState('');
+  const [queuePage, setQueuePage] = useState(1);
   const [queueStatusFilter, setQueueStatusFilter] = useState<
     'all' | 'pending' | 'solved' | 'diff'
   >('all');
@@ -381,6 +433,10 @@ export function SgfAutoSolveView() {
   useEffect(() => {
     try {
       const prefs: SavedSolvePrefs = {
+        version: 2,
+        ruleset,
+        useDynamicKomi,
+        koThreat,
         engineMode,
         gpuVisits,
         lockLocal,
@@ -403,6 +459,9 @@ export function SgfAutoSolveView() {
     wallColor,
     expandTree,
     wrongRefutationCount,
+    ruleset,
+    useDynamicKomi,
+    koThreat,
   ]);
 
   // Auto-restore checkpoint from IndexedDB (supports 3,000+ problems cleanly; migrates legacy localStorage)
@@ -411,28 +470,21 @@ export function SgfAutoSolveView() {
     let cancelled = false;
     void (async () => {
       try {
-        const saved = (await loadCheckpointPayload()) as {
-          collectionTitle?: string;
-          collectionId?: string;
-          collectionAuthor?: string;
-          collectionDesc?: string;
-          licenseScope?: CollectionLicenseScope;
-          items?: AutoSolveQueueItem[];
-        } | null;
+        const saved = await checkpointStore.load();
         if (cancelled) return;
         checkpointRestoredRef.current = true;
+        setRestoring(false);
         if (!saved || !Array.isArray(saved.items) || saved.items.length === 0) {
           return;
         }
-        const restored = saved.items.map((it) => ({
-          ...it,
-          status:
-            it.status === 'solving'
-              ? it.candidates.length > 0
-                ? ('solved' as const)
-                : ('pending' as const)
-              : it.status,
-        }));
+        // Rows are addressed by ID: earlier versions could store the same one twice.
+        const rowIds = new Set<string>();
+        const restored = saved.items.map(upgradeSavedItem).map((it) => {
+          let id = it.parsed.id;
+          for (let n = 2; rowIds.has(id); n += 1) id = `${it.parsed.id}~${n}`;
+          rowIds.add(id);
+          return id === it.parsed.id ? it : { ...it, parsed: { ...it.parsed, id } };
+        });
         setCollectionTitle(saved.collectionTitle ?? '');
         setCollectionId(saved.collectionId ?? '');
         setCollectionAuthor(saved.collectionAuthor ?? '');
@@ -453,6 +505,7 @@ export function SgfAutoSolveView() {
         );
       } catch {
         checkpointRestoredRef.current = true;
+        if (!cancelled) setRestoring(false);
       }
     })();
     return () => {
@@ -460,46 +513,44 @@ export function SgfAutoSolveView() {
     };
   }, [locale]);
 
-  // Debounced async IndexedDB checkpoint save (handles 1,500+ problems without blocking UI or hitting 5MB localStorage wall)
+  // The work still to be saved. Kept in a ref so that leaving the page can save it at once.
+  const pendingSaveRef = useRef<CheckpointPayload | null>(null);
+  const solvedSinceSaveRef = useRef(0);
+
+  const savePending = useCallback(async () => {
+    const payload = pendingSaveRef.current;
+    if (!payload) return;
+    pendingSaveRef.current = null;
+    solvedSinceSaveRef.current = 0;
+    const savedAt = await checkpointStore.save(payload);
+    // Newer changes may have arrived meanwhile; then the state is still "pending".
+    if (!pendingSaveRef.current) setSaveState(savedAt === null ? 'failed' : 'saved');
+  }, []);
+
   useEffect(() => {
-    if (!checkpointRestoredRef.current) return;
-    if (items.length === 0) return;
-    let cancelled = false;
-    const delayMs = batchRunning ? 1500 : 400;
-    const timer = window.setTimeout(() => {
-      const leanItems = items.map((it) => ({
+    if (!checkpointRestoredRef.current || items.length === 0) return;
+    pendingSaveRef.current = {
+      collectionTitle,
+      collectionId,
+      collectionAuthor,
+      collectionDesc,
+      licenseScope,
+      items: items.map((it) => ({
         ...it,
         parsed: { ...it.parsed, rawSgf: '' },
         kataResult: it.kataResult
-          ? {
-              ...it.kataResult,
-              bestMoves: [],
-              ownershipMap: null,
-            }
+          ? { ...it.kataResult, bestMoves: [], ownershipMap: null }
           : null,
-      }));
-      void saveCheckpointPayload({
-        collectionTitle,
-        collectionId,
-        collectionAuthor,
-        collectionDesc,
-        licenseScope,
-        items: leanItems,
-      }).then((ok) => {
-        if (cancelled) return;
-        if (ok) {
-          setAutoSavedAt(Date.now());
-          setCheckpointSaveFailed(false);
-        } else {
-          setAutoSavedAt(null);
-          setCheckpointSaveFailed(true);
-        }
-      });
-    }, delayMs);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
+      })),
     };
+    setSaveState('pending');
+    const delayMs = !batchRunning
+      ? 400
+      : solvedSinceSaveRef.current >= SAVE_EVERY_SOLVED
+        ? 0
+        : 1500;
+    const timer = window.setTimeout(() => void savePending(), delayMs);
+    return () => window.clearTimeout(timer);
   }, [
     items,
     batchRunning,
@@ -508,7 +559,25 @@ export function SgfAutoSolveView() {
     collectionAuthor,
     collectionDesc,
     licenseScope,
+    savePending,
   ]);
+
+  // Leaving the tab, the page or this view must not lose the last changes.
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') void savePending();
+    };
+    const onLeave = () => void savePending();
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onLeave);
+    window.addEventListener('beforeunload', onLeave);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onLeave);
+      window.removeEventListener('beforeunload', onLeave);
+      void savePending();
+    };
+  }, [savePending]);
 
   const activeItem = useMemo(
     () => items.find((it) => it.parsed.id === selectedId) ?? items[0] ?? null,
@@ -748,15 +817,15 @@ export function SgfAutoSolveView() {
   function createQueueItem(
     parsed: ParsedSgfSolveItem,
     bookTitle: string,
-    seqIndex: number
+    collectionIndex: number
   ): AutoSolveQueueItem {
     const turnText = parsed.toPlay === 'B' ? L.blackToPlay : L.whiteToPlay;
     const cleanTitle =
       parsed.title && parsed.title !== 'Untitled SGF'
         ? parsed.title
         : bookTitle
-          ? `${bookTitle} #${seqIndex}`
-          : `#${seqIndex}`;
+          ? `${bookTitle} #${collectionIndex}`
+          : `#${collectionIndex}`;
     return {
       parsed,
       title: cleanTitle,
@@ -774,8 +843,23 @@ export function SgfAutoSolveView() {
       status: 'pending',
       errorMsg: null,
       kataResult: null,
+      moves: [],
       candidates: [],
+      collectionIndex,
     };
+  }
+
+  function askReplace(incoming: number, canAppend: boolean): Promise<ReplaceChoice> {
+    return new Promise((resolve) =>
+      setReplacePrompt({
+        incoming,
+        canAppend,
+        answer: (choice) => {
+          setReplacePrompt(null);
+          resolve(choice);
+        },
+      })
+    );
   }
 
   async function ingestSgfFileList(files: File[]) {
@@ -800,17 +884,48 @@ export function SgfAutoSolveView() {
       return;
     }
 
-    // If workspace already has items, ask whether to replace (start new book) or append!
-    let replaceExisting = false;
-    if (items.length > 0) {
-      replaceExisting = window.confirm(
-        locale === 'zh'
-          ? `当前工作台已有 ${items.length} 题（${collectionTitle.trim() || '未命名题集'}）。\n\n点「确定」：清空旧题并开一本新书（自动更新书名与编号）\n点「取消」：追加到当前题集末尾`
-          : `Workspace already has ${items.length} problem(s).\n\nOK: Replace with a new book (auto-update title/ID)\nCancel: Append to current collection`
-      );
+    // Read everything first: only then is anything that is already loaded touched.
+    const parsedFiles: Array<{
+      relName: string;
+      result: ReturnType<typeof parseSgfCollectionText> | null;
+    }> = [];
+    const errors: string[] = [];
+    for (const file of sgfFiles) {
+      const relName =
+        (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      try {
+        const result = parseSgfCollectionText(relName, await readSgfFileWithEncoding(file));
+        for (const failed of result.failedChildren) {
+          errors.push(`${file.name} #${failed.index}: ${failed.reason}`);
+        }
+        parsedFiles.push({ relName, result });
+      } catch (err: unknown) {
+        errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Invalid SGF'}`);
+        parsedFiles.push({ relName, result: null });
+      }
+    }
+    const errorNote =
+      errors.length === 0
+        ? ''
+        : `${
+            locale === 'zh'
+              ? `${errors.length} 题无法读取：`
+              : locale === 'de'
+                ? `${errors.length} Aufgabe(n) nicht lesbar: `
+                : `${errors.length} problem(s) could not be read: `
+          }${errors.slice(0, 3).join(' | ')}${errors.length > 3 ? ' …' : ''}`;
+    const readableCount = parsedFiles.reduce((n, f) => n + (f.result?.items.length ?? 0), 0);
+    if (readableCount === 0) {
+      setFeedback(errorNote);
+      return;
     }
 
-    const startingFresh = items.length === 0 || replaceExisting;
+    let choice: ReplaceChoice = 'replace';
+    if (items.length > 0) {
+      choice = await askReplace(readableCount, true);
+      if (choice === 'cancel') return;
+    }
+    const startingFresh = choice === 'replace';
     let effectiveTitle = startingFresh ? '' : collectionTitle.trim();
     if (startingFresh) {
       setCollectionTitle('');
@@ -822,50 +937,39 @@ export function SgfAutoSolveView() {
     }
 
     // Auto-fill collection title from folder name when starting a fresh book
-    if (!effectiveTitle) {
-      const rel = (
-        sgfFiles[0] as File & { webkitRelativePath?: string }
-      ).webkitRelativePath;
-      if (rel && rel.includes('/')) {
-        effectiveTitle = rel.split('/')[0].trim();
-        setCollectionTitle(effectiveTitle);
-        setCollectionId(slugifyCollectionId(effectiveTitle));
-      }
+    if (!effectiveTitle && parsedFiles[0].relName.includes('/')) {
+      effectiveTitle = parsedFiles[0].relName.split('/')[0].trim();
+      setCollectionTitle(effectiveTitle);
+      setCollectionId(slugifyCollectionId(effectiveTitle));
     }
 
     const added: AutoSolveQueueItem[] = [];
-    const errors: string[] = [];
     const baseCount = startingFresh ? 0 : items.length;
+    // Unreadable problems keep their number too, so repairing one later shifts nothing.
+    let nextIndex = startingFresh ? 0 : lastCollectionIndex(items);
 
-    for (let i = 0; i < sgfFiles.length; i += 1) {
-      const file = sgfFiles[i];
-      const relName =
-        (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
-        file.name;
-      try {
-        const text = await readSgfFileWithEncoding(file);
-        const collectionResult = parseSgfCollectionText(relName, text);
-        if (!effectiveTitle && collectionResult.collectionTitle) {
-          effectiveTitle = collectionResult.collectionTitle;
-          setCollectionTitle(effectiveTitle);
-          setCollectionId(slugifyCollectionId(effectiveTitle));
-        }
-        if (
-          (startingFresh || !collectionDesc.trim()) &&
-          collectionResult.collectionDescription
-        ) {
-          setCollectionDesc(collectionResult.collectionDescription);
-        }
-        for (const parsed of collectionResult.items) {
-          added.push(
-            createQueueItem(parsed, effectiveTitle, baseCount + added.length + 1)
-          );
-        }
-      } catch (err: unknown) {
-        errors.push(
-          `${file.name}: ${err instanceof Error ? err.message : 'Invalid SGF'}`
-        );
+    for (const { result: collectionResult } of parsedFiles) {
+      if (!collectionResult) {
+        nextIndex += 1;
+        continue;
       }
+      if (!effectiveTitle && collectionResult.collectionTitle) {
+        effectiveTitle = collectionResult.collectionTitle;
+        setCollectionTitle(effectiveTitle);
+        setCollectionId(slugifyCollectionId(effectiveTitle));
+      }
+      if (
+        (startingFresh || !collectionDesc.trim()) &&
+        collectionResult.collectionDescription
+      ) {
+        setCollectionDesc(collectionResult.collectionDescription);
+      }
+      collectionResult.items.forEach((parsed, i) => {
+        added.push(
+          createQueueItem(parsed, effectiveTitle, nextIndex + collectionResult.ordinals[i])
+        );
+      });
+      nextIndex += collectionResult.problemCount;
     }
 
     // Fallback: infer book title from first problem's classical title (e.g. "官子谱上卷第1题" -> "官子谱")
@@ -909,10 +1013,8 @@ export function SgfAutoSolveView() {
       );
     }
 
-    if (errors.length > 0) {
-      setFeedback(
-        `${added.length > 0 ? `+${added.length} SGF · ` : ''}${errors.slice(0, 3).join(' | ')}`
-      );
+    if (errorNote) {
+      setFeedback(`${added.length > 0 ? `+${added.length} SGF · ` : ''}${errorNote}`);
     } else if (added.length > 0) {
       setFeedback(
         locale === 'zh'
@@ -934,7 +1036,10 @@ export function SgfAutoSolveView() {
     if (!file) return;
     try {
       const text = await file.text();
-      const { meta, problems } = parseCollectionExportJson(text);
+      const { meta, problems, invalid, suspectedTitle } = parseCollectionExportJson(text);
+      if (items.length > 0 && (await askReplace(problems.length, false)) !== 'replace') return;
+      setVolumeLevelMap({});
+      setCheckedIds(new Set());
       setCollectionTitle(meta.title);
       setCollectionId(meta.id);
       setCollectionAuthor(meta.author);
@@ -957,6 +1062,8 @@ export function SgfAutoSolveView() {
             ...(p.originalBranches?.length
               ? { originalBranches: p.originalBranches }
               : {}),
+            ...(p.ruleset ? { ruleset: p.ruleset } : {}),
+            ...(p.komi !== undefined ? { komi: p.komi } : {}),
             rawSgf: '',
           },
           title: p.title,
@@ -965,7 +1072,7 @@ export function SgfAutoSolveView() {
           stage: p.stage,
           topics: p.topics,
           customFocusBox: p.focusBox ?? null,
-          status: p.status === 'solved' && cands.length > 0 ? 'solved' : 'pending',
+          status: p.moves.length > 0 ? 'solved' : 'pending',
           errorMsg: null,
           kataResult: p.engine
             ? {
@@ -977,9 +1084,16 @@ export function SgfAutoSolveView() {
                 visits: p.engine.visits,
                 elapsedMs: p.engine.elapsedMs,
                 engine: p.engine.mode,
+                ...(p.engine.effectiveKomi !== undefined
+                  ? { effectiveKomi: p.engine.effectiveKomi }
+                  : {}),
               }
             : null,
+          moves: p.moves,
           candidates: cands,
+          ...(p.unlistedMoves ? { unlistedMoves: p.unlistedMoves } : {}),
+          collectionIndex: p.index,
+          assignedId: { id: p.id, collectionId: meta.id },
         };
       });
 
@@ -988,9 +1102,10 @@ export function SgfAutoSolveView() {
       setSelectedId((firstPending ?? restored[0])?.parsed.id ?? null);
       const solvedCnt = restored.filter((x) => x.status === 'solved').length;
       setFeedback(
-        locale === 'zh'
+        (locale === 'zh'
           ? `已恢复题集「${meta.title}」：共 ${restored.length} 题（已标注 ${solvedCnt} 题，待跑 ${restored.length - solvedCnt} 题）。`
-          : `Resumed collection "${meta.title}": ${solvedCnt}/${restored.length} already solved.`
+          : `Resumed collection "${meta.title}": ${solvedCnt}/${restored.length} already solved.`)
+          + importRemarks(locale, invalid, suspectedTitle, meta.title)
       );
     } catch (err: unknown) {
       setFeedback(
@@ -1015,7 +1130,11 @@ export function SgfAutoSolveView() {
         }
       }
       const nextItems = collectionResult.items.map((parsed, idx) =>
-        createQueueItem(parsed, collectionTitle.trim(), baseSeq + idx + 1)
+        createQueueItem(
+          parsed,
+          collectionTitle.trim(),
+          lastCollectionIndex(items) + collectionResult.ordinals[idx]
+        )
       );
       if (nextItems.length > 0) {
         setItems((prev) => [...prev, ...nextItems]);
@@ -1074,8 +1193,11 @@ export function SgfAutoSolveView() {
         boardSize: item.parsed.boardSize,
         stones: item.parsed.stones,
         toPlay: item.parsed.toPlay,
-        ruleset: 'chinese',
-        komi: 7.5,
+        ruleset: item.parsed.ruleset ?? ruleset,
+        komi: item.parsed.komi ?? ((item.parsed.ruleset ?? ruleset) === 'japanese' ? 6.5 : 7.5),
+        useDynamicKomi: lockLocal && useDynamicKomi,
+        includeKoThreat: lockLocal && useTsumegoFrame && koThreat !== 'off',
+        koThreatSide: koThreat === 'self' ? 'self' : 'opp',
         mode: engineMode,
         maxVisits: engineMode === 'gpu' ? gpuVisits : 60,
         focusBox: localBox,
@@ -1084,6 +1206,8 @@ export function SgfAutoSolveView() {
         wrongRefutationCount,
         useTsumegoFrame: lockLocal && useTsumegoFrame,
         wallColor,
+        // Have the book's own answer searched as thoroughly as the best move.
+        extraVerifyMoves: bookAnswerMoves(item.parsed),
         signal,
       });
 
@@ -1115,10 +1239,13 @@ export function SgfAutoSolveView() {
         candidates,
       });
 
+      solvedSinceSaveRef.current += 1;
       updateItem(itemId, (cur) => ({
-        ...cur,
-        status: 'solved',
-        errorMsg: null,
+        // Lines a teacher entered or judged by hand survive a new run.
+        ...withAnswers(
+          { ...cur, candidates },
+          mergeTeacherLines(treeFromCandidates(candidates, locale), cur.moves, cur.parsed.boardSize)
+        ),
         estimatedDifficulty: estimated,
         ...(autoEstimateLevel ? { levels: [estimated.level] } : {}),
         // Strip heavy ownershipMap & raw bestMoves from state (already parsed into `candidates`)
@@ -1127,14 +1254,13 @@ export function SgfAutoSolveView() {
           bestMoves: [],
           ownershipMap: null,
         },
-        candidates,
       }));
       return true;
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         updateItem(itemId, (cur) => ({
           ...cur,
-          status: cur.candidates.length > 0 ? 'solved' : 'pending',
+          status: cur.moves.length > 0 ? 'solved' : 'pending',
         }));
         return false;
       }
@@ -1177,7 +1303,6 @@ export function SgfAutoSolveView() {
     for (let i = 0; i < selectedTargets.length; i += 1) {
       if (controller.signal.aborted) break;
       const target = selectedTargets[i];
-      setSelectedId(target.parsed.id);
       const ok = await solveSingleItem(target, controller.signal);
       if (ok) okCount += 1;
       setBatchProgress({ done: i + 1, total: selectedTargets.length });
@@ -1203,12 +1328,13 @@ export function SgfAutoSolveView() {
     e: MouseEvent<HTMLInputElement>
   ) {
     e.stopPropagation();
-    const isRange = e.shiftKey && lastCheckedIdxRef.current !== null;
+    // Read now: the update below may run after the reference has moved on.
+    const from = e.shiftKey ? lastCheckedIdxRef.current : null;
     setCheckedIds((prev) => {
       const next = new Set(prev);
-      if (isRange && lastCheckedIdxRef.current !== null) {
-        const start = Math.min(lastCheckedIdxRef.current, filteredIdx);
-        const end = Math.max(lastCheckedIdxRef.current, filteredIdx);
+      if (from !== null) {
+        const start = Math.min(from, filteredIdx);
+        const end = Math.max(from, filteredIdx);
         const shouldCheck = !prev.has(itemId);
         for (let i = start; i <= end; i += 1) {
           const targetId = filteredQueueItems[i]?.it.parsed.id;
@@ -1258,29 +1384,22 @@ export function SgfAutoSolveView() {
 
   async function handleImportToPool() {
     if (!firebaseUser?.uid || importingToPool) return;
-    const indexedItems = items.map((it, origIdx) => ({ it, origIdx }));
-    const poolCandidates =
+    const chosen =
       checkedIds.size > 0
-        ? indexedItems.filter(
-            ({ it }) => checkedIds.has(it.parsed.id) && it.candidates.length > 0
-          )
-        : activeItem && activeItem.candidates.length > 0
-          ? [
-              {
-                it: activeItem,
-                origIdx: Math.max(
-                  0,
-                  items.findIndex((x) => x.parsed.id === activeItem.parsed.id)
-                ),
-              },
-            ]
+        ? items.filter((it) => checkedIds.has(it.parsed.id) && it.moves.length > 0)
+        : activeItem && activeItem.moves.length > 0
+          ? [activeItem]
           : [];
+    const poolCandidates = chosen.filter((it) => hasRightAnswer(it.moves));
+    const withoutRight = chosen.length - poolCandidates.length;
 
     if (poolCandidates.length === 0) {
       setFeedback(
         locale === 'zh'
-          ? '请先选中（或打开）已解答的题目再导入学院题库池。'
-          : 'Select or open at least one solved problem before importing to the Academy pool.'
+          ? '请先选中（或打开）至少有 1 个正解的题目，再导入学院题库池。'
+          : locale === 'de'
+            ? 'Bitte zuerst eine Aufgabe mit mindestens einer richtigen Antwort auswählen.'
+            : 'Select or open a problem with at least one correct answer first.'
       );
       return;
     }
@@ -1298,10 +1417,12 @@ export function SgfAutoSolveView() {
 
     setImportingToPool(true);
     try {
-      const drafts = poolCandidates.map(({ it, origIdx }) =>
+      const drafts = poolCandidates.map((it) =>
         buildDraftFromSolvedCandidates({
           item: it.parsed,
           candidates: it.candidates,
+          moves: it.moves,
+          unlistedMoves: it.unlistedMoves,
           kataResult: it.kataResult,
           title: it.title,
           objective: it.objective,
@@ -1313,20 +1434,34 @@ export function SgfAutoSolveView() {
             id: cleanId,
             title: cleanTitle,
             author: collectionAuthor.trim() || undefined,
-            index: origIdx + 1,
+            index: it.collectionIndex,
+            licenseScope,
+            problemId: resolveProblemId(it.assignedId, cleanId, it.collectionIndex),
           },
           locale,
         })
       );
-      const saved = await saveBatchToPool(drafts, firebaseUser.uid);
+      const saved = await saveBatchToPool(drafts, firebaseUser.uid, (done, total) =>
+        setFeedback(`${done} / ${total} …`)
+      );
+      const skippedNote =
+        withoutRight === 0
+          ? ''
+          : locale === 'zh'
+            ? ` 另有 ${withoutRight} 题没有正解，未收录。`
+            : locale === 'de'
+              ? ` ${withoutRight} Aufgabe(n) ohne richtige Antwort wurden ausgelassen.`
+              : ` ${withoutRight} problem(s) without a correct answer were left out.`;
       setFeedback(
-        locale === 'zh'
+        (locale === 'zh'
           ? `✅ 已将 ${saved} 道题目收录至「1. 题库池 → 📚 经典死活名谱」独立题包「${cleanTitle}」。`
-          : `✅ Imported ${saved} problem(s) into Classical Books pack "${cleanTitle}".`
+          : locale === 'de'
+            ? `✅ ${saved} Aufgabe(n) in das Buchpaket „${cleanTitle}“ übernommen.`
+            : `✅ Imported ${saved} problem(s) into Classical Books pack "${cleanTitle}".`) + skippedNote
       );
     } catch (err: unknown) {
       setFeedback(
-        err instanceof Error ? err.message : 'Failed to import to Academy pool.'
+        describePoolSaveError(err, locale)
       );
     } finally {
       setImportingToPool(false);
@@ -1430,9 +1565,10 @@ export function SgfAutoSolveView() {
     const nextTurn = item.parsed.toPlay === 'B' ? 'W' : 'B';
     updateItem(item.parsed.id, (cur) => ({
       ...cur,
-      parsed: { ...cur.parsed, toPlay: nextTurn },
+      parsed: { ...cur.parsed, toPlay: nextTurn, turnConflict: undefined },
       status: 'pending',
       kataResult: null,
+      moves: [],
       candidates: [],
       errorMsg: null,
     }));
@@ -1440,83 +1576,54 @@ export function SgfAutoSolveView() {
     setPlayStep(0);
   }
 
+  function editAnswers(
+    itemId: string,
+    edit: (moves: VariationMoveNode[]) => VariationMoveNode[]
+  ) {
+    updateItem(itemId, (cur) => withAnswers(cur, edit(cur.moves)));
+  }
+
   function handleToggleCandidateOutcome(itemId: string, candIdx: number) {
-    const targetItem = items.find((x) => x.parsed.id === itemId);
-    const targetCand = targetItem?.candidates[candIdx];
-    const nextOutcome: 'right' | 'wrong' =
-      targetCand?.outcome === 'right' ? 'wrong' : 'right';
-    updateItem(itemId, (cur) => {
-      const next = cur.candidates.map((c, idx) => {
-        if (idx !== candIdx) return c;
-        return {
-          ...c,
-          outcome: nextOutcome,
-          annotation:
-            nextOutcome === 'right' ? ('good' as const) : ('bad' as const),
-        };
-      });
-      return { ...cur, candidates: next };
-    });
-    if (targetCand) {
-      setFeedback(
-        locale === 'zh'
-          ? `✓ 已将「${targetCand.gtp}」改为${nextOutcome === 'right' ? '正解' : '错解'}并自动保存。`
-          : `✓ Marked ${targetCand.gtp} as ${nextOutcome} (auto-saved).`
-      );
-    }
+    const cand = items.find((x) => x.parsed.id === itemId)?.candidates[candIdx];
+    if (!cand) return;
+    const next = cand.outcome === 'right' ? 'wrong' : 'right';
+    editAnswers(itemId, (moves) => setFirstMoveOutcome(moves, cand, next));
+    setFeedback(
+      locale === 'zh'
+        ? `✓ 已将「${cand.gtp}」改为${next === 'right' ? '正解' : '错解'}。`
+        : locale === 'de'
+          ? `✓ ${cand.gtp} ist jetzt als ${next === 'right' ? 'richtig' : 'falsch'} markiert.`
+          : `✓ Marked ${cand.gtp} as ${next}.`
+    );
   }
 
   function handlePromoteCandidate(itemId: string, candIdx: number) {
-    if (candIdx <= 0) return;
-    const targetItem = items.find((x) => x.parsed.id === itemId);
-    const targetCand = targetItem?.candidates[candIdx];
-    updateItem(itemId, (cur) => {
-      const picked = cur.candidates[candIdx];
-      if (!picked) return cur;
-      const promoted: AutoSolvedCandidate = {
-        ...picked,
-        outcome: 'right',
-        annotation: 'best',
-      };
-      const rest = cur.candidates.filter((_, idx) => idx !== candIdx);
-      return {
-        ...cur,
-        candidates: recalculateCandidateDrops([promoted, ...rest]),
-        status: 'solved',
-      };
-    });
+    const cand = items.find((x) => x.parsed.id === itemId)?.candidates[candIdx];
+    if (!cand || candIdx <= 0) return;
+    editAnswers(itemId, (moves) => promoteFirstMove(moves, cand));
     setActiveCandIdx(0);
-    if (targetCand) {
-      setFeedback(
-        locale === 'zh'
-          ? `✓ 已将「${targetCand.gtp}」设为第 1 正解并自动保存。`
-          : `✓ Promoted ${targetCand.gtp} to #1 right move (auto-saved).`
-      );
-    }
+    setFeedback(
+      locale === 'zh'
+        ? `✓ 已将「${cand.gtp}」设为第 1 正解。`
+        : locale === 'de'
+          ? `✓ ${cand.gtp} ist jetzt die Hauptlösung.`
+          : `✓ Promoted ${cand.gtp} to #1 right move.`
+    );
   }
 
   function handleRemoveCandidate(itemId: string, candIdx: number) {
-    const targetItem = items.find((x) => x.parsed.id === itemId);
-    const removed = targetItem?.candidates[candIdx];
-    updateItem(itemId, (cur) => {
-      const remaining = recalculateCandidateDrops(
-        cur.candidates.filter((_, idx) => idx !== candIdx)
-      );
-      return {
-        ...cur,
-        candidates: remaining,
-        status: remaining.length > 0 ? cur.status : 'pending',
-      };
-    });
+    const cand = items.find((x) => x.parsed.id === itemId)?.candidates[candIdx];
+    if (!cand) return;
+    editAnswers(itemId, (moves) => removeFirstMove(moves, cand));
     setActiveCandIdx(null);
     setPlayStep(0);
-    if (removed) {
-      setFeedback(
-        locale === 'zh'
-          ? `✓ 已删除答案「${removed.gtp}」并自动保存（导出 JSON / SGF 时已同步生效）。`
-          : `✓ Deleted answer ${removed.gtp} (auto-saved).`
-      );
-    }
+    setFeedback(
+      locale === 'zh'
+        ? `✓ 已删除答案「${cand.gtp}」。`
+        : locale === 'de'
+          ? `✓ Antwort ${cand.gtp} gelöscht.`
+          : `✓ Deleted answer ${cand.gtp}.`
+    );
   }
 
   function handleManualBoardClick(x: number, y: number) {
@@ -1552,51 +1659,42 @@ export function SgfAutoSolveView() {
     }
   }
 
+  /** Adds a line by its full path; other variations on the same first move stay. */
+  function addTeacherLine(
+    item: AutoSolveQueueItem,
+    line: ReadonlyArray<{ x: number; y: number; color: StoneColor }>,
+    outcome: 'right' | 'wrong',
+    comment?: string
+  ) {
+    const first = line[0];
+    editAnswers(item.parsed.id, (moves) => {
+      const merged = mergeVariation(
+        moves,
+        line.map((m) => ({ type: 'play' as const, x: m.x, y: m.y, color: m.color })),
+        outcome,
+        { comment }
+      );
+      return outcome === 'right' ? promoteFirstMove(merged, first) : merged;
+    });
+    setActiveVarIdx(0);
+    setPlayStep(0);
+  }
+
   function handleSaveManualVariation(outcome: 'right' | 'wrong') {
     if (!activeItem || manualMoves.length === 0) return;
-    const first = manualMoves[0];
-    const pv = manualMoves.map((m) =>
-      pointToGtp(m.x, m.y, activeItem.parsed.boardSize)
-    );
-    const manualCand: AutoSolvedCandidate = {
-      id: `manual-${Date.now().toString(36)}-${pv[0]}`,
-      gtp: pv[0],
-      x: first.x,
-      y: first.y,
-      winrate: outcome === 'right' ? 99.0 : 5.0,
-      scoreLead: outcome === 'right' ? 12.0 : -12.0,
-      winrateDrop: outcome === 'right' ? 0 : 94.0,
-      scoreDrop: outcome === 'right' ? 0 : 24.0,
-      outcome,
-      annotation: outcome === 'right' ? 'best' : 'bad',
-      pv,
-      moves: manualMoves.map((m) => ({ ...m })),
-    };
-
-    updateItem(activeItem.parsed.id, (cur) => {
-      // Replace existing candidate on the exact same first coordinate if present
-      const filtered = cur.candidates.filter(
-        (c) => !(c.x === first.x && c.y === first.y)
-      );
-      const next = recalculateCandidateDrops(
-        outcome === 'right' ? [manualCand, ...filtered] : [...filtered, manualCand]
-      );
-      return {
-        ...cur,
-        status: 'solved',
-        errorMsg: null,
-        candidates: next,
-      };
-    });
-
+    const line = manualMoves
+      .map((m) => pointToGtp(m.x, m.y, activeItem.parsed.boardSize))
+      .join(' → ');
+    addTeacherLine(activeItem, manualMoves, outcome);
     setRecordingManual(false);
     setManualMoves([]);
     setActiveCandIdx(null);
-    setPlayStep(0);
     setFeedback(
       locale === 'zh'
-        ? `✓ 已人工录入${outcome === 'right' ? '正解' : '错解'}「${pv.join(' → ')}」并自动保存。`
-        : `✓ Saved manual ${outcome} variation ${pv.join(' → ')} (auto-saved).`
+        ? `✓ 已把「${line}」录入为${outcome === 'right' ? '正解' : '错解'}（原有变化保留）。`
+        : locale === 'de'
+          ? `✓ ${line} als ${outcome === 'right' ? 'richtig' : 'falsch'} hinzugefügt (andere Varianten bleiben).`
+          : `✓ Added ${line} as ${outcome} (other variations kept).`
     );
   }
 
@@ -1605,44 +1703,15 @@ export function SgfAutoSolveView() {
     outcome: 'right' | 'wrong'
   ) {
     if (!activeItem || branch.moves.length === 0) return;
-    const first = branch.moves[0];
-    const adopted: AutoSolvedCandidate = {
-      id: `orig-${Date.now().toString(36)}-${branch.firstGtp}`,
-      gtp: branch.firstGtp,
-      x: first.x,
-      y: first.y,
-      winrate: outcome === 'right' ? 99.0 : 5.0,
-      scoreLead: outcome === 'right' ? 12.0 : -12.0,
-      winrateDrop: outcome === 'right' ? 0 : 94.0,
-      scoreDrop: outcome === 'right' ? 0 : 24.0,
-      outcome,
-      annotation: outcome === 'right' ? 'best' : 'bad',
-      pv: [...branch.pv],
-      moves: branch.moves.map((m) => ({ ...m })),
-    };
-
-    updateItem(activeItem.parsed.id, (cur) => {
-      const filtered = cur.candidates.filter(
-        (c) => !(c.x === first.x && c.y === first.y)
-      );
-      const next = recalculateCandidateDrops(
-        outcome === 'right' ? [adopted, ...filtered] : [...filtered, adopted]
-      );
-      return {
-        ...cur,
-        status: 'solved',
-        errorMsg: null,
-        candidates: next,
-      };
-    });
+    addTeacherLine(activeItem, branch.moves, outcome, branch.comment || undefined);
     setActiveOrigBranchIdx(null);
     setActiveCandIdx(outcome === 'right' ? 0 : null);
-    setActiveVarIdx(0);
-    setPlayStep(0);
     setFeedback(
       locale === 'zh'
-        ? `✓ 已采用原谱分支「${branch.firstGtp}」为${outcome === 'right' ? '第 1 正解' : '错解'}并自动保存。`
-        : `✓ Adopted original branch ${branch.firstGtp} as ${outcome} (auto-saved).`
+        ? `✓ 已采用原谱分支「${branch.firstGtp}」为${outcome === 'right' ? '第 1 正解' : '错解'}（原有变化保留）。`
+        : locale === 'de'
+          ? `✓ Buchvariante ${branch.firstGtp} als ${outcome === 'right' ? 'richtig' : 'falsch'} übernommen.`
+          : `✓ Adopted original branch ${branch.firstGtp} as ${outcome} (other variations kept).`
     );
   }
 
@@ -1966,7 +2035,7 @@ export function SgfAutoSolveView() {
     (it) => it.status === 'pending' || it.status === 'error'
   ).length;
   const solvedCount = items.filter(
-    (it) => it.status === 'solved' && it.candidates.length > 0
+    (it) => it.status === 'solved' && it.moves.length > 0
   ).length;
 
   const comparisonStats = useMemo(() => {
@@ -2023,6 +2092,12 @@ export function SgfAutoSolveView() {
       });
   }, [items, queueSearch, queueStatusFilter]);
 
+  const queuePages = Math.max(1, Math.ceil(filteredQueueItems.length / QUEUE_PAGE_SIZE));
+  const safeQueuePage = Math.min(queuePage, queuePages);
+  const queueOffset = (safeQueuePage - 1) * QUEUE_PAGE_SIZE;
+  // A new search or filter starts at the top; items changing during a batch run do not.
+  useEffect(() => setQueuePage(1), [queueSearch, queueStatusFilter]);
+
   const allFilteredChecked =
     filteredQueueItems.length > 0 &&
     filteredQueueItems.every(({ it }) => checkedIds.has(it.parsed.id));
@@ -2057,6 +2132,13 @@ export function SgfAutoSolveView() {
     } else {
       parts.push(locale === 'zh' ? '全盘' : 'Full');
     }
+    if (ruleset === 'japanese') parts.push(locale === 'zh' ? '日规' : 'JP');
+    if (lockLocal && useDynamicKomi) {
+      parts.push(locale === 'zh' ? '动态贴目' : 'Dyn. komi');
+    }
+    if (lockLocal && useTsumegoFrame && koThreat !== 'off') {
+      parts.push(locale === 'zh' ? '劫材' : 'Ko');
+    }
     if (expandTree) {
       parts.push(locale === 'zh' ? `深度树(${wrongRefutationCount}错)` : `Tree(${wrongRefutationCount}W)`);
     }
@@ -2070,6 +2152,9 @@ export function SgfAutoSolveView() {
     wallColor,
     expandTree,
     wrongRefutationCount,
+    ruleset,
+    useDynamicKomi,
+    koThreat,
     locale,
   ]);
 
@@ -2112,6 +2197,57 @@ export function SgfAutoSolveView() {
         className="hidden"
       />
 
+      {replacePrompt && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-md space-y-3 rounded-2xl bg-white p-5 text-sm text-stone-800 shadow-2xl"
+          >
+            <p className="font-bold text-stone-900">
+              {locale === 'zh'
+                ? `已读入 ${replacePrompt.incoming} 题，怎么处理？`
+                : locale === 'de'
+                  ? `${replacePrompt.incoming} Aufgabe(n) gelesen. Wie weiter?`
+                  : `${replacePrompt.incoming} problem(s) read. What next?`}
+            </p>
+            <p className="text-xs leading-relaxed text-stone-600">
+              {locale === 'zh'
+                ? `工作台现在有「${collectionTitle.trim() || '未命名题集'}」共 ${items.length} 题，其中 ${solvedCount} 题已有答案。替换后这些内容会从浏览器里清除，请确认已经导出备份。`
+                : locale === 'de'
+                  ? `Geladen ist „${collectionTitle.trim() || 'Ohne Titel'}“ mit ${items.length} Aufgaben (${solvedCount} mit Antworten). Beim Ersetzen geht dieser Stand verloren, sofern er nicht exportiert wurde.`
+                  : `"${collectionTitle.trim() || 'Untitled'}" is loaded with ${items.length} problems (${solvedCount} with answers). Replacing it removes them from this browser, so make sure you have exported a backup.`}
+            </p>
+            <div className="flex flex-wrap justify-end gap-2 text-xs font-semibold">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => replacePrompt.answer('cancel')}
+                className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-stone-700 hover:bg-stone-100"
+              >
+                {L.cancel}
+              </button>
+              {replacePrompt.canAppend && (
+                <button
+                  type="button"
+                  onClick={() => replacePrompt.answer('append')}
+                  className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-stone-800 hover:bg-stone-100"
+                >
+                  {locale === 'zh' ? '追加到末尾' : locale === 'de' ? 'Anhängen' : 'Append'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => replacePrompt.answer('replace')}
+                className="cursor-pointer rounded-lg bg-red-600 px-3 py-1.5 text-white hover:bg-red-700"
+              >
+                {locale === 'zh' ? '替换成新书' : locale === 'de' ? 'Ersetzen' : 'Replace'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Unified Clean Top Action Bar */}
       <section
         ref={toolbarRef}
@@ -2129,15 +2265,33 @@ export function SgfAutoSolveView() {
                 {solvedCount}/{items.length}
               </span>
             )}
-            {autoSavedAt && !checkpointSaveFailed && (
+            {(saveState === 'saved' || saveState === 'pending') && (
               <span
-                className="hidden shrink-0 text-[11px] font-medium text-emerald-700 sm:inline"
-                title={locale === 'zh' ? '已自动暂存在本地浏览器（IndexedDB）' : 'Auto-saved locally'}
+                className={`hidden shrink-0 text-[11px] font-medium sm:inline ${
+                  saveState === 'saved' ? 'text-emerald-700' : 'text-stone-500'
+                }`}
+                title={
+                  locale === 'zh'
+                    ? '自动暂存在这台电脑的浏览器里；换电脑请导出进度存档'
+                    : locale === 'de'
+                      ? 'Automatisch in diesem Browser gespeichert'
+                      : 'Saved automatically in this browser'
+                }
               >
-                ✓ {locale === 'zh' ? '已暂存' : 'Saved'}
+                {saveState === 'saved'
+                  ? locale === 'zh'
+                    ? '✓ 已暂存'
+                    : locale === 'de'
+                      ? '✓ Gespeichert'
+                      : '✓ Saved'
+                  : locale === 'zh'
+                    ? '… 待保存'
+                    : locale === 'de'
+                      ? '… Nicht gespeichert'
+                      : '… Unsaved'}
               </span>
             )}
-            {checkpointSaveFailed && (
+            {saveState === 'failed' && (
               <span
                 className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900"
                 title={
@@ -2146,7 +2300,12 @@ export function SgfAutoSolveView() {
                     : 'Local auto-save failed — export Progress JSON to back up!'
                 }
               >
-                ⚠️ {locale === 'zh' ? '请导出备份' : 'Export Backup'}
+                ⚠️{' '}
+                {locale === 'zh'
+                  ? '保存失败，请导出备份'
+                  : locale === 'de'
+                    ? 'Nicht gespeichert – bitte exportieren'
+                    : 'Save failed – export a backup'}
               </span>
             )}
             <button
@@ -2171,7 +2330,7 @@ export function SgfAutoSolveView() {
             <div className="relative">
               <button
                 type="button"
-                disabled={batchRunning}
+                disabled={batchRunning || restoring}
                 onClick={() =>
                   setOpenMenu((m) => (m === 'import' ? 'none' : 'import'))
                 }
@@ -2232,6 +2391,16 @@ export function SgfAutoSolveView() {
                         type="button"
                         onClick={() => {
                           setOpenMenu('none');
+                          const name = collectionTitle.trim() || L.queueTitle;
+                          const sure = window.confirm(
+                            locale === 'zh'
+                              ? `确定清空题集「${name}」吗？\n\n共 ${items.length} 题，其中 ${solvedCount} 题已有答案，清空后无法恢复。\n如果还没备份，请先取消，用「导出」保存进度 JSON。`
+                              : locale === 'de'
+                                ? `Sammlung „${name}“ wirklich leeren?\n\n${items.length} Aufgaben, davon ${solvedCount} mit Antworten. Das lässt sich nicht rückgängig machen.\nOhne Sicherung bitte zuerst abbrechen und das Fortschritts-JSON exportieren.`
+                                : `Clear the collection "${name}"?\n\n${items.length} problems, ${solvedCount} of them with answers. This cannot be undone.\nIf you have no backup, cancel and export the progress JSON first.`
+                          );
+                          if (!sure) return;
+                          pendingSaveRef.current = null;
                           setItems([]);
                           setSelectedId(null);
                           setCheckedIds(new Set());
@@ -2242,9 +2411,8 @@ export function SgfAutoSolveView() {
                           setVolumeLevelMap({});
                           setLevelAppliedNotice(null);
                           setFeedback(null);
-                          setAutoSavedAt(null);
-                          setCheckpointSaveFailed(false);
-                          void clearCheckpointPayload();
+                          setSaveState('none');
+                          void checkpointStore.clear();
                         }}
                         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-red-600 hover:bg-red-50"
                       >
@@ -2327,13 +2495,17 @@ export function SgfAutoSolveView() {
                     <div className="min-w-0 flex-1">
                       <p className="text-xs font-bold text-emerald-950">
                         {locale === 'zh'
-                          ? `导出 Fun with Tsumego JSON (${solvedCount})`
-                          : `Fun with Tsumego JSON (${solvedCount})`}
+                          ? `整本交换用 JSON (${solvedCount})`
+                          : locale === 'de'
+                            ? `JSON für das ganze Buch (${solvedCount})`
+                            : `JSON for the whole book (${solvedCount})`}
                       </p>
                       <p className="text-[10px] text-stone-500">
                         {locale === 'zh'
-                          ? '原生数组格式 · 含级别段位与反击树 · 直接拖入 App'
-                          : 'Canonical array with ranks & refutations'}
+                          ? 'Fun with Tsumego 和学院题库都能整本导入，含级别和变化树'
+                          : locale === 'de'
+                            ? 'Für Fun with Tsumego und den Aufgabenpool, mit Stufen und Varianten'
+                            : 'For Fun with Tsumego and the Academy pool, with levels and variations'}
                       </p>
                     </div>
                   </button>
@@ -2350,13 +2522,17 @@ export function SgfAutoSolveView() {
                     <div className="min-w-0 flex-1">
                       <p className="text-xs font-semibold text-stone-900">
                         {locale === 'zh'
-                          ? `导出标准 SGF 题集 (${solvedCount})`
-                          : `Standard Multi-SGF (${solvedCount})`}
+                          ? `SGF 桌面看谱 (${solvedCount})`
+                          : locale === 'de'
+                            ? `SGF für Desktop-Programme (${solvedCount})`
+                            : `SGF for desktop viewers (${solvedCount})`}
                       </p>
                       <p className="text-[10px] text-stone-500">
                         {locale === 'zh'
-                          ? '体积最小 · 兼容 MultiGo / Sabaki'
-                          : 'Compact FF[4] SGF for desktop editors'}
+                          ? '用于 MultiGo / Sabaki；Fun with Tsumego 仅读首题'
+                          : locale === 'de'
+                            ? 'Für MultiGo / Sabaki; Fun with Tsumego liest nur die erste Aufgabe'
+                            : 'For MultiGo / Sabaki; Fun with Tsumego reads only the first problem'}
                       </p>
                     </div>
                   </button>
@@ -2602,6 +2778,66 @@ export function SgfAutoSolveView() {
                   )}
                 </div>
               )}
+              {lockLocal && (
+                <div className="flex flex-wrap items-center gap-3 text-xs font-medium text-stone-800">
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={useDynamicKomi}
+                      disabled={batchRunning}
+                      onChange={(e) => setUseDynamicKomi(e.target.checked)}
+                      className="accent-teal-700"
+                    />
+                    <span>
+                      {locale === 'zh' ? '动态贴目' : locale === 'de' ? 'Dynamisches Komi' : 'Dynamic komi'}
+                    </span>
+                  </label>
+                  {useTsumegoFrame && (
+                  <label className="flex items-center gap-1.5">
+                    <span>
+                      {locale === 'zh' ? '远程劫材' : locale === 'de' ? 'Ko-Drohung' : 'Ko threat'}
+                    </span>
+                    <select
+                      value={koThreat}
+                      disabled={batchRunning}
+                      onChange={(e) => setKoThreat(e.target.value as typeof koThreat)}
+                      className="rounded border border-stone-300 bg-white px-1 py-0.5 text-[11px]"
+                    >
+                      <option value="off">{locale === 'zh' ? '无' : locale === 'de' ? 'keine' : 'none'}</option>
+                      <option value="opp">
+                        {locale === 'zh' ? '对方有' : locale === 'de' ? 'Gegner' : 'opponent'}
+                      </option>
+                      <option value="self">
+                        {locale === 'zh' ? '先行方有' : locale === 'de' ? 'Spieler am Zug' : 'side to move'}
+                      </option>
+                    </select>
+                  </label>
+                  )}
+                </div>
+              )}
+              <label className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-stone-800">
+                <span>{locale === 'zh' ? '规则' : locale === 'de' ? 'Regeln' : 'Rules'}</span>
+                <select
+                  value={ruleset}
+                  disabled={batchRunning}
+                  onChange={(e) => setRuleset(e.target.value as GoRuleset)}
+                  className="rounded border border-stone-300 bg-white px-1 py-0.5 text-[11px]"
+                >
+                  <option value="chinese">
+                    {locale === 'zh' ? '中国规则' : locale === 'de' ? 'Chinesisch' : 'Chinese'}
+                  </option>
+                  <option value="japanese">
+                    {locale === 'zh' ? '日本规则' : locale === 'de' ? 'Japanisch' : 'Japanese'}
+                  </option>
+                </select>
+                <span className="text-[10px] font-normal text-stone-500">
+                  {locale === 'zh'
+                    ? 'SGF 写明规则时以 SGF 为准'
+                    : locale === 'de'
+                      ? 'Angaben im SGF haben Vorrang'
+                      : 'A ruleset named in the SGF takes precedence'}
+                </span>
+              </label>
             </div>
 
             {/* Deep Tree & Auto-Level */}
@@ -2693,6 +2929,13 @@ export function SgfAutoSolveView() {
                 placeholder="gokyo-shumyo"
                 className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 font-mono text-xs text-stone-900"
               />
+              <span className="block text-[10px] text-stone-500">
+                {locale === 'zh'
+                  ? '题号由它生成；改动后会当成另一本新书'
+                  : locale === 'de'
+                    ? 'Bestimmt die Aufgaben-IDs; eine Änderung ergibt ein neues Buch'
+                    : 'Problem IDs are built from it; changing it makes a new book'}
+              </span>
             </label>
             <label className="block space-y-1">
               <span className="text-[11px] font-bold text-stone-600">
@@ -2913,19 +3156,6 @@ export function SgfAutoSolveView() {
                       {locale === 'zh' ? '清空' : 'None'}
                     </button>
                   )}
-                  {items.length >= 2 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowBatchLevelDrawer((v) => !v)}
-                      className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-bold transition ${
-                        showBatchLevelDrawer
-                          ? 'bg-amber-600 text-white'
-                          : 'bg-amber-100 text-amber-900 hover:bg-amber-200'
-                      }`}
-                    >
-                      🏷 {locale === 'zh' ? '定级' : 'Rank'}
-                    </button>
-                  )}
                 </div>
               </div>
 
@@ -3099,9 +3329,38 @@ export function SgfAutoSolveView() {
               )}
             </div>
 
+            {queuePages > 1 && (
+              <div className="mt-2 flex items-center justify-between text-[11px] font-semibold text-stone-600">
+                <button
+                  type="button"
+                  disabled={safeQueuePage <= 1}
+                  onClick={() => setQueuePage(safeQueuePage - 1)}
+                  className="cursor-pointer rounded border border-stone-200 px-2 py-0.5 hover:bg-stone-100 disabled:opacity-40"
+                >
+                  ←
+                </button>
+                <span>
+                  {queueOffset + 1}–
+                  {Math.min(queueOffset + QUEUE_PAGE_SIZE, filteredQueueItems.length)} /{' '}
+                  {filteredQueueItems.length}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeQueuePage >= queuePages}
+                  onClick={() => setQueuePage(safeQueuePage + 1)}
+                  className="cursor-pointer rounded border border-stone-200 px-2 py-0.5 hover:bg-stone-100 disabled:opacity-40"
+                >
+                  →
+                </button>
+              </div>
+            )}
+
             {/* Problem List */}
             <div className="mt-2 max-h-[640px] space-y-1 overflow-y-auto pr-0.5">
-              {filteredQueueItems.map(({ it, origIdx: idx }, fIdx) => {
+              {filteredQueueItems
+                .slice(queueOffset, queueOffset + QUEUE_PAGE_SIZE)
+                .map(({ it }, rowIdx) => {
+                const fIdx = queueOffset + rowIdx;
                 const isActive = activeItem?.parsed.id === it.parsed.id;
                 const isChecked = checkedIds.has(it.parsed.id);
                 const itemCmp =
@@ -3160,7 +3419,7 @@ export function SgfAutoSolveView() {
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-xs font-semibold text-stone-900">
                         <span className="mr-1 font-mono text-[10px] text-stone-400">
-                          #{idx + 1}
+                          #{it.collectionIndex}
                         </span>
                         {it.title}
                       </p>
@@ -3192,6 +3451,18 @@ export function SgfAutoSolveView() {
                         disabled={batchRunning}
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (
+                            it.moves.length > 0 &&
+                            !window.confirm(
+                              locale === 'zh'
+                                ? `从题集里移除「${it.title}」和它的答案吗？`
+                                : locale === 'de'
+                                  ? `„${it.title}“ mit allen Antworten entfernen?`
+                                  : `Remove "${it.title}" and its answers?`
+                            )
+                          ) {
+                            return;
+                          }
                           setItems((prev) =>
                             prev.filter((x) => x.parsed.id !== it.parsed.id)
                           );
@@ -3569,16 +3840,6 @@ export function SgfAutoSolveView() {
 
                   {detailTab === 'answers' && (
                     <div className="flex items-center gap-2">
-                      {activeItem.kataResult && (
-                        <span className="hidden truncate text-[11px] font-medium text-stone-400 sm:inline">
-                          {activeItem.kataResult.tsumegoFrameApplied
-                            ? `🧱${activeItem.kataResult.wallColor === 'W' ? '白墙' : '黑墙'} · `
-                            : ''}
-                          {activeItem.kataResult.engine.toUpperCase()}{' '}
-                          {activeItem.kataResult.visits}v ·{' '}
-                          {(activeItem.kataResult.elapsedMs / 1000).toFixed(1)}s
-                        </span>
-                      )}
                       <button
                         type="button"
                         disabled={batchRunning}
@@ -3604,9 +3865,35 @@ export function SgfAutoSolveView() {
 
                 {detailTab === 'answers' ? (
                   <div className="space-y-3">
+                    {activeItem.kataResult && (
+                      <p className="text-[11px] font-medium text-stone-500">
+                        {solveConditions(activeItem.kataResult, locale)}
+                      </p>
+                    )}
                     {activeItem.errorMsg && (
                       <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
                         {activeItem.errorMsg}
+                      </div>
+                    )}
+
+                    {activeItem.parsed.turnConflict && (
+                      <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-950">
+                        ⚠️{' '}
+                        {locale === 'zh'
+                          ? `先手有矛盾：文件写的是${activeItem.parsed.turnConflict.stated === 'B' ? '黑' : '白'}先，答案第一手却是${activeItem.parsed.turnConflict.firstMove === 'B' ? '黑' : '白'}棋。请核对左上角的先手，不对就点一下切换。`
+                          : locale === 'de'
+                            ? `Zugrecht unklar: Laut Datei beginnt ${activeItem.parsed.turnConflict.stated === 'B' ? 'Schwarz' : 'Weiß'}, die Lösung aber mit ${activeItem.parsed.turnConflict.firstMove === 'B' ? 'Schwarz' : 'Weiß'}. Bitte oben links prüfen.`
+                            : `Unclear who moves first: the file says ${activeItem.parsed.turnConflict.stated === 'B' ? 'Black' : 'White'}, but the answer starts with ${activeItem.parsed.turnConflict.firstMove === 'B' ? 'Black' : 'White'}. Check the turn at the top left.`}
+                      </div>
+                    )}
+                    {Boolean(activeItem.parsed.warnings?.length) && (
+                      <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2 text-[11px] text-stone-600">
+                        {locale === 'zh'
+                          ? '读取时修正了文件里的小错误，请核对棋形：'
+                          : locale === 'de'
+                            ? 'Beim Einlesen wurden kleine Fehler korrigiert, bitte Stellung prüfen: '
+                            : 'Small flaws were repaired while reading, please check the position: '}
+                        {activeItem.parsed.warnings?.join('; ')}
                       </div>
                     )}
 
@@ -3645,6 +3932,7 @@ export function SgfAutoSolveView() {
                           const letter = String.fromCharCode(65 + idx);
                           const isPreviewing = activeCandIdx === idx;
                           const isRight = cand.outcome === 'right';
+                          const isOpen = cand.outcome === 'unknown';
                           return (
                             <div
                               key={cand.id}
@@ -3660,14 +3948,16 @@ export function SgfAutoSolveView() {
                                   ? 'border-stone-900 bg-stone-50'
                                   : isRight
                                     ? 'border-emerald-200/80 bg-emerald-50/40 hover:bg-emerald-50'
-                                    : 'border-rose-200/80 bg-rose-50/30 hover:bg-rose-50'
+                                    : isOpen
+                                      ? 'border-dashed border-stone-300 bg-stone-50/60 hover:bg-stone-100'
+                                      : 'border-rose-200/80 bg-rose-50/30 hover:bg-rose-50'
                               }`}
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <span
                                     className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-bold text-white ${
-                                      isRight ? 'bg-emerald-600' : 'bg-rose-500'
+                                      isRight ? 'bg-emerald-600' : isOpen ? 'bg-stone-400' : 'bg-rose-500'
                                     }`}
                                   >
                                     {letter}
@@ -3676,13 +3966,18 @@ export function SgfAutoSolveView() {
                                     {cand.gtp}
                                   </span>
                                   <span className="text-[11px] font-medium text-stone-600">
-                                    {cand.winrate.toFixed(1)}% ·{' '}
-                                    {cand.scoreLead >= 0 ? '+' : ''}
-                                    {cand.scoreLead.toFixed(1)}
+                                    {cand.winrate === undefined || cand.scoreLead === undefined
+                                      ? locale === 'zh'
+                                        ? '人工录入，未计算'
+                                        : locale === 'de'
+                                          ? 'nicht berechnet'
+                                          : 'not computed'
+                                      : `${cand.winrate.toFixed(1)}% · ${cand.scoreLead >= 0 ? '+' : ''}${cand.scoreLead.toFixed(1)}`}
+                                    {cand.visits !== undefined && ` · ${cand.visits}v`}
                                   </span>
-                                  {idx > 0 && cand.scoreDrop > 0 && (
+                                  {idx > 0 && Boolean(cand.scoreDrop) && (
                                     <span className="text-[11px] text-rose-700">
-                                      (-{cand.scoreDrop.toFixed(1)})
+                                      (-{cand.scoreDrop?.toFixed(1)})
                                     </span>
                                   )}
                                   {cand.extraMoves && cand.extraMoves.length > 0 && (
@@ -3730,10 +4025,20 @@ export function SgfAutoSolveView() {
                                   className={`cursor-pointer rounded-md px-2 py-1 text-[11px] font-bold ${
                                     isRight
                                       ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                      : 'bg-rose-500 text-white hover:bg-rose-600'
+                                      : isOpen
+                                        ? 'bg-stone-200 text-stone-700 hover:bg-stone-300'
+                                        : 'bg-rose-500 text-white hover:bg-rose-600'
                                   }`}
                                 >
-                                  {isRight ? L.markRight : L.markWrong}
+                                  {isRight
+                                    ? L.markRight
+                                    : isOpen
+                                      ? locale === 'zh'
+                                        ? '? 待确认'
+                                        : locale === 'de'
+                                          ? '? Prüfen'
+                                          : '? To check'
+                                      : L.markWrong}
                                 </button>
                                 <button
                                   type="button"
@@ -3772,12 +4077,24 @@ export function SgfAutoSolveView() {
                             </h4>
                             {activeComparison?.verdict === 'match' && (
                               <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                                ✅ {activeComparison.originalPrimary?.firstGtp}
+                                ✅{' '}
+                                {locale === 'zh'
+                                  ? '首手一致'
+                                  : locale === 'de'
+                                    ? 'Gleicher erster Zug'
+                                    : 'Same first move'}{' '}
+                                {activeComparison.originalPrimary?.firstGtp}
                               </span>
                             )}
                             {activeComparison?.verdict === 'diff' && (
                               <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
-                                ⚠️ {activeComparison.originalPrimary?.firstGtp} ≠{' '}
+                                ⚠️{' '}
+                                {locale === 'zh'
+                                  ? '首手不同'
+                                  : locale === 'de'
+                                    ? 'Anderer erster Zug'
+                                    : 'Different first move'}{' '}
+                                {activeComparison.originalPrimary?.firstGtp} ≠{' '}
                                 {activeItem.candidates[0]?.gtp ?? ''}
                               </span>
                             )}

@@ -8,16 +8,28 @@ import {
   type StoneColor,
 } from './goEngine.ts';
 import { parseSgf } from './sgf.ts';
+import { exportPuzzleToSgf, nodeToGameMove } from './variationTree.ts';
+import { normalizeVariationTree } from './packExport.ts';
+import { normalizeLegacyLevel } from './puzzleTags.ts';
 import {
-  buildUnifiedMoveTree,
-  exportPuzzleToSgf,
-  mergeSequenceIntoTree,
-} from './variationTree.ts';
+  parseProblemId,
+  resolveProblemId,
+  slugifyCollectionId,
+  toPoolProblemId,
+  type AssignedProblemId,
+} from './problemIdentity.ts';
+import {
+  answersFromTree,
+  candidatesFromTree,
+  hasRightAnswer,
+  treeFromCandidates,
+  withDrops,
+} from './solvedTree.ts';
 import type { AuthorDraftPuzzle } from '../types/curriculum.ts';
+import type { GoRuleset } from './goScoring.ts';
 import type {
   FocusBox,
   MoveAnnotationTag,
-  PuzzleAnswer,
   PuzzleLevel,
   PuzzleStage,
   PuzzleTopic,
@@ -28,6 +40,10 @@ import type {
   LivePositionBestMove,
   LivePositionCheckResult,
 } from '../services/positionCheckService.ts';
+
+export { slugifyCollectionId } from './problemIdentity.ts';
+
+export type UnlistedMoves = 'wrong' | 'uncovered';
 
 export type CollectionLicenseScope =
   | 'public_domain_classical'
@@ -42,6 +58,7 @@ export interface CollectionMetaInput {
 }
 
 export interface TsumegoCollectionProblemEntry {
+  /** 1-based place in the complete book (never renumbered when problems are filtered out). */
   index: number;
   id: string;
   fileName?: string;
@@ -57,6 +74,10 @@ export interface TsumegoCollectionProblemEntry {
   status: 'pending' | 'solved';
   /** Unified interactive variation tree: contains BOTH right moves (with dual defenses) AND wrong moves (with deep refutations & comments). */
   moves: VariationMoveNode[];
+  /** What a move missing from the tree means; absent = the exporter never said. */
+  unlistedMoves?: UnlistedMoves;
+  ruleset?: GoRuleset;
+  komi?: number;
   /** Preserved in progress exports so teachers can keep comparing original book answers after resume. */
   originalBranches?: OriginalSgfBranch[];
   /** Only included in progress/resume exports (omitted from lean Fun with Tsumego published JSON to save ~75% space). */
@@ -66,6 +87,7 @@ export interface TsumegoCollectionProblemEntry {
     elapsedMs: number;
     blackWinrate: number;
     blackScoreLead: number;
+    effectiveKomi?: number;
   };
   candidates?: AutoSolvedCandidate[];
 }
@@ -79,7 +101,24 @@ export interface FunWithTsumegoMoveNode {
   pass?: boolean;
   comment?: string;
   outcome?: VariationOutcome;
+  annotation?: MoveAnnotationTag;
+  source?: 'teacher';
   children: FunWithTsumegoMoveNode[];
+}
+
+/** Our own details, which Fun with Tsumego ignores but which make re-imports lossless. */
+export interface AcademyPuzzleDetails {
+  collectionId: string;
+  collectionTitle: string;
+  collectionAuthor?: string;
+  collectionIndex: number;
+  licenseScope: CollectionLicenseScope;
+  levels: PuzzleLevel[];
+  stage: PuzzleStage;
+  topics: PuzzleTopic[];
+  focusBox?: FocusBox;
+  ruleset?: GoRuleset;
+  komi?: number;
 }
 
 /**
@@ -98,7 +137,8 @@ export interface FunWithTsumegoPuzzle {
   whiteStones: [number, number][];
   moves: FunWithTsumegoMoveNode[];
   aiRank?: string;
-  unlistedMoves?: 'wrong' | 'uncovered';
+  unlistedMoves?: UnlistedMoves;
+  academy?: AcademyPuzzleDetails;
 }
 
 export interface TsumegoCollectionExport {
@@ -118,15 +158,6 @@ export interface TsumegoCollectionExport {
   problems: TsumegoCollectionProblemEntry[];
 }
 
-export function slugifyCollectionId(raw: string): string {
-  const clean = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, '-')
-    .replace(/^-+|-+$/g, '');
-  return clean || 'tsumego-collection';
-}
-
 const naturalCollator = new Intl.Collator(undefined, {
   numeric: true,
   sensitivity: 'base',
@@ -135,6 +166,15 @@ const naturalCollator = new Intl.Collator(undefined, {
 /** Natural numeric filename ordering so `2.sgf` precedes `10.sgf` and `001.sgf` precedes `010.sgf`. */
 export function compareSgfFileNames(a: string, b: string): number {
   return naturalCollator.compare(a, b);
+}
+
+/** Reads 一 … 九十九; null for anything else. */
+function parseChineseNumber(text: string): number | null {
+  const digit = (ch: string) => (ch === '两' ? 2 : '一二三四五六七八九'.indexOf(ch) + 1);
+  const m = /^([一二两三四五六七八九])?(十)?([一二三四五六七八九])?$/.exec(text);
+  if (!m || (!m[1] && !m[2])) return null;
+  if (!m[2]) return m[3] ? null : digit(m[1]);
+  return (m[1] ? digit(m[1]) : 1) * 10 + (m[3] ? digit(m[3]) : 0);
 }
 
 /**
@@ -146,11 +186,12 @@ export function extractVolumeKey(title: string, fileName = ''): string | null {
   const sources = [title.trim(), fileName.trim()].filter(Boolean);
   for (const src of sources) {
     const m = src.match(
-      /(?:^|[\s/\\_-])(?:(volume|vol\.?|part|chapter|book)\s*0*(\d+)|第\s*0*(\d+)\s*(卷|册|章|部))/i
+      /(?:^|[\s/\\_-])(?:volume|vol\.?|part|chapter|book)\s*0*(\d+)|第\s*(\d+|[一二两三四五六七八九十]+)\s*(卷|册|章|部)/i
     );
     if (m) {
-      if (m[2]) return `volume ${Number.parseInt(m[2], 10)}`;
-      if (m[3]) return `第${Number.parseInt(m[3], 10)}${m[4]}`;
+      if (m[1]) return `volume ${Number.parseInt(m[1], 10)}`;
+      const n = /^\d+$/.test(m[2]) ? Number.parseInt(m[2], 10) : parseChineseNumber(m[2]);
+      if (n) return `第${n}${m[3]}`;
     }
     // Also match chapter-numbered classical books like "problem 1-1, white to play" (Gokyo Shumyo 7 chapters)
     const ch = src.match(/(?:^|[\s/\\_-])problem\s*0*(\d+)\s*-\s*\d+/i);
@@ -261,6 +302,13 @@ export interface ParsedSgfSolveItem {
   boardSize: BoardSize;
   stones: Array<{ x: number; y: number; color: StoneColor }>;
   toPlay: StoneColor;
+  /** Set when the file contradicts itself about who moves first, so a teacher can check. */
+  turnConflict?: { stated: StoneColor; firstMove: StoneColor };
+  /** Only when the file states them. */
+  ruleset?: GoRuleset;
+  komi?: number;
+  /** Flaws that were repaired while reading the file. */
+  warnings?: string[];
   comment: string;
   hasExistingBranches: boolean;
   existingMoveCount: number;
@@ -274,14 +322,17 @@ export interface AutoSolvedCandidate {
   gtp: string;
   x: number;
   y: number;
-  winrate: number;
-  scoreLead: number;
-  winrateDrop: number;
-  scoreDrop: number;
+  /** Engine figures from the mover's side. Absent for lines nobody measured. */
+  winrate?: number;
+  scoreLead?: number;
+  winrateDrop?: number;
+  scoreDrop?: number;
+  visits?: number;
   /** KataGo neural-net raw policy prior (0..1) — primary signal for intuitive vs blind-spot difficulty. */
   prior?: number;
+  /** `unknown` = not checked well enough to call it right or wrong. */
   outcome: VariationOutcome;
-  annotation: MoveAnnotationTag;
+  annotation?: MoveAnnotationTag;
   pv: string[];
   /** Validated legal moves (x, y, color) starting from the candidate move. */
   moves: Array<{ x: number; y: number; color: StoneColor }>;
@@ -297,10 +348,18 @@ function cleanFileTitle(fileName: string): string {
   return base.replace(/[_-]+/g, ' ').trim() || 'Untitled SGF';
 }
 
+const errorText = (err: unknown) => (err instanceof Error ? err.message : 'Invalid SGF');
+
 export interface ParsedSgfCollectionResult {
   collectionTitle?: string;
   collectionDescription?: string;
   items: ParsedSgfSolveItem[];
+  /** 1-based place of each entry of `items` inside this file, counting unreadable problems. */
+  ordinals: number[];
+  /** How many problems the file contains, readable or not. */
+  problemCount: number;
+  /** Problems that could not be read. */
+  failedChildren: Array<{ index: number; reason: string }>;
 }
 
 /**
@@ -416,19 +475,36 @@ export function parseSgfCollectionText(
 
   // Case 1: Multi-game concatenated SGF file `(;...)(;...)...`
   if (topBlocks.length > 1) {
-    const items: ParsedSgfSolveItem[] = [];
-    for (let i = 0; i < topBlocks.length; i += 1) {
-      const sub = parseSgfCollectionText(
-        `${cleanFileTitle(fileName)}_${String(i + 1).padStart(3, '0')}.sgf`,
-        topBlocks[i],
-        `${idPrefix}-${i + 1}`
-      );
-      items.push(...sub.items);
-    }
-    return {
+    const out: ParsedSgfCollectionResult = {
       collectionTitle: cleanFileTitle(fileName),
-      items,
+      items: [],
+      ordinals: [],
+      problemCount: 0,
+      failedChildren: [],
     };
+    for (let i = 0; i < topBlocks.length; i += 1) {
+      const offset = out.problemCount;
+      try {
+        const sub = parseSgfCollectionText(
+          `${cleanFileTitle(fileName)}_${String(i + 1).padStart(3, '0')}.sgf`,
+          topBlocks[i],
+          `${idPrefix}-${i + 1}`
+        );
+        out.items.push(...sub.items);
+        out.ordinals.push(...sub.ordinals.map((n) => offset + n));
+        out.failedChildren.push(
+          ...sub.failedChildren.map((f) => ({ ...f, index: offset + f.index }))
+        );
+        out.problemCount += sub.problemCount;
+      } catch (err: unknown) {
+        out.problemCount += 1;
+        out.failedChildren.push({ index: offset + 1, reason: errorText(err) });
+      }
+    }
+    if (out.items.length === 0) {
+      throw new Error(out.failedChildren[0]?.reason ?? 'No problems found in file.');
+    }
+    return out;
   }
 
   // Case 2: Tasuki-style Book Tree — empty root + >= 2 child variations that each define AB/AW setup stones
@@ -456,17 +532,22 @@ export function parseSgfCollectionText(
     const collectionDescription = rootLines.slice(1).join(' ').slice(0, 240);
 
     const items: ParsedSgfSolveItem[] = [];
+    const ordinals: number[] = [];
+    const failedChildren: ParsedSgfCollectionResult['failedChildren'] = [];
     for (let idx = 0; idx < childBlocks.length; idx += 1) {
       const child = childBlocks[idx].trim();
       // Inject FF[4]GM[1]CA[UTF-8]SZ[..] into each standalone child problem so parseSgf parses it cleanly
       const childInner = child.slice(1, -1).trim();
-      if (!childInner.startsWith(';')) continue;
+      if (!childInner.startsWith(';')) {
+        failedChildren.push({ index: idx + 1, reason: 'Not a valid SGF variation.' });
+        continue;
+      }
       const hasSz = /(?:^|[;\s\]])SZ\[/.test(childInner);
       const hasPl = /(?:^|[;\s\]])PL\[/.test(childInner);
       const prefixProps =
         `FF[4]GM[1]CA[UTF-8]` +
         (hasSz ? '' : `SZ[${boardSize}]`) +
-        (hasPl ? '' : `PL[${defaultPl}]`);
+        (hasPl || !rootPlRaw ? '' : `PL[${defaultPl}]`);
       const normalizedChildSgf = `(;${prefixProps}${childInner.slice(1)})`;
 
       try {
@@ -480,9 +561,11 @@ export function parseSgfCollectionText(
           parsedItem.title = parsedItem.comment;
           parsedItem.comment = '';
         }
+        if (parsedItem.stones.length === 0) throw new Error('The position has no stones.');
         items.push(parsedItem);
-      } catch {
-        // Skip malformed non-problem comment nodes inside a book tree
+        ordinals.push(idx + 1);
+      } catch (err: unknown) {
+        failedChildren.push({ index: idx + 1, reason: errorText(err) });
       }
     }
 
@@ -491,6 +574,9 @@ export function parseSgfCollectionText(
         collectionTitle,
         collectionDescription,
         items,
+        ordinals,
+        problemCount: childBlocks.length,
+        failedChildren,
       };
     }
   }
@@ -498,6 +584,9 @@ export function parseSgfCollectionText(
   // Case 3: Standard single-problem SGF
   return {
     items: [parseUnansweredSgfItem(fileName, singleBlock, idPrefix)],
+    ordinals: [1],
+    problemCount: 1,
+    failedChildren: [],
   };
 }
 
@@ -519,33 +608,44 @@ function pointToGtp(x: number, y: number, boardSize: number): string {
   return `${col}${boardSize - y}`;
 }
 
-function inferOriginalBranchOutcome(
-  comment: string,
-  extraProps: Record<string, string[]> | undefined,
-  isFirstBranch: boolean
-): VariationOutcome {
-  const lower = comment.toLowerCase();
-  const hasExplicitRight =
-    /正解图|正解|正确|正着|妙手/.test(comment) ||
-    /\b(right|correct|solved|solution|best)\b/.test(lower) ||
-    Boolean(extraProps?.TE || extraProps?.IT);
-  const hasExplicitWrong =
-    /失败图|失败|错解|错误|不行|恶手|坏着/.test(comment) ||
-    /\b(wrong|fail|failure|incorrect|mistake|bad)\b/.test(lower) ||
-    Boolean(extraProps?.BM);
-  const isVariationOnly = /变化图|参考图|变化/.test(comment) || /\bvariation\b/.test(lower);
+const RIGHT_WORDS = /正解|正确|正着|妙手|\b(?:right|correct|solved|solution|best)\b|\brichtig\b/i;
+const WRONG_WORDS =
+  /失败|错解|错误|不行|恶手|坏着|败着|(?:不|非|不是|并非)\s*(?:正解|正确|正着)|\b(?:wrong|fail|failure|fails|incorrect|mistake|bad)\b|\bnot (?:right|correct)\b|\bfalsch\b/i;
 
-  // If a branch explicitly declares itself 正解图/正解/RIGHT even while explaining opponent's mistake
-  // (e.g. "正解：白若错误则黑活"), explicit right header wins unless explicit failure title leads!
-  if (hasExplicitRight && !/^(?:失败|错解|错误|wrong|fail)/i.test(comment.trim())) {
-    return 'right';
+/**
+ * Judges a line of the original book from the point of view of the side that solves the problem.
+ * Praise or blame for the OTHER side's moves says nothing about whether the line is the answer:
+ * "黑1错误，白2正着" is a failure diagram for Black.
+ */
+export function inferOriginalBranchOutcome(params: {
+  comment: string;
+  /** Side that plays the first move of the line. */
+  solver: StoneColor;
+  marks: ReadonlyArray<{ color: StoneColor; good: boolean; bad: boolean }>;
+  isFirstBranch: boolean;
+}): VariationOutcome {
+  const { solver, marks, isFirstBranch } = params;
+  const comment = params.comment.trim();
+  // A caption at the start names the diagram and outranks the explanation that follows it.
+  if (/^(?:失败|错解|错误|wrong|fail|falsch)/i.test(comment)) return 'wrong';
+  if (/^(?:正解|正确|right|correct|solution|richtig)/i.test(comment)) return 'right';
+  const isSideLine = /^(?:变化|参考|variation|reference|variante)/i.test(comment);
+
+  let praised = false;
+  let blamed = false;
+  for (const clause of comment.split(/[，。；！？,.;!?\n·]+/)) {
+    const side = /黑|\bblack\b|\bschwarz\b/i.exec(clause);
+    const otherSide = /白|\bwhite\b|\bwei(?:ß|ss)\b/i.exec(clause);
+    const first =
+      side && otherSide ? (side.index < otherSide.index ? 'B' : 'W') : side ? 'B' : otherSide ? 'W' : null;
+    if (first !== null && first !== solver) continue;
+    if (WRONG_WORDS.test(clause)) blamed = true;
+    else if (RIGHT_WORDS.test(clause)) praised = true;
   }
-  if (hasExplicitWrong) {
-    return 'wrong';
-  }
-  if (isVariationOnly) {
-    return 'unknown';
-  }
+  const own = marks.filter((m) => m.color === solver);
+  if (blamed || own.some((m) => m.bad)) return 'wrong';
+  if (isSideLine) return 'unknown';
+  if (praised || own.some((m) => m.good)) return 'right';
   return isFirstBranch ? 'right' : 'unknown';
 }
 
@@ -570,7 +670,7 @@ function extractOriginalSgfBranches(
     moves: Array<{ x: number; y: number; color: StoneColor }>,
     pv: string[],
     comments: string[],
-    lastProps: Record<string, string[]> | undefined,
+    marks: Array<{ color: StoneColor; good: boolean; bad: boolean }>,
     depth: number
   ) {
     if (branches.length >= MAX_BRANCHES) return;
@@ -580,7 +680,7 @@ function extractOriginalSgfBranches(
     const nextMoves = [...moves];
     const nextPv = [...pv];
     const nextComments = [...comments];
-    const nextProps = node.sgfProperties ?? lastProps;
+    const nextMarks = [...marks];
 
     const nodeName = node.sgfProperties?.N?.[0]?.trim();
     if (nodeName) nextComments.push(nodeName);
@@ -589,13 +689,17 @@ function extractOriginalSgfBranches(
     if (node.move && node.move.type === 'play') {
       nextMoves.push({ x: node.move.x, y: node.move.y, color: node.move.color });
       nextPv.push(pointToGtp(node.move.x, node.move.y, metadata.boardSize));
+      const props = node.sgfProperties;
+      nextMarks.push({
+        color: node.move.color,
+        good: Boolean(props?.TE || props?.IT),
+        bad: Boolean(props?.BM),
+      });
     }
 
     if (node.children.length === 0 || depth >= 20) {
       if (nextMoves.length > 0) {
-        const joinedComment = Array.from(new Set(nextComments))
-          .join(' · ')
-          .slice(0, 180);
+        const fullComment = Array.from(new Set(nextComments)).join(' · ');
         const idx = branches.length;
         branches.push({
           label: nodeName && nodeName.length <= 16 ? nodeName : `#${idx + 1}`,
@@ -604,12 +708,13 @@ function extractOriginalSgfBranches(
           firstY: nextMoves[0].y,
           moves: nextMoves,
           pv: nextPv,
-          comment: joinedComment,
-          hintOutcome: inferOriginalBranchOutcome(
-            joinedComment,
-            nextProps,
-            idx === 0
-          ),
+          comment: fullComment.slice(0, 180),
+          hintOutcome: inferOriginalBranchOutcome({
+            comment: fullComment,
+            solver: nextMoves[0].color,
+            marks: nextMarks,
+            isFirstBranch: idx === 0,
+          }),
         });
       }
       return;
@@ -619,13 +724,13 @@ function extractOriginalSgfBranches(
     const maxFanout = nextMoves.length === 0 ? 12 : 3;
     const kids = node.children.slice(0, maxFanout);
     for (const kidId of kids) {
-      collect(kidId, nextMoves, nextPv, nextComments, nextProps, depth + 1);
+      collect(kidId, nextMoves, nextPv, nextComments, nextMarks, depth + 1);
       if (branches.length >= MAX_BRANCHES) break;
     }
   }
 
   for (const childId of anchor.children.slice(0, 12)) {
-    collect(childId, [], [], [], undefined, 0);
+    collect(childId, [], [], [], [], 0);
     if (branches.length >= MAX_BRANCHES) break;
   }
   return branches;
@@ -634,13 +739,15 @@ function extractOriginalSgfBranches(
 export type ComparisonVerdict = 'match' | 'diff' | 'none';
 
 /**
- * Compares the uploaded SGF's primary original answer first move against KataGo's right candidates.
+ * Compares the FIRST MOVE of the book's answer with the computed right candidates.
+ * A match says nothing about the rest of the line.
  */
 export function compareOriginalWithKataGo(
   originalBranches: readonly OriginalSgfBranch[] | undefined,
   kataCandidates: readonly AutoSolvedCandidate[]
 ): {
   verdict: ComparisonVerdict;
+  firstMoveMatch: boolean;
   originalPrimary: OriginalSgfBranch | null;
   matchedKataIndex: number;
   originalInKataCandidate: AutoSolvedCandidate | null;
@@ -648,6 +755,7 @@ export function compareOriginalWithKataGo(
   if (!originalBranches || originalBranches.length === 0 || kataCandidates.length === 0) {
     return {
       verdict: 'none',
+      firstMoveMatch: false,
       originalPrimary: originalBranches?.[0] ?? null,
       matchedKataIndex: -1,
       originalInKataCandidate: null,
@@ -664,6 +772,7 @@ export function compareOriginalWithKataGo(
   if (hitIdx >= 0) {
     return {
       verdict: 'match',
+      firstMoveMatch: true,
       originalPrimary: primary,
       matchedKataIndex: hitIdx,
       originalInKataCandidate: kataRights[hitIdx],
@@ -677,10 +786,21 @@ export function compareOriginalWithKataGo(
 
   return {
     verdict: 'diff',
+    firstMoveMatch: false,
     originalPrimary: primary,
     matchedKataIndex: -1,
     originalInKataCandidate: foundAnywhere,
   };
+}
+
+/** "黑先" / "White to play" in a caption. "黑先手" (Black keeps sente) is not a turn marker. */
+function turnFromText(text: string): StoneColor | undefined {
+  const m =
+    /([黑白])先(?!手|后|後)|\b(black|white)\s+to\s+(?:play|move|live|kill|win)\b|\b(schwarz|wei(?:ß|ss))\s+am\s+zug/iu.exec(
+      text
+    );
+  if (!m) return undefined;
+  return /^(?:黑|black|schwarz)$/i.test(m[1] ?? m[2] ?? m[3]) ? 'B' : 'W';
 }
 
 /**
@@ -693,28 +813,27 @@ export function parseUnansweredSgfItem(
   idPrefix = 'autosolve'
 ): ParsedSgfSolveItem {
   const cleaned = sgfText.replace(/^\uFEFF/, '').trim();
-  const parsed = parseSgf(cleaned);
-  const { tree, metadata } = parsed;
+  const parsed = parseSgf(cleaned, { lenient: true });
+  const { tree, metadata, declared } = parsed;
   const root = tree.nodes[tree.rootNodeId];
+
+  // The position may be spread over several nodes before the first move (header-only roots,
+  // Black and White stones in separate nodes). Take every one of them.
   let anchor = root;
-  let anchorPos = getNodePosition(tree, anchor.id, {
-    allowResumeAfterPasses: true,
-  });
-  let stones = extractStonesFromPosition(anchorPos);
-
-  // Support classical Chinese SGFs (e.g. MultiGo 官子谱) where root is header-only
-  // and child node(s) hold AB/AW setup stones before the solution branches begin!
-  while (stones.length === 0 && anchor.children.length === 1) {
-    const next = tree.nodes[anchor.children[0]];
+  let statedTurn: StoneColor | undefined = declared.rootToPlay;
+  for (let cursor = root; cursor.children.length === 1; ) {
+    const next = tree.nodes[cursor.children[0]];
     if (!next || next.move) break;
-    anchor = next;
-    anchorPos = getNodePosition(tree, anchor.id, {
-      allowResumeAfterPasses: true,
-    });
-    stones = extractStonesFromPosition(anchorPos);
+    cursor = next;
+    if (next.setup || next.toPlay) anchor = next;
+    if (next.toPlay) statedTurn = next.toPlay;
   }
+  const anchorPos = getNodePosition(tree, anchor.id, { allowResumeAfterPasses: true });
+  let stones = extractStonesFromPosition(anchorPos);
+  statedTurn ??= turnFromText(`${root.sgfProperties?.GN?.[0] ?? ''}\n${root.comment ?? ''}\n${anchor.comment ?? ''}`);
 
-  let toPlay: StoneColor = anchor.toPlay ?? root.toPlay ?? anchorPos.toPlay ?? 'B';
+  let toPlay: StoneColor = statedTurn ?? anchorPos.toPlay ?? 'B';
+  let turnConflict: ParsedSgfSolveItem['turnConflict'];
 
   const allNodes = Object.values(tree.nodes);
   const moveNodes = allNodes.filter((n) => n.id !== root.id && Boolean(n.move));
@@ -740,15 +859,16 @@ export function parseUnansweredSgfItem(
       const extracted = extractOriginalSgfBranches(parsed, anchor.id);
       if (extracted.length > 0) {
         originalBranches = extracted;
-        // Classical Chinese SGF books (e.g. 官子谱) frequently leave a stale default `PL[B]`
-        // header even when move 1 is `;W[rh]`. Prefer the primary right branch's first move color!
-        const primaryBranch =
-          extracted.find((b) => b.hintOutcome === 'right') ?? extracted[0];
-        if (primaryBranch.moves[0]?.color) {
-          toPlay = primaryBranch.moves[0].color;
+        // Old books often carry a stale `PL[B]` although the answer starts with White. The
+        // answer wins over the header, but the contradiction is reported, never hidden.
+        const answer = extracted.find((b) => b.hintOutcome === 'right');
+        const firstMove = (answer ?? extracted[0]).moves[0].color;
+        if (statedTurn && statedTurn !== firstMove) {
+          turnConflict = { stated: statedTurn, firstMove };
         }
+        if (answer || !statedTurn) toPlay = firstMove;
       }
-    } else if (!anchor.toPlay && !root.toPlay && anchor.children.length > 0) {
+    } else if (!statedTurn && anchor.children.length > 0) {
       const firstChild = tree.nodes[anchor.children[0]];
       if (firstChild?.move?.color) {
         toPlay = firstChild.move.color;
@@ -770,7 +890,14 @@ export function parseUnansweredSgfItem(
     boardSize: metadata.boardSize,
     stones,
     toPlay,
-    comment: root.comment?.trim() ?? '',
+    ...(turnConflict ? { turnConflict } : {}),
+    ...(declared.ruleset ? { ruleset: declared.ruleset } : {}),
+    // The analysis service accepts -50..50; anything else in a problem file is a typo.
+    ...(declared.komi !== undefined && Math.abs(declared.komi) <= 50
+      ? { komi: declared.komi }
+      : {}),
+    ...(parsed.warnings.length > 0 ? { warnings: parsed.warnings } : {}),
+    comment: root.comment?.trim() || anchor.comment?.trim() || '',
     hasExistingBranches:
       hasBranches || (stones.length > 0 && moveNodes.length > 0),
     existingMoveCount: moveNodes.length,
@@ -866,11 +993,14 @@ export function validatePvMoves(
   return out;
 }
 
+/** Largest losses at which a second move still counts as equally good. */
+const ALSO_RIGHT_MAX_SCORE_DROP = 1.0;
+const ALSO_RIGHT_MAX_WINRATE_DROP = 10.0;
+
 /**
- * Classifies KataGo's top candidate moves into structured 正解 (`right`) and 错解 (`wrong`) candidates.
- * - #1 move is always marked `right` (`best_move`).
- * - Secondary move within <= 3.0% winrate drop AND <= 1.5 pt score drop is also marked `right` (`good_move`).
- * - Secondary moves dropping > 3.0% winrate or > 1.5 pts are marked `wrong` (`bad_move`).
+ * Turns the service's candidate moves into right / wrong / unknown first moves.
+ * The order is the service's (never re-sorted here). Only moves that were searched well enough
+ * are judged: anything else stays `unknown` for a teacher to check, including the first one.
  */
 export function extractCandidatesFromKataGo(
   boardSize: BoardSize,
@@ -879,71 +1009,48 @@ export function extractCandidatesFromKataGo(
   bestMoves: readonly LivePositionBestMove[],
   maxPlies = 18
 ): AutoSolvedCandidate[] {
-  if (bestMoves.length === 0) return [];
+  const maxVisits = Math.max(0, ...bestMoves.map((m) => m.visits ?? 0));
+  // Services older than the `verified` flag only report visits (or nothing at all).
+  const isVerified = (m: LivePositionBestMove) =>
+    m.verified ??
+    (maxVisits === 0 || (m.visits ?? 0) >= Math.max(12, Math.floor(maxVisits * 0.08)));
 
-  // Re-order by exact local expected points (`scoreLead`) first (tie-breaking within 0.3 pts by winrate),
-  // while NEVER allowing an unverified 1-5 visit MCTS hallucination to outrank deeply-verified moves!
-  const maxVisits = bestMoves.reduce(
-    (best, m) => (typeof m.visits === 'number' && m.visits > best ? m.visits : best),
-    0
-  );
-  const minVerifiedVisits = maxVisits > 0 ? Math.max(12, Math.floor(maxVisits * 0.08)) : 0;
-  const orderedMoves = [...bestMoves].sort((a, b) => {
-    if (minVerifiedVisits > 0) {
-      const aOk = (a.visits ?? maxVisits) >= minVerifiedVisits ? 0 : 1;
-      const bOk = (b.visits ?? maxVisits) >= minVerifiedVisits ? 0 : 1;
-      if (aOk !== bOk) return aOk - bOk;
-    }
-    const bucketDiff = Math.round(b.scoreLead / 0.3) - Math.round(a.scoreLead / 0.3);
-    if (bucketDiff !== 0) return bucketDiff;
-    if (b.scoreLead !== a.scoreLead) return b.scoreLead - a.scoreLead;
-    return b.winrate - a.winrate;
-  });
-
-  const top = orderedMoves[0];
   const seen = new Set<string>();
   const out: AutoSolvedCandidate[] = [];
+  let top: LivePositionBestMove | null = null;
 
-  for (let i = 0; i < orderedMoves.length; i += 1) {
-    const m = orderedMoves[i];
+  bestMoves.forEach((m, i) => {
     const coordKey = `${m.x},${m.y}`;
-    if (seen.has(coordKey)) continue;
+    if (seen.has(coordKey)) return;
     seen.add(coordKey);
 
     const pvList = m.pv && m.pv.length > 0 ? m.pv : [m.gtp];
     const moves = validatePvMoves(boardSize, stones, toPlay, pvList, maxPlies);
-    if (moves.length === 0) continue;
+    if (moves.length === 0) return;
 
-    const winrateDrop = Math.max(0, Number((top.winrate - m.winrate).toFixed(1)));
-    const scoreDrop = Math.max(
-      0,
-      Number((top.scoreLead - m.scoreLead).toFixed(1))
-    );
-
-    const isTop = out.length === 0;
-    const isVerified =
-      minVerifiedVisits === 0 || (m.visits ?? maxVisits) >= minVerifiedVisits;
-    // On a local tsumego/yose board, scoreDrop <= 1.0 pt is genuinely co-optimal ONLY for search-verified moves.
-    const isAlsoGood =
-      !isTop && isVerified && scoreDrop <= 1.0 && winrateDrop <= 10.0;
-    const outcome: VariationOutcome = isTop || isAlsoGood ? 'right' : 'wrong';
-    const annotation: MoveAnnotationTag = isTop
-      ? 'best'
-      : isAlsoGood
-        ? 'good'
-        : 'bad';
-
-    const extraMoves: Array<Array<{ x: number; y: number; color: StoneColor }>> = [];
-    const extraPvs: string[][] = [];
-    if (Array.isArray(m.extraPvs)) {
-      for (const epv of m.extraPvs) {
-        const validated = validatePvMoves(boardSize, stones, toPlay, epv, maxPlies);
-        if (validated.length >= 2) {
-          extraMoves.push(validated);
-          extraPvs.push(validated.map((_, idx) => epv[idx] ?? ''));
-        }
+    let outcome: VariationOutcome = 'unknown';
+    let annotation: MoveAnnotationTag | undefined;
+    if (isVerified(m)) {
+      if (!top) {
+        top = m;
+        outcome = 'right';
+        annotation = 'best';
+      } else {
+        const closeEnough =
+          top.scoreLead - m.scoreLead <= ALSO_RIGHT_MAX_SCORE_DROP &&
+          top.winrate - m.winrate <= ALSO_RIGHT_MAX_WINRATE_DROP;
+        outcome = closeEnough ? 'right' : 'wrong';
+        annotation = closeEnough ? 'good' : 'bad';
       }
     }
+
+    const extraMoves: Array<Array<{ x: number; y: number; color: StoneColor }>> = [];
+    for (const epv of m.extraPvs ?? []) {
+      const validated = validatePvMoves(boardSize, stones, toPlay, epv, maxPlies);
+      if (validated.length >= 2) extraMoves.push(validated);
+    }
+    const gtps = (line: ReadonlyArray<{ x: number; y: number }>) =>
+      line.map((p) => pointToGtp(p.x, p.y, boardSize));
 
     out.push({
       id: `cand-${i}-${m.gtp}`,
@@ -952,21 +1059,18 @@ export function extractCandidatesFromKataGo(
       y: m.y,
       winrate: m.winrate,
       scoreLead: m.scoreLead,
-      winrateDrop,
-      scoreDrop,
-      ...(typeof m.prior === 'number' && Number.isFinite(m.prior)
-        ? { prior: m.prior }
-        : {}),
+      ...(typeof m.prior === 'number' && Number.isFinite(m.prior) ? { prior: m.prior } : {}),
+      ...(typeof m.visits === 'number' ? { visits: m.visits } : {}),
       outcome,
-      annotation,
-      pv: moves.map((_, idx) => pvList[idx] ?? ''),
+      ...(annotation ? { annotation } : {}),
+      pv: gtps(moves),
       moves,
-      ...(extraPvs.length > 0 ? { extraPvs, extraMoves } : {}),
-      ...(m.deepRefuted ? { deepRefuted: true } : {}),
+      ...(extraMoves.length > 0 ? { extraPvs: extraMoves.map(gtps), extraMoves } : {}),
+      ...(m.deepRefuted && outcome === 'wrong' ? { deepRefuted: true } : {}),
     });
-  }
+  });
 
-  return out;
+  return withDrops(out);
 }
 
 export interface EstimatedDifficultyResult {
@@ -1045,7 +1149,7 @@ export function estimateKataGoDifficulty(params: {
     0
   );
   const temptingWrongCount = wrongs.filter(
-    (w) => (typeof w.prior === 'number' ? w.prior >= 0.1 : w.scoreDrop >= 6)
+    (w) => (typeof w.prior === 'number' ? w.prior >= 0.1 : (w.scoreDrop ?? 0) >= 6)
   ).length;
 
   if (topPrior !== null && maxWrongPrior > topPrior) {
@@ -1112,13 +1216,31 @@ export function estimateKataGoDifficulty(params: {
   };
 }
 
+/** Everything a problem's answers need: the tree if there is one, else the fresh candidates. */
+function answerTree(
+  item: { moves?: readonly VariationMoveNode[]; candidates: readonly AutoSolvedCandidate[] },
+  locale: 'zh' | 'en' | 'de'
+): VariationMoveNode[] {
+  return item.moves ? [...item.moves] : treeFromCandidates(item.candidates, locale);
+}
+
+function treePoints(nodes: readonly VariationMoveNode[]): Array<{ x: number; y: number }> {
+  return nodes.flatMap((n) => [
+    ...(n.pass || n.x === undefined || n.y === undefined ? [] : [{ x: n.x, y: n.y }]),
+    ...treePoints(n.children),
+  ]);
+}
+
 /**
- * Builds a complete `AuthorDraftPuzzle` (with `rightMoves`, `wrongMoves`, and unified `moves` tree)
- * from a parsed SGF item + teacher-reviewed KataGo candidates + metadata tags.
+ * Builds a pool-ready `AuthorDraftPuzzle` from a problem and its answer tree.
+ * It is only `ready` when at least one first move is a confirmed answer.
  */
 export function buildDraftFromSolvedCandidates(params: {
   item: ParsedSgfSolveItem;
   candidates: readonly AutoSolvedCandidate[];
+  /** The full answer tree. Falls back to a tree built from `candidates`. */
+  moves?: readonly VariationMoveNode[];
+  unlistedMoves?: UnlistedMoves;
   kataResult?: LivePositionCheckResult | null;
   title?: string;
   objective?: string;
@@ -1131,97 +1253,25 @@ export function buildDraftFromSolvedCandidates(params: {
     title: string;
     author?: string;
     index: number;
+    licenseScope?: CollectionLicenseScope;
+    /** ID the problem already has; keeps lectures that reference it intact. */
+    problemId?: string;
   };
   locale?: 'zh' | 'en' | 'de';
 }): AuthorDraftPuzzle {
-  const {
-    item,
-    candidates,
-    kataResult,
-    levels,
-    stage,
-    topics,
-    locale = 'zh',
-  } = params;
+  const { item, candidates, kataResult, levels, stage, topics, collection, locale = 'zh' } = params;
   const activeLevels: PuzzleLevel[] =
     levels.length > 0 ? [...levels] : ['beginner'];
   const activeTopics: PuzzleTopic[] =
     topics.length > 0 ? [...topics] : ['死活'];
 
-  const rightMoves: PuzzleAnswer[] = [];
-  const wrongMoves: PuzzleAnswer[] = [];
-
-  candidates.forEach((c, idx) => {
-    const label = String.fromCharCode(65 + idx);
-    const note =
-      c.outcome === 'right'
-        ? idx === 0
-          ? `正解 ${label}（胜率 ${c.winrate.toFixed(1)}%，目数 ${c.scoreLead >= 0 ? '+' : ''}${c.scoreLead.toFixed(1)}）`
-          : `同样可行 ${label}（胜率 ${c.winrate.toFixed(1)}%，仅差 ${c.scoreDrop.toFixed(1)} 目）`
-        : `常见错解 ${label}（胜率 ${c.winrate.toFixed(1)}%，亏 ${c.scoreDrop.toFixed(1)} 目）`;
-
-    const ans: PuzzleAnswer = {
-      x: c.x,
-      y: c.y,
-      gtp: c.gtp,
-      pv: c.pv.filter(Boolean),
-      winrate: Number(c.winrate.toFixed(1)),
-      scoreLead: c.scoreLead,
-      scoreDrop: c.scoreDrop,
-      note,
-    };
-
-    if (c.outcome === 'right') rightMoves.push(ans);
-    else wrongMoves.push(ans);
-  });
-
-  let moves = buildUnifiedMoveTree({
-    boardSize: item.boardSize,
-    toPlay: item.toPlay,
-    rightMoves,
-    wrongMoves,
-  });
-
-  // Merge any additional opponent resistance branches (from expandTree) into the unified tree
-  for (const c of candidates) {
-    if (!c.extraMoves || c.extraMoves.length === 0) continue;
-    for (const seq of c.extraMoves) {
-      moves = mergeSequenceIntoTree(
-        moves,
-        seq.map((m) => ({ type: 'play' as const, x: m.x, y: m.y, color: m.color })),
-        {
-          outcome: c.outcome,
-          annotation: c.annotation,
-          source: 'ai',
-          comment:
-            c.outcome === 'right'
-              ? `正解变化图（对手另一路抵抗 ${c.gtp}）`
-              : `错解反击变化图`,
-        }
-      );
-    }
-  }
-
-  const allExtraPts = candidates.flatMap((c) =>
-    c.moves.map((m) => ({ x: m.x, y: m.y }))
-  );
+  const moves = answerTree(params, locale);
+  const { rightMoves, wrongMoves } = answersFromTree(item.boardSize, moves, candidates);
   const focusBox =
     params.customFocusBox ??
-    computeAutoFocusBox(item.boardSize, item.stones, allExtraPts);
+    computeAutoFocusBox(item.boardSize, item.stones, treePoints(moves));
 
-  const turnLabel =
-    item.toPlay === 'B'
-      ? locale === 'de'
-        ? 'Schwarz am Zug'
-        : locale === 'en'
-          ? 'Black to play'
-          : '黑先'
-      : locale === 'de'
-        ? 'Weiß am Zug'
-        : locale === 'en'
-          ? 'White to play'
-          : '白先';
-
+  const turnLabel = TURN_LABELS[locale][item.toPlay];
   const defaultObjective =
     params.objective?.trim() ||
     item.comment ||
@@ -1231,19 +1281,18 @@ export function buildDraftFromSolvedCandidates(params: {
         ? `${turnLabel}: Find the best move.`
         : `${turnLabel}：请找出最佳一手。`);
 
-  const top = candidates[0];
-  const aiSummary = top
-    ? kataResult
-      ? `正解 ${top.gtp}（${kataResult.engine.toUpperCase()} ${kataResult.visits}v，先手胜率 ${top.winrate.toFixed(1)}%，目数 ${top.scoreLead >= 0 ? '+' : ''}${top.scoreLead.toFixed(1)}）`
-      : `正解 ${top.gtp}（先手胜率 ${top.winrate.toFixed(1)}%，目数 ${top.scoreLead >= 0 ? '+' : ''}${top.scoreLead.toFixed(1)}）`
-    : undefined;
-
-  const deterministicId = params.collection
-    ? `book-${slugifyCollectionId(params.collection.id)}-${String(params.collection.index).padStart(4, '0')}`
-    : `sgfsolve-${item.id}`;
+  const main = rightMoves[0];
+  const mainLabel = { zh: '正解', en: 'Answer:', de: 'Lösung:' }[locale];
+  const summary = main && 'x' in main ? `${mainLabel} ${main.gtp}` : undefined;
 
   return {
-    id: deterministicId,
+    id: collection
+      ? toPoolProblemId(
+          collection.problemId ??
+            resolveProblemId(undefined, collection.id, collection.index),
+          collection.id
+        )
+      : `sgfsolve-${item.id}`,
     title: params.title?.trim() || item.title,
     kind: 'puzzle',
     boardSize: item.boardSize,
@@ -1253,10 +1302,11 @@ export function buildDraftFromSolvedCandidates(params: {
     rightMoves,
     wrongMoves,
     moves,
-    aiSummary,
-    explanation: aiSummary,
+    ...(params.unlistedMoves ? { unlistedMoves: params.unlistedMoves } : {}),
+    aiSummary: summary,
+    explanation: summary,
     focusBox,
-    scoreLead: top?.scoreLead,
+    scoreLead: main?.scoreLead,
     ownershipMap: kataResult?.ownershipMap ?? undefined,
     level: activeLevels[0],
     levels: activeLevels,
@@ -1266,19 +1316,28 @@ export function buildDraftFromSolvedCandidates(params: {
     sourceGame: item.fileName,
     sourceCategory: 'teacher',
     poolSection: 'classical',
-    ...(params.collection
+    ...(collection
       ? {
-          collectionId: params.collection.id,
-          collectionTitle: params.collection.title,
-          ...(params.collection.author?.trim()
-            ? { collectionAuthor: params.collection.author.trim() }
+          collectionId: slugifyCollectionId(collection.id),
+          collectionTitle: collection.title,
+          ...(collection.author?.trim()
+            ? { collectionAuthor: collection.author.trim() }
             : {}),
-          collectionIndex: params.collection.index,
+          collectionIndex: collection.index,
+          ...(collection.licenseScope
+            ? { licenseScope: collection.licenseScope, isOriginal: false as const }
+            : {}),
         }
       : {}),
-    status: 'ready',
+    status: hasRightAnswer(moves) ? 'ready' : 'draft',
   };
 }
+
+const TURN_LABELS: Record<'zh' | 'en' | 'de', Record<StoneColor, string>> = {
+  zh: { B: '黑先', W: '白先' },
+  en: { B: 'Black to play', W: 'White to play' },
+  de: { B: 'Schwarz am Zug', W: 'Weiß am Zug' },
+};
 
 export interface CollectionBuildItemInput {
   parsed: ParsedSgfSolveItem;
@@ -1290,6 +1349,13 @@ export interface CollectionBuildItemInput {
   customFocusBox?: FocusBox | null;
   kataResult: LivePositionCheckResult | null;
   candidates: readonly AutoSolvedCandidate[];
+  /** The full answer tree (source of truth). Falls back to a tree built from `candidates`. */
+  moves?: readonly VariationMoveNode[];
+  unlistedMoves?: UnlistedMoves;
+  /** 1-based place in the complete book; defaults to the position in `items`. */
+  collectionIndex?: number;
+  /** Set for problems that were imported with an ID. */
+  assignedId?: AssignedProblemId;
 }
 
 /**
@@ -1307,108 +1373,26 @@ export function buildCollectionExport(params: {
   const colId = slugifyCollectionId(meta.id || meta.title);
   const colTitle = meta.title.trim() || colId;
 
-  const filtered = onlySolved
-    ? items.filter((it) => it.candidates.length > 0)
-    : items;
-
-  const problems: TsumegoCollectionProblemEntry[] = filtered.map((it, idx) => {
-    const seq = idx + 1;
-    const padded = String(seq).padStart(3, '0');
-    const isSolved = it.candidates.length > 0;
-
-    const rightMoves: PuzzleAnswer[] = [];
-    const wrongMoves: PuzzleAnswer[] = [];
-    it.candidates.forEach((c, cIdx) => {
-      const label = String.fromCharCode(65 + cIdx);
-      const replyGtp = c.pv[1];
-      const note =
-        c.outcome === 'right'
-          ? cIdx === 0
-            ? `正解 ${label}（胜率 ${c.winrate.toFixed(1)}%，目数 ${c.scoreLead >= 0 ? '+' : ''}${c.scoreLead.toFixed(1)}）`
-            : `同样可行 ${label}（胜率 ${c.winrate.toFixed(1)}%，仅差 ${c.scoreDrop.toFixed(1)} 目）`
-          : replyGtp
-            ? `错解 ${label}：下 ${c.gtp} 会遭对手反击 ${replyGtp}（亏 ${c.scoreDrop.toFixed(1)} 目${c.deepRefuted ? '，精算反击图' : ''}）`
-            : `常见错解 ${label}（胜率 ${c.winrate.toFixed(1)}%，亏 ${c.scoreDrop.toFixed(1)} 目）`;
-
-      const ans: PuzzleAnswer = {
-        x: c.x,
-        y: c.y,
-        gtp: c.gtp,
-        pv: c.pv.filter(Boolean),
-        winrate: Number(c.winrate.toFixed(1)),
-        scoreLead: c.scoreLead,
-        scoreDrop: c.scoreDrop,
-        note,
-      };
-      if (c.outcome === 'right') rightMoves.push(ans);
-      else wrongMoves.push(ans);
-    });
-
-    let moves = isSolved
-      ? buildUnifiedMoveTree({
-          boardSize: it.parsed.boardSize,
-          toPlay: it.parsed.toPlay,
-          rightMoves,
-          wrongMoves,
-        })
-      : [];
-
-    if (isSolved) {
-      for (const c of it.candidates) {
-        if (!c.extraMoves || c.extraMoves.length === 0) continue;
-        for (const seqMoves of c.extraMoves) {
-          moves = mergeSequenceIntoTree(
-            moves,
-            seqMoves.map((m) => ({
-              type: 'play' as const,
-              x: m.x,
-              y: m.y,
-              color: m.color,
-            })),
-            {
-              outcome: c.outcome,
-              annotation: c.annotation,
-              source: 'ai',
-              comment:
-                c.outcome === 'right'
-                  ? `正解变化图（对手另一路抵抗）`
-                  : `错解反击变化图`,
-            }
-          );
-        }
-      }
-    }
-
-    const extraPts = it.candidates.flatMap((c) =>
-      c.moves.map((m) => ({ x: m.x, y: m.y }))
-    );
+  const problems: TsumegoCollectionProblemEntry[] = [];
+  items.forEach((it, position) => {
+    const moves = answerTree(it, locale);
+    const isSolved = moves.length > 0;
+    if (onlySolved && !isSolved) return;
+    // Counted over the whole book, so leaving problems out never renumbers the others.
+    const seq = it.collectionIndex ?? position + 1;
     const focusBox =
       it.customFocusBox ??
-      computeAutoFocusBox(it.parsed.boardSize, it.parsed.stones, extraPts);
+      computeAutoFocusBox(it.parsed.boardSize, it.parsed.stones, treePoints(moves));
 
-    const turnLabel =
-      it.parsed.toPlay === 'B'
-        ? locale === 'de'
-          ? 'Schwarz am Zug'
-          : locale === 'en'
-            ? 'Black to play'
-            : '黑先'
-        : locale === 'de'
-          ? 'Weiß am Zug'
-          : locale === 'en'
-            ? 'White to play'
-            : '白先';
-
-    // Lean published export (`onlySolved === true`) omits redundant candidates/rawSgf/fileName/engine (~75% smaller!).
-    // Progress export (`onlySolved === false`) keeps compact `candidates` + `engine` so admin can resume later.
-    return {
+    // Progress exports also keep the engine figures and the book's own lines, to resume later.
+    problems.push({
       index: seq,
-      id: `${colId}-${padded}`,
+      id: resolveProblemId(it.assignedId, colId, seq),
       ...(!onlySolved ? { fileName: it.parsed.fileName } : {}),
       title: it.title.trim() || `${colTitle} #${seq}`,
       boardSize: it.parsed.boardSize,
       toPlay: it.parsed.toPlay,
-      objective: it.objective.trim() || turnLabel,
+      objective: it.objective.trim() || TURN_LABELS[locale][it.parsed.toPlay],
       stones: it.parsed.stones.map((s) => ({ x: s.x, y: s.y, color: s.color })),
       ...(focusBox ? { focusBox } : {}),
       levels: it.levels.length > 0 ? [...it.levels] : ['1d-3d'],
@@ -1416,6 +1400,9 @@ export function buildCollectionExport(params: {
       topics: it.topics.length > 0 ? [...it.topics] : ['死活'],
       status: isSolved ? 'solved' : 'pending',
       moves,
+      ...(it.unlistedMoves ? { unlistedMoves: it.unlistedMoves } : {}),
+      ...(it.parsed.ruleset ? { ruleset: it.parsed.ruleset } : {}),
+      ...(it.parsed.komi !== undefined ? { komi: it.parsed.komi } : {}),
       ...(!onlySolved && it.parsed.originalBranches?.length
         ? { originalBranches: it.parsed.originalBranches }
         : {}),
@@ -1427,27 +1414,14 @@ export function buildCollectionExport(params: {
               elapsedMs: it.kataResult.elapsedMs,
               blackWinrate: it.kataResult.blackWinrate,
               blackScoreLead: it.kataResult.blackScoreLead,
+              ...(it.kataResult.effectiveKomi !== undefined
+                ? { effectiveKomi: it.kataResult.effectiveKomi }
+                : {}),
             },
           }
         : {}),
-      ...(!onlySolved
-        ? {
-            candidates: it.candidates.map((c) => ({
-              ...c,
-              pv: [...c.pv],
-              moves: c.moves.map((m) => ({ ...m })),
-              ...(c.extraPvs ? { extraPvs: c.extraPvs.map((ep) => [...ep]) } : {}),
-              ...(c.extraMoves
-                ? {
-                    extraMoves: c.extraMoves.map((em) =>
-                      em.map((m) => ({ ...m }))
-                    ),
-                  }
-                : {}),
-            })),
-          }
-        : {}),
-    };
+      ...(!onlySolved ? { candidates: structuredClone([...it.candidates]) } : {}),
+    });
   });
 
   const solvedCount = problems.filter((p) => p.status === 'solved').length;
@@ -1476,7 +1450,7 @@ export function mapPuzzleLevelToTsumegoRank(level?: PuzzleLevel): {
 } {
   switch (level) {
     case 'beginner':
-      return { difficulty: 'easy', aiRank: '15k' };
+      return { difficulty: 'easy', aiRank: '20k' };
     case '15k-9k':
       return { difficulty: 'easy', aiRank: '12k' };
     case '8k-4k':
@@ -1515,66 +1489,52 @@ function mapTsumegoRankToPuzzleLevel(
   return '1d-3d';
 }
 
-function sanitizeMovesForFunWithTsumego(
+/** Fun with Tsumego rejects trees deeper than this. */
+const MAX_NATIVE_DEPTH = 128;
+
+/** Copies a tree into the native format, leaving out only moves that are illegal on the board. */
+function toNativeMoves(
   nodes: readonly VariationMoveNode[],
   pos: ReturnType<typeof createPosition>,
   expectedColor: StoneColor,
-  inheritedOutcome: 'right' | 'wrong',
   depth = 0,
   parentComment = ''
 ): FunWithTsumegoMoveNode[] {
-  if (depth >= 40) return [];
+  if (depth >= MAX_NATIVE_DEPTH) return [];
   const seen = new Set<string>();
   const out: FunWithTsumegoMoveNode[] = [];
   for (const node of nodes) {
-    if (
-      node.color !== expectedColor ||
-      typeof node.x !== 'number' ||
-      typeof node.y !== 'number'
-    ) {
-      continue;
-    }
-    const key = `${node.color}:${node.x},${node.y}`;
-    if (seen.has(key)) continue;
+    const move = nodeToGameMove(node);
+    const key = move.type === 'pass' ? 'pass' : `${move.x},${move.y}`;
+    if (node.color !== expectedColor || seen.has(key)) continue;
 
     let nextPos: ReturnType<typeof createPosition>;
     try {
-      nextPos = applyMove(
-        pos,
-        { type: 'play', x: node.x, y: node.y, color: node.color },
-        { allowResumeAfterPasses: true }
-      );
+      nextPos = applyMove(pos, move, { allowResumeAfterPasses: true });
     } catch {
       continue;
     }
     seen.add(key);
 
-    const branchOutcome: 'right' | 'wrong' =
-      node.outcome === 'right' || node.outcome === 'wrong'
-        ? node.outcome
-        : inheritedOutcome;
-    const trimmedComment = node.comment?.trim() ?? '';
-    const keepHere =
-      Boolean(trimmedComment) &&
-      trimmedComment !== parentComment &&
-      (depth === 0 || (node.children?.length ?? 0) === 0);
-    const nextParentComment = keepHere ? trimmedComment : parentComment;
-    const children = sanitizeMovesForFunWithTsumego(
-      node.children ?? [],
-      nextPos,
-      opposite(node.color),
-      branchOutcome,
-      depth + 1,
-      nextParentComment
-    );
-
+    const comment = node.comment?.trim() ?? '';
+    // An unmarked first move was never confirmed. Deeper unmarked moves stay unmarked.
+    const outcome = node.outcome ?? (depth === 0 ? 'unknown' : undefined);
     out.push({
       color: node.color,
-      x: node.x,
-      y: node.y,
-      outcome: branchOutcome,
-      ...(keepHere ? { comment: trimmedComment } : {}),
-      children,
+      x: move.type === 'pass' ? -1 : move.x,
+      y: move.type === 'pass' ? -1 : move.y,
+      ...(move.type === 'pass' ? { pass: true } : {}),
+      ...(outcome ? { outcome } : {}),
+      ...(node.annotation ? { annotation: node.annotation } : {}),
+      ...(node.source === 'teacher' ? { source: 'teacher' as const } : {}),
+      ...(comment && comment !== parentComment ? { comment } : {}),
+      children: toNativeMoves(
+        node.children ?? [],
+        nextPos,
+        opposite(node.color),
+        depth + 1,
+        comment || parentComment
+      ),
     });
   }
   return out;
@@ -1636,19 +1596,13 @@ export function convertCollectionExportToFunWithTsumego(
     }
     const startPos = { ...basePos, toPlay: prob.toPlay };
 
-    const moves = sanitizeMovesForFunWithTsumego(
-      prob.moves,
-      startPos,
-      prob.toPlay,
-      'right',
-      0
-    );
+    const moves = toNativeMoves(prob.moves, startPos, prob.toPlay);
     if (moves.length === 0 || !hasWinningMoveNode(moves)) {
       skipped += 1;
       continue;
     }
 
-    let id = prob.id?.trim() || `${exported.collection.id}-${String(i + 1).padStart(3, '0')}`;
+    let id = prob.id?.trim() || resolveProblemId(undefined, exported.collection.id, prob.index);
     if (usedIds.has(id)) {
       let n = 2;
       while (usedIds.has(`${id}-${n}`)) n += 1;
@@ -1674,7 +1628,20 @@ export function convertCollectionExportToFunWithTsumego(
       whiteStones,
       moves,
       aiRank,
-      unlistedMoves: 'wrong',
+      unlistedMoves: prob.unlistedMoves ?? 'wrong',
+      academy: {
+        collectionId: exported.collection.id,
+        collectionTitle: exported.collection.title,
+        ...(exported.collection.author ? { collectionAuthor: exported.collection.author } : {}),
+        collectionIndex: prob.index,
+        licenseScope: exported.licenseScope,
+        levels: prob.levels,
+        stage: prob.stage,
+        topics: prob.topics,
+        ...(prob.focusBox ? { focusBox: prob.focusBox } : {}),
+        ...(prob.ruleset ? { ruleset: prob.ruleset } : {}),
+        ...(prob.komi !== undefined ? { komi: prob.komi } : {}),
+      },
     });
   }
 
@@ -1699,287 +1666,337 @@ export function buildFunWithTsumegoExport(params: {
   return convertCollectionExportToFunWithTsumego(exported);
 }
 
-/**
- * Reconstructs `AutoSolvedCandidate[]` directly from a persisted `VariationMoveNode[]` tree
- * so re-importing a native Fun with Tsumego JSON pack (`[...]`) or lean published JSON
- * restores ALL solved candidates & variations losslessly instead of dropping them!
- */
-export function reconstructCandidatesFromMoveTree(
-  boardSize: BoardSize,
-  rootMoves: readonly VariationMoveNode[]
-): AutoSolvedCandidate[] {
-  const out: AutoSolvedCandidate[] = [];
+export interface SkippedEntry {
+  /** 1-based place in the file. */
+  index: number;
+  id?: string;
+  reason: string;
+}
 
-  function extractLine(
-    node: VariationMoveNode,
-    maxPlies = 20
-  ): Array<{ x: number; y: number; color: StoneColor }> {
-    const seq: Array<{ x: number; y: number; color: StoneColor }> = [];
-    let cur: VariationMoveNode | undefined = node;
-    while (cur && seq.length < maxPlies) {
-      if (typeof cur.x === 'number' && typeof cur.y === 'number') {
-        seq.push({ x: cur.x, y: cur.y, color: cur.color });
-      }
-      cur = cur.children?.[0];
-    }
-    return seq;
+export interface ParsedCollectionJson {
+  meta: CollectionMetaInput;
+  problems: TsumegoCollectionProblemEntry[];
+  /** Entries that could not be used. The others are still imported. */
+  invalid: SkippedEntry[];
+  /** The book name inside the titles when it contradicts the stated source. */
+  suspectedTitle?: string;
+}
+
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+const asText = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+
+function readBoardSize(value: unknown): BoardSize {
+  if (value === 9 || value === 13 || value === 19) return value;
+  throw new Error(`board size ${JSON.stringify(value)} is not supported (9, 13 or 19)`);
+}
+
+function readColor(value: unknown, field: string): StoneColor {
+  if (value === 'B' || value === 'W') return value;
+  throw new Error(`${field} must be B or W`);
+}
+
+function checkStones(
+  stones: Array<{ x: number; y: number; color: StoneColor }>,
+  boardSize: number
+): Array<{ x: number; y: number; color: StoneColor }> {
+  if (stones.length === 0) throw new Error('the position has no stones');
+  const seen = new Set<string>();
+  for (const { x, y } of stones) {
+    const onBoard = [x, y].every((n) => Number.isInteger(n) && n >= 0 && n < boardSize);
+    if (!onBoard) throw new Error(`stone (${x}, ${y}) is outside the board`);
+    if (seen.has(`${x},${y}`)) throw new Error(`two stones on (${x}, ${y})`);
+    seen.add(`${x},${y}`);
   }
+  return stones;
+}
 
-  rootMoves.forEach((node, idx) => {
-    if (typeof node.x !== 'number' || typeof node.y !== 'number') return;
-    const primaryMoves = extractLine(node);
-    if (primaryMoves.length === 0) return;
+function readFocusBox(value: unknown, boardSize: number): FocusBox | undefined {
+  const box = asRecord(value);
+  if (!box) return undefined;
+  const { minX, maxX, minY, maxY } = box as Record<string, number>;
+  const ok =
+    [minX, maxX, minY, maxY].every((n) => Number.isInteger(n) && n >= 0 && n < boardSize) &&
+    minX <= maxX &&
+    minY <= maxY;
+  return ok ? { minX, maxX, minY, maxY } : undefined;
+}
 
-    const pv = primaryMoves.map((m) => pointToGtp(m.x, m.y, boardSize));
-    const outcome: VariationOutcome =
-      node.outcome === 'wrong' ? 'wrong' : 'right';
-    const isRight = outcome === 'right';
+const readLevels = (value: unknown): PuzzleLevel[] =>
+  Array.isArray(value)
+    ? value.flatMap((v) => normalizeLegacyLevel(v) ?? [])
+    : [];
+const readTopics = (value: unknown): PuzzleTopic[] =>
+  Array.isArray(value) ? (value.filter((v) => asText(v) !== '') as PuzzleTopic[]) : [];
+const readStage = (value: unknown): PuzzleStage =>
+  value === '布局' || value === '收官' ? value : '中盘';
+const readLicense = (value: unknown): CollectionLicenseScope | undefined =>
+  value === 'public_domain_classical' || value === 'external_non_original' ? value : undefined;
+const readUnlisted = (value: unknown): { unlistedMoves?: UnlistedMoves } =>
+  value === 'wrong' || value === 'uncovered' ? { unlistedMoves: value } : {};
+function readRules(source: Record<string, unknown>): { ruleset?: GoRuleset; komi?: number } {
+  return {
+    ...(source.ruleset === 'japanese' || source.ruleset === 'chinese'
+      ? { ruleset: source.ruleset }
+      : {}),
+    ...(typeof source.komi === 'number' && Math.abs(source.komi) <= 50
+      ? { komi: source.komi }
+      : {}),
+  };
+}
 
-    const extraMoves: Array<Array<{ x: number; y: number; color: StoneColor }>> =
-      [];
-    const extraPvs: string[][] = [];
-    if (node.children && node.children.length > 1) {
-      for (const altChild of node.children.slice(1, 3)) {
-        const tail = extractLine(altChild, 19);
-        if (tail.length > 0) {
-          const full = [primaryMoves[0], ...tail];
-          extraMoves.push(full);
-          extraPvs.push(full.map((m) => pointToGtp(m.x, m.y, boardSize)));
-        }
-      }
-    }
-
-    out.push({
-      id: `rebuilt-${idx}-${pv[0]}`,
-      gtp: pv[0],
-      x: node.x,
-      y: node.y,
-      winrate: isRight ? 95.0 : 10.0,
-      scoreLead: isRight ? 5.0 : -8.0,
-      winrateDrop: isRight ? 0 : 85.0,
-      scoreDrop: isRight ? 0 : 13.0,
-      outcome,
-      annotation: isRight ? (idx === 0 ? 'best' : 'good') : 'bad',
-      pv,
-      moves: primaryMoves,
-      ...(extraPvs.length > 0 ? { extraPvs, extraMoves } : {}),
+/** Earlier versions stored made-up figures on lines nobody had measured. */
+function readMeasuredCandidates(value: unknown): AutoSolvedCandidate[] {
+  if (!Array.isArray(value)) return [];
+  return (value as AutoSolvedCandidate[])
+    .filter((c) => asRecord(c) && Number.isInteger(c.x) && Number.isInteger(c.y))
+    .map((c) => {
+      if (!/^(?:manual|orig|rebuilt)-/.test(String(c.id))) return c;
+      const clean = { ...c };
+      delete clean.winrate;
+      delete clean.scoreLead;
+      delete clean.winrateDrop;
+      delete clean.scoreDrop;
+      return clean;
     });
-  });
+}
 
-  // Ensure right candidates appear first
-  out.sort((a, b) => {
-    if (a.outcome === 'right' && b.outcome !== 'right') return -1;
-    if (a.outcome !== 'right' && b.outcome === 'right') return 1;
-    return 0;
-  });
+/**
+ * Answers of a saved problem: its tree, or for older saves a tree built from the candidates,
+ * without the figures that earlier versions made up.
+ */
+export function restoreAnswers(
+  boardSize: number,
+  savedMoves: readonly VariationMoveNode[] | undefined,
+  savedCandidates: unknown
+): { moves: VariationMoveNode[]; candidates: AutoSolvedCandidate[] } {
+  const measured = readMeasuredCandidates(savedCandidates);
+  if (!savedMoves || savedMoves.length === 0) {
+    const built = treeFromCandidates(measured);
+    return { moves: built, candidates: candidatesFromTree(boardSize, built, measured) };
+  }
+  const unmeasured = new Set(
+    measured.filter((c) => c.scoreLead === undefined).map((c) => `${c.x},${c.y}`)
+  );
+  const clear = (node: VariationMoveNode): VariationMoveNode => {
+    const copy = { ...node, children: node.children.map(clear) };
+    delete copy.blackWinrate;
+    delete copy.blackScoreLead;
+    return copy;
+  };
+  const moves = savedMoves.map((n) => (unmeasured.has(`${n.x},${n.y}`) ? clear(n) : n));
+  return { moves, candidates: candidatesFromTree(boardSize, moves, measured) };
+}
 
-  return out;
+/** Whether ALL entries carry our own ID format with one and the same book in front. */
+function commonBookId(entries: readonly unknown[]): string | null {
+  let common: string | null = null;
+  for (const entry of entries) {
+    const own = parseProblemId(asText(asRecord(entry)?.id));
+    if (!own || (common !== null && own.collectionId !== common)) return null;
+    common = own.collectionId;
+  }
+  return common;
+}
+
+/** Book name most titles start with ("官子谱上卷第5题" -> "官子谱"), if there is one. */
+function bookNameInTitles(titles: readonly string[]): string | null {
+  const counts = new Map<string, number>();
+  for (const title of titles) {
+    const name = /^(.+?)\s*(?:[上中下]卷|第\s*[\d一二三四五六七八九十]+\s*[卷册章题部图])/.exec(title)?.[1];
+    if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  const best = [...counts].sort((a, b) => b[1] - a[1])[0];
+  return best && best[1] >= titles.length * 0.8 ? best[0] : null;
+}
+
+function finishImport(
+  meta: CollectionMetaInput,
+  problems: TsumegoCollectionProblemEntry[],
+  invalid: SkippedEntry[]
+): ParsedCollectionJson {
+  // Two entries with one ID would overwrite each other later on: keep the first.
+  const ids = new Set<string>();
+  const unique = problems.filter((p) => {
+    if (!ids.has(p.id)) return Boolean(ids.add(p.id));
+    invalid.push({ index: p.index, id: p.id, reason: 'this ID appears twice in the file' });
+    return false;
+  });
+  if (unique.length === 0) {
+    const first = invalid[0];
+    throw new Error(
+      first
+        ? `No usable problem in this file. Entry ${first.index}: ${first.reason}.`
+        : 'This file contains no problems.'
+    );
+  }
+  const inTitles = bookNameInTitles(unique.map((p) => p.title));
+  const statedName = `${meta.title} ${meta.id}`.toLowerCase();
+  const suspectedTitle =
+    inTitles && !statedName.includes(inTitles.toLowerCase()) ? inTitles : undefined;
+  return { meta, problems: unique, invalid, ...(suspectedTitle ? { suspectedTitle } : {}) };
+}
+
+/** Reads each entry on its own, so that one damaged problem never blocks the rest. */
+function readEntries(
+  entries: readonly unknown[],
+  read: (entry: Record<string, unknown>, position: number) => TsumegoCollectionProblemEntry
+): { problems: TsumegoCollectionProblemEntry[]; invalid: SkippedEntry[] } {
+  const problems: TsumegoCollectionProblemEntry[] = [];
+  const invalid: SkippedEntry[] = [];
+  entries.forEach((raw, position) => {
+    const entry = asRecord(raw);
+    const id = asText(entry?.id);
+    try {
+      if (!entry) throw new Error('not a problem object');
+      problems.push(read(entry, position));
+    } catch (err: unknown) {
+      invalid.push({ index: position + 1, ...(id ? { id } : {}), reason: errorText(err) });
+    }
+  });
+  return { problems, invalid };
+}
+
+function parseNativeArray(entries: readonly unknown[]): ParsedCollectionJson {
+  const first = asRecord(entries[0]);
+  const details = asRecord(first?.academy);
+  // Older exports only had `source = "Title (Author)"`; their IDs still name the book.
+  const source = asText(first?.source);
+  const named = /^(.*\S)\s*\(([^()]+)\)$/.exec(source);
+  const bookId = asText(details?.collectionId) || commonBookId(entries);
+  const splitSource = named && bookId && slugifyCollectionId(named[1]) === bookId;
+  const title =
+    asText(details?.collectionTitle) || (splitSource ? named[1] : source) || 'Imported Tsumego Pack';
+  const meta: CollectionMetaInput = {
+    id: bookId || slugifyCollectionId(title),
+    title,
+    author: asText(details?.collectionAuthor) || (splitSource ? named[2] : ''),
+    description: '',
+    licenseScope: readLicense(details?.licenseScope) ?? 'external_non_original',
+  };
+
+  const { problems, invalid } = readEntries(entries, (p, position) => {
+    const own = asRecord(p.academy) ?? {};
+    const boardSize = readBoardSize(p.boardSize);
+    const toPlay = readColor(p.playerToMove, 'playerToMove');
+    if (!Array.isArray(p.blackStones) && !Array.isArray(p.whiteStones)) {
+      throw new Error('blackStones and whiteStones are missing');
+    }
+    const place = (list: unknown, color: StoneColor) =>
+      (Array.isArray(list) ? list : []).map((pt: unknown) => {
+        if (!Array.isArray(pt) || pt.length !== 2) throw new Error('a stone is not an [x, y] pair');
+        return { x: Number(pt[0]), y: Number(pt[1]), color };
+      });
+    const stones = checkStones(
+      [...place(p.blackStones, 'B'), ...place(p.whiteStones, 'W')],
+      boardSize
+    );
+    const moves = normalizeVariationTree(p.moves ?? [], boardSize, 'moves');
+    const id = asText(p.id);
+    const index = Number.isInteger(own.collectionIndex)
+      ? (own.collectionIndex as number)
+      : ((bookId && parseProblemId(id)?.collectionIndex) || position + 1);
+    const levels = readLevels(own.levels);
+    const focusBox = readFocusBox(own.focusBox, boardSize);
+    return {
+      index,
+      id: id || resolveProblemId(undefined, meta.id, index),
+      fileName: `${String(index).padStart(3, '0')}.sgf`,
+      title: asText(p.title) || `${meta.title} #${index}`,
+      boardSize,
+      toPlay,
+      objective: typeof p.comment === 'string' ? p.comment : '',
+      stones,
+      ...(focusBox ? { focusBox } : {}),
+      levels: levels.length > 0 ? levels : [mapTsumegoRankToPuzzleLevel(p.aiRank, p.difficulty)],
+      stage: readStage(own.stage),
+      topics: readTopics(own.topics).length > 0 ? readTopics(own.topics) : ['死活'],
+      status: moves.length > 0 ? 'solved' : 'pending',
+      moves,
+      ...readUnlisted(p.unlistedMoves),
+      ...readRules(own),
+      ...(moves.length > 0 ? { candidates: candidatesFromTree(boardSize, moves) } : {}),
+    };
+  });
+  return finishImport(meta, problems, invalid);
 }
 
 /**
  * Parses either a `fun-with-tsumego-collection` progress JSON OR a native Fun with Tsumego
  * canonical JSON puzzle array (`[...]`) so admins can resume or re-edit any exported collection.
+ * The `moves` tree is kept as it is; candidates are only derived from it.
  */
-export function parseCollectionExportJson(rawText: string): {
-  meta: CollectionMetaInput;
-  problems: TsumegoCollectionProblemEntry[];
-} {
+export function parseCollectionExportJson(rawText: string): ParsedCollectionJson {
   const parsed: unknown = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+  if (Array.isArray(parsed)) return parseNativeArray(parsed);
 
-  // Support re-importing native Fun with Tsumego canonical JSON array `[...]`!
-  if (Array.isArray(parsed)) {
-    const first = parsed[0] as Record<string, unknown> | undefined;
-    const sourceTitle =
-      typeof first?.source === 'string' && first.source.trim()
-        ? first.source.trim()
-        : 'Imported Tsumego Pack';
-    const meta: CollectionMetaInput = {
-      id: slugifyCollectionId(sourceTitle),
-      title: sourceTitle,
-      author: '',
-      description: '',
-      licenseScope: 'external_non_original',
-    };
-    const problems: TsumegoCollectionProblemEntry[] = [];
-    for (const rawEntry of parsed) {
-      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
-        continue;
-      }
-      const p = rawEntry as Record<string, unknown>;
-      const boardSize: BoardSize =
-        p.boardSize === 9 || p.boardSize === 13 || p.boardSize === 19
-          ? p.boardSize
-          : 19;
-      const toPlay: StoneColor = p.playerToMove === 'W' ? 'W' : 'B';
-      const stones: Array<{ x: number; y: number; color: StoneColor }> = [];
-      if (Array.isArray(p.blackStones)) {
-        for (const pt of p.blackStones) {
-          if (
-            Array.isArray(pt) &&
-            pt.length === 2 &&
-            typeof pt[0] === 'number' &&
-            typeof pt[1] === 'number'
-          ) {
-            stones.push({ x: pt[0], y: pt[1], color: 'B' });
-          }
-        }
-      }
-      if (Array.isArray(p.whiteStones)) {
-        for (const pt of p.whiteStones) {
-          if (
-            Array.isArray(pt) &&
-            pt.length === 2 &&
-            typeof pt[0] === 'number' &&
-            typeof pt[1] === 'number'
-          ) {
-            stones.push({ x: pt[0], y: pt[1], color: 'W' });
-          }
-        }
-      }
-      const moves = Array.isArray(p.moves)
-        ? (p.moves as VariationMoveNode[])
-        : [];
-      const candidates =
-        moves.length > 0
-          ? reconstructCandidatesFromMoveTree(boardSize, moves)
-          : [];
-      const lvl = mapTsumegoRankToPuzzleLevel(p.aiRank, p.difficulty);
-      problems.push({
-        index: problems.length + 1,
-        id:
-          typeof p.id === 'string' && p.id.trim()
-            ? p.id.trim()
-            : `${meta.id}-${problems.length + 1}`,
-        fileName: `${String(problems.length + 1).padStart(3, '0')}.sgf`,
-        title:
-          typeof p.title === 'string' && p.title.trim()
-            ? p.title.trim()
-            : `${meta.title} #${problems.length + 1}`,
-        boardSize,
-        toPlay,
-        objective: typeof p.comment === 'string' ? p.comment : '',
-        stones,
-        levels: [lvl],
-        stage: '中盘',
-        topics: ['死活'],
-        status: candidates.length > 0 ? 'solved' : 'pending',
-        moves,
-        ...(candidates.length > 0 ? { candidates } : {}),
-      });
-    }
-    return { meta, problems };
-  }
-
-  if (!parsed || typeof parsed !== 'object') {
+  const obj = asRecord(parsed);
+  if (!obj) {
     throw new Error('Invalid collection JSON: expected a root object or puzzle array.');
   }
-  const obj = parsed as Record<string, unknown>;
   if (obj.format !== 'fun-with-tsumego-collection' || !Array.isArray(obj.problems)) {
     throw new Error(
       'Unsupported JSON format: expected a Fun with Tsumego puzzle array or Academy progress JSON.'
     );
   }
-  const col = (obj.collection as Record<string, unknown> | undefined) ?? {};
-  const licenseScope: CollectionLicenseScope =
-    obj.licenseScope === 'external_non_original'
-      ? 'external_non_original'
-      : 'public_domain_classical';
-
+  const col = asRecord(obj.collection) ?? {};
   const meta: CollectionMetaInput = {
-    id: typeof col.id === 'string' && col.id.trim() ? col.id.trim() : 'collection',
-    title:
-      typeof col.title === 'string' && col.title.trim()
-        ? col.title.trim()
-        : 'Untitled Collection',
-    author: typeof col.author === 'string' ? col.author.trim() : '',
-    description:
-      typeof col.description === 'string' ? col.description.trim() : '',
-    licenseScope,
+    id: asText(col.id) || 'collection',
+    title: asText(col.title) || 'Untitled Collection',
+    author: asText(col.author),
+    description: asText(col.description),
+    licenseScope: readLicense(obj.licenseScope) ?? 'public_domain_classical',
   };
 
-  const problems: TsumegoCollectionProblemEntry[] = [];
-  for (const rawEntry of obj.problems) {
-    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
-      continue;
-    }
-    const p = rawEntry as Record<string, unknown>;
-    const boardSize =
-      p.boardSize === 9 || p.boardSize === 13 || p.boardSize === 19
-        ? p.boardSize
-        : 19;
-    const toPlay: StoneColor = p.toPlay === 'W' ? 'W' : 'B';
-    const stones = Array.isArray(p.stones)
-      ? p.stones
-          .filter(
-            (s): s is { x: number; y: number; color: StoneColor } =>
-              Boolean(s) &&
-              typeof s === 'object' &&
-              typeof (s as { x?: unknown }).x === 'number' &&
-              typeof (s as { y?: unknown }).y === 'number' &&
-              ((s as { color?: unknown }).color === 'B' ||
-                (s as { color?: unknown }).color === 'W')
-          )
-          .map((s) => ({ x: s.x, y: s.y, color: s.color }))
-      : [];
-
-    const parsedMoves = Array.isArray(p.moves)
-      ? (p.moves as VariationMoveNode[])
-      : [];
-    const rawCandidates: AutoSolvedCandidate[] = Array.isArray(p.candidates)
-      ? (p.candidates as AutoSolvedCandidate[])
-      : [];
-    const candidates: AutoSolvedCandidate[] =
-      rawCandidates.length > 0
-        ? rawCandidates
-        : parsedMoves.length > 0
-          ? reconstructCandidatesFromMoveTree(boardSize, parsedMoves)
-          : [];
-
-    problems.push({
-      index: typeof p.index === 'number' ? p.index : problems.length + 1,
-      id: typeof p.id === 'string' ? p.id : `${meta.id}-${problems.length + 1}`,
-      fileName:
-        typeof p.fileName === 'string'
-          ? p.fileName
-          : `${String(problems.length + 1).padStart(3, '0')}.sgf`,
-      title:
-        typeof p.title === 'string' && p.title.trim()
-          ? p.title.trim()
-          : `${meta.title} #${problems.length + 1}`,
+  const { problems, invalid } = readEntries(obj.problems, (p, position) => {
+    const boardSize = readBoardSize(p.boardSize);
+    if (!Array.isArray(p.stones)) throw new Error('stones are missing');
+    const stones = checkStones(
+      p.stones.map((raw: unknown) => {
+        const s = asRecord(raw);
+        return { x: Number(s?.x), y: Number(s?.y), color: readColor(s?.color, 'stone color') };
+      }),
+      boardSize
+    );
+    const { moves, candidates } = restoreAnswers(
       boardSize,
-      toPlay,
+      normalizeVariationTree(p.moves ?? [], boardSize, 'moves'),
+      p.candidates
+    );
+    const index =
+      Number.isInteger(p.index) && (p.index as number) > 0 ? (p.index as number) : position + 1;
+    const focusBox = readFocusBox(p.focusBox, boardSize);
+    const levels = readLevels(p.levels);
+    const topics = readTopics(p.topics);
+    return {
+      index,
+      id: asText(p.id) || resolveProblemId(undefined, meta.id, index),
+      fileName: asText(p.fileName) || `${String(index).padStart(3, '0')}.sgf`,
+      title: asText(p.title) || `${meta.title} #${index}`,
+      boardSize,
+      toPlay: readColor(p.toPlay, 'toPlay'),
       objective: typeof p.objective === 'string' ? p.objective : '',
       stones,
-      focusBox:
-        p.focusBox && typeof p.focusBox === 'object'
-          ? (p.focusBox as FocusBox)
-          : undefined,
-      levels: Array.isArray(p.levels)
-        ? (p.levels as PuzzleLevel[])
-        : ['1d-3d'],
-      stage:
-        p.stage === '布局' || p.stage === '中盘' || p.stage === '收官'
-          ? p.stage
-          : '中盘',
-      topics: Array.isArray(p.topics) ? (p.topics as PuzzleTopic[]) : ['死活'],
-      status:
-        candidates.length > 0 ||
-        (Array.isArray(p.moves) && p.moves.length > 0) ||
-        p.status === 'solved'
-          ? 'solved'
-          : 'pending',
-      moves: Array.isArray(p.moves) ? (p.moves as VariationMoveNode[]) : [],
+      ...(focusBox ? { focusBox } : {}),
+      levels: levels.length > 0 ? levels : ['1d-3d'],
+      stage: readStage(p.stage),
+      topics: topics.length > 0 ? topics : ['死活'],
+      status: moves.length > 0 ? 'solved' : 'pending',
+      moves,
+      ...readUnlisted(p.unlistedMoves),
+      ...readRules(p),
       ...(Array.isArray(p.originalBranches) && p.originalBranches.length > 0
         ? { originalBranches: p.originalBranches as OriginalSgfBranch[] }
         : {}),
-      ...(p.engine && typeof p.engine === 'object'
+      ...(asRecord(p.engine)
         ? { engine: p.engine as TsumegoCollectionProblemEntry['engine'] }
         : {}),
-      ...(candidates.length > 0 ? { candidates } : {}),
-    });
-  }
-
-  return { meta, problems };
+      ...(moves.length > 0 ? { candidates } : {}),
+    };
+  });
+  return finishImport(meta, problems, invalid);
 }
 
 function tagLeafOutcomesForSgf(
@@ -2047,7 +2064,14 @@ export interface ParsedPoolCollectionImport {
   collectionTitle: string;
   collectionAuthor: string;
   totalInFile: number;
+  /** Problems without any answer yet. */
   skippedUnsolved: number;
+  /** Problems with answers, none of which is confirmed as right. */
+  skippedNoRight: number;
+  /** Entries that are damaged or repeat an ID, with the reason. */
+  invalid: SkippedEntry[];
+  /** The book name inside the titles when it contradicts the stated source. */
+  suspectedTitle?: string;
   drafts: AuthorDraftPuzzle[];
 }
 
@@ -2095,7 +2119,7 @@ export function parseSolvedJsonForPoolImport(
     return null;
   }
 
-  const { meta, problems } = parseCollectionExportJson(cleaned);
+  const { meta, problems, invalid, suspectedTitle } = parseCollectionExportJson(cleaned);
   const fallbackTitleFromFile = fileName
     .replace(/^.*[/\\]/, '')
     .replace(/(?:_tsumego|_progress|_solved)?\.json$/i, '')
@@ -2116,58 +2140,62 @@ export function parseSolvedJsonForPoolImport(
 
   const drafts: AuthorDraftPuzzle[] = [];
   let skippedUnsolved = 0;
+  let skippedNoRight = 0;
 
-  problems.forEach((prob, idx) => {
-    const cands = prob.candidates ?? [];
-    if (cands.length === 0) {
+  for (const prob of problems) {
+    if (prob.moves.length === 0) {
       skippedUnsolved += 1;
-      return;
+      continue;
     }
-
-    const parsedItem: ParsedSgfSolveItem = {
-      id: prob.id,
-      fileName: prob.fileName ?? `${prob.id}.sgf`,
-      title: prob.title,
-      boardSize: prob.boardSize,
-      stones: prob.stones,
-      toPlay: prob.toPlay,
-      comment: prob.objective,
-      hasExistingBranches: false,
-      existingMoveCount: 0,
-      rawSgf: '',
-    };
-
-    const draft = buildDraftFromSolvedCandidates({
-      item: parsedItem,
-      candidates: cands,
-      title: prob.title,
-      objective: prob.objective,
-      levels: prob.levels,
-      stage: prob.stage,
-      topics: prob.topics,
-      customFocusBox: prob.focusBox ?? null,
-      collection: {
-        id: effectiveId,
-        title: effectiveTitle,
-        author: meta.author || undefined,
-        index: idx + 1,
-      },
-      locale,
-    });
-
-    // Preserve the full original variation tree if the JSON already contained a rich `moves` tree
-    if (prob.moves && prob.moves.length > 0) {
-      draft.moves = prob.moves;
+    if (!hasRightAnswer(prob.moves)) {
+      skippedNoRight += 1;
+      continue;
     }
-    drafts.push(draft);
-  });
+    drafts.push(
+      buildDraftFromSolvedCandidates({
+        item: {
+          id: prob.id,
+          fileName: prob.fileName ?? `${prob.id}.sgf`,
+          title: prob.title,
+          boardSize: prob.boardSize,
+          stones: prob.stones,
+          toPlay: prob.toPlay,
+          comment: prob.objective,
+          hasExistingBranches: false,
+          existingMoveCount: 0,
+          rawSgf: '',
+        },
+        candidates: prob.candidates ?? [],
+        moves: prob.moves,
+        unlistedMoves: prob.unlistedMoves,
+        title: prob.title,
+        objective: prob.objective,
+        levels: prob.levels,
+        stage: prob.stage,
+        topics: prob.topics,
+        customFocusBox: prob.focusBox ?? null,
+        collection: {
+          id: effectiveId,
+          title: effectiveTitle,
+          author: meta.author || undefined,
+          index: prob.index,
+          licenseScope: meta.licenseScope,
+          problemId: prob.id,
+        },
+        locale,
+      })
+    );
+  }
 
   return {
     collectionId: effectiveId,
     collectionTitle: effectiveTitle,
     collectionAuthor: meta.author,
-    totalInFile: problems.length,
+    totalInFile: problems.length + invalid.length,
     skippedUnsolved,
+    skippedNoRight,
+    invalid,
+    ...(suspectedTitle ? { suspectedTitle } : {}),
     drafts,
   };
 }

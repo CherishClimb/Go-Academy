@@ -22,8 +22,10 @@ import type {
 } from '../types/puzzle';
 
 function syncKeptTreeToAnswers(puzzle: AuthorDraftPuzzle): AuthorDraftPuzzle {
-  const roots = puzzle.moves ?? [];
-  if (roots.length === 0) return puzzle;
+  if (!puzzle.moves) return puzzle;
+  const roots = puzzle.moves;
+  // The teacher deleted the last branch: no earlier answer may survive it.
+  if (roots.length === 0) return { ...puzzle, moves: [], rightMoves: [], wrongMoves: [] };
 
   const keyOf = (ans: PuzzleAnswer) =>
     'type' in ans ? 'pass' : `${ans.x},${ans.y}`;
@@ -53,8 +55,8 @@ function syncKeptTreeToAnswers(puzzle: AuthorDraftPuzzle): AuthorDraftPuzzle {
 
   return {
     ...puzzle,
-    ...(rightMap.size > 0 ? { rightMoves: Array.from(rightMap.values()) } : {}),
-    ...(wrongMap.size > 0 ? { wrongMoves: Array.from(wrongMap.values()) } : {}),
+    rightMoves: Array.from(rightMap.values()),
+    wrongMoves: Array.from(wrongMap.values()),
   };
 }
 
@@ -134,7 +136,7 @@ export function VariationReviewModal({
     setItems((prev) =>
       prev.map((item, idx) =>
         idx === currentIdx
-          ? { ...item, moves: nextMoves.length > 0 ? nextMoves : undefined }
+          ? { ...item, moves: nextMoves }
           : item
       )
     );

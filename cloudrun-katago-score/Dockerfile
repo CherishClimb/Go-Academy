@@ -40,7 +40,7 @@ RUN curl -fsSL "${MODEL_URL}" -o /app/model.txt.gz
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY score.cfg tsumego_frame.py scorer.py main.py /app/
+COPY score.cfg tsumego_frame.py solver_core.py scorer.py main.py /app/
 RUN python -c "import main, uvicorn; print('main & uvicorn imported ok')"
 
 EXPOSE 8080

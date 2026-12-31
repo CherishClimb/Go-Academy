@@ -1,7 +1,9 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
+  documentId,
   getDoc,
   getDocs,
   limit,
@@ -13,7 +15,23 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
-import { normalizeDraftPuzzle } from '../lib/packExport';
+import type { BookEntry } from '../lib/bookLevels';
+import { classifyPoolSection, normalizeDraftPuzzle } from '../lib/packExport';
+import {
+  answerFields,
+  buildPoolFields,
+  byteLength,
+  commitBatches,
+  MAX_POOL_DOC_BYTES,
+  planPoolWrites,
+  PoolSaveError,
+  readStoredTree,
+  REMOVE_FIELD,
+  splitIntoBatches,
+  toPoolDocId,
+  withoutRemovals,
+  type PoolFields,
+} from '../lib/poolPayload';
 import { puzzleHasLevel } from '../lib/puzzleTags';
 import type { AuthorDraftPuzzle } from '../types/curriculum';
 import type {
@@ -40,66 +58,47 @@ function requireDb() {
   return db;
 }
 
-/**
- * Firestore document IDs cannot contain '/'. Keep IDs readable and deterministic.
- */
-export function toPoolDocId(puzzleId: string): string {
-  return puzzleId.trim().replace(/[/#?]+/g, '_');
-}
-
-function stripUndefined<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map(stripUndefined) as T;
-  }
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) out[k] = stripUndefined(v);
-    }
-    return out as T;
-  }
-  return value;
-}
-
-function getMoveTreeMaxDepth(nodes: unknown): number {
-  if (!Array.isArray(nodes) || nodes.length === 0) return 0;
-  let max = 0;
-  for (const n of nodes) {
-    if (!n || typeof n !== 'object') continue;
-    const d = 1 + getMoveTreeMaxDepth((n as { children?: unknown }).children);
-    if (d > max) max = d;
-  }
-  return max;
-}
-
-function buildPoolPayload(
-  puzzle: AuthorDraftPuzzle,
-  actorUid: string
-): { docId: string; payload: Record<string, unknown> } {
-  const normalized = normalizeDraftPuzzle({
-    ...puzzle,
-    id: toPoolDocId(puzzle.id),
-    status: puzzle.status ?? 'ready',
-  });
-  const clean = stripUndefined(normalized) as unknown as Record<string, unknown>;
-  // Firestore enforces a hard 20-level nesting limit on maps/arrays.
-  // Each ply in `moves` adds 2 nesting levels (`children` array + node object),
-  // so trees > 8 plies are transparently stored in `movesJson` (depth 1, unlimited plies!)
-  // and restored back to `moves` in `mapPoolDoc`.
-  if (Array.isArray(clean.moves) && getMoveTreeMaxDepth(clean.moves) > 8) {
-    clean.movesJson = JSON.stringify(clean.moves);
-    delete clean.moves;
-  }
+/** Document fields -> Firestore payload for an existing document (removals become deletes). */
+function toMergePayload(fields: PoolFields, actorUid: string): Record<string, unknown> {
   return {
-    docId: normalized.id,
-    payload: {
-      ...clean,
-      commercialUse: true,
-      createdBy: actorUid,
-      updatedBy: actorUid,
-      updatedAt: serverTimestamp(),
-    },
+    ...Object.fromEntries(
+      Object.entries(fields).map(([k, v]) => [k, v === REMOVE_FIELD ? deleteField() : v])
+    ),
+    updatedBy: actorUid,
+    updatedAt: serverTimestamp(),
   };
+}
+
+function toCreatePayload(fields: PoolFields, actorUid: string): Record<string, unknown> {
+  return {
+    ...withoutRemovals(fields),
+    createdBy: actorUid,
+    updatedBy: actorUid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+/** Stored documents among `ids` (several small queries instead of one request per document). */
+async function fetchExistingDocs(
+  ids: readonly string[]
+): Promise<Map<string, Record<string, unknown>>> {
+  const firestore = requireDb();
+  const unique = Array.from(new Set(ids));
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += 30) chunks.push(unique.slice(i, i + 30));
+  const found = new Map<string, Record<string, unknown>>();
+  for (let i = 0; i < chunks.length; i += 10) {
+    const snaps = await Promise.all(
+      chunks
+        .slice(i, i + 10)
+        .map((chunk) =>
+          getDocs(query(collection(firestore, 'problemPool'), where(documentId(), 'in', chunk)))
+        )
+    );
+    for (const snap of snaps) for (const d of snap.docs) found.set(d.id, d.data());
+  }
+  return found;
 }
 
 /**
@@ -110,80 +109,49 @@ export async function savePuzzleToPool(
   actorUid: string
 ): Promise<string> {
   const firestore = requireDb();
-  const { docId, payload } = buildPoolPayload(puzzle, actorUid);
+  const { docId, fields } = buildPoolFields(puzzle);
+  if (byteLength(withoutRemovals(fields)) > MAX_POOL_DOC_BYTES) {
+    throw new PoolSaveError('The variation tree is too large to store.', {
+      problems: [{ docId, title: puzzle.title, reason: 'too_large' }],
+    });
+  }
   const ref = doc(firestore, 'problemPool', docId);
   const existing = await getDoc(ref);
-
   if (existing.exists()) {
-    const prevCreatedBy = existing.data().createdBy;
-    await setDoc(
-      ref,
-      {
-        ...payload,
-        createdBy: typeof prevCreatedBy === 'string' ? prevCreatedBy : actorUid,
-      },
-      { merge: true }
-    );
+    await setDoc(ref, toMergePayload(fields, actorUid), { merge: true });
   } else {
-    await setDoc(ref, {
-      ...payload,
-      createdAt: serverTimestamp(),
-    });
+    await setDoc(ref, toCreatePayload(fields, actorUid));
   }
   return docId;
 }
 
 /**
- * Batch-syncs multiple puzzles into Firestore problemPool with dual safety caps
- * (<= 250 docs AND <= 4 MiB serialized bytes per batch) so huge classical books
- * never hit Firestore's 10 MiB batch request limit.
+ * Saves many puzzles. Everything is checked before the first write (invalid data, size, an ID
+ * that already belongs to another position); re-importing keeps who created a puzzle and when.
+ * Throws `PoolSaveError` with the exact puzzles concerned.
  */
 export async function saveBatchToPool(
   puzzles: readonly AuthorDraftPuzzle[],
-  actorUid: string
+  actorUid: string,
+  onProgress?: (saved: number, total: number) => void
 ): Promise<number> {
   if (puzzles.length === 0) return 0;
   const firestore = requireDb();
-
-  const MAX_DOCS_PER_BATCH = 250;
-  const MAX_BYTES_PER_BATCH = 4 * 1024 * 1024;
-  let saved = 0;
-  let batch = writeBatch(firestore);
-  let batchCount = 0;
-  let batchBytes = 0;
-
-  async function flush() {
-    if (batchCount === 0) return;
-    await batch.commit();
-    saved += batchCount;
-    batch = writeBatch(firestore);
-    batchCount = 0;
-    batchBytes = 0;
-  }
-
-  for (const puzzle of puzzles) {
-    const { docId, payload } = buildPoolPayload(puzzle, actorUid);
-    const estBytes = JSON.stringify(payload).length * 2 + 512;
-    if (
-      batchCount > 0 &&
-      (batchCount >= MAX_DOCS_PER_BATCH ||
-        batchBytes + estBytes > MAX_BYTES_PER_BATCH)
-    ) {
-      await flush();
-    }
-    batch.set(
-      doc(firestore, 'problemPool', docId),
-      {
-        ...payload,
-        createdAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-    batchCount += 1;
-    batchBytes += estBytes;
-  }
-  await flush();
-  return saved;
+  const existing = await fetchExistingDocs(puzzles.map((p) => toPoolDocId(String(p.id))));
+  const batches = splitIntoBatches(planPoolWrites(puzzles, existing));
+  return commitBatches(
+    batches,
+    async (writes) => {
+      const batch = writeBatch(firestore);
+      for (const { docId, fields, isNew } of writes) {
+        const ref = doc(firestore, 'problemPool', docId);
+        if (isNew) batch.set(ref, toCreatePayload(fields, actorUid));
+        else batch.set(ref, toMergePayload(fields, actorUid), { merge: true });
+      }
+      await batch.commit();
+    },
+    onProgress
+  );
 }
 
 /**
@@ -193,69 +161,35 @@ export async function saveBatchToPool(
  */
 export async function syncVariationsToPool(
   puzzles: readonly AuthorDraftPuzzle[],
-  actorUid: string
+  actorUid: string,
+  onProgress?: (saved: number, total: number) => void
 ): Promise<number> {
   if (puzzles.length === 0) return 0;
   const firestore = requireDb();
-
-  let synced = 0;
-  const CHUNK_SIZE = 200;
-  for (let i = 0; i < puzzles.length; i += CHUNK_SIZE) {
-    const chunk = puzzles.slice(i, i + CHUNK_SIZE);
-    const existingSnaps = await Promise.all(
-      chunk.map((p) => getDoc(doc(firestore, 'problemPool', toPoolDocId(p.id))))
-    );
-
-    const batch = writeBatch(firestore);
-    chunk.forEach((puzzle, idx) => {
-      const { docId, payload } = buildPoolPayload(
-        { ...puzzle, kind: puzzle.kind ?? 'puzzle', status: 'ready' },
-        actorUid
-      );
-      const ref = doc(firestore, 'problemPool', docId);
-      if (existingSnaps[idx].exists()) {
-        const patch: Record<string, unknown> = {
-          updatedBy: actorUid,
-          updatedAt: serverTimestamp(),
-        };
-        if (payload.moves !== undefined) patch.moves = payload.moves;
-        if (payload.rightMoves !== undefined) patch.rightMoves = payload.rightMoves;
-        if (payload.wrongMoves !== undefined) patch.wrongMoves = payload.wrongMoves;
-        batch.set(ref, patch, { merge: true });
-      } else {
-        batch.set(
-          ref,
-          {
-            ...payload,
-            createdAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
+  const reviewed = puzzles.map((p) => ({
+    ...p,
+    kind: p.kind ?? ('puzzle' as const),
+    status: p.moves && !p.moves.some((n) => n.outcome === 'right') ? ('draft' as const) : ('ready' as const),
+  }));
+  const existing = await fetchExistingDocs(reviewed.map((p) => toPoolDocId(String(p.id))));
+  const batches = splitIntoBatches(planPoolWrites(reviewed, existing), 200);
+  return commitBatches(
+    batches,
+    async (writes) => {
+      const batch = writeBatch(firestore);
+      for (const { docId, fields, isNew } of writes) {
+        const ref = doc(firestore, 'problemPool', docId);
+        if (isNew) batch.set(ref, toCreatePayload(fields, actorUid));
+        else batch.set(ref, toMergePayload(answerFields(fields), actorUid), { merge: true });
       }
-      synced += 1;
-    });
-    await batch.commit();
-  }
-  return synced;
+      await batch.commit();
+    },
+    onProgress
+  );
 }
 
 function mapPoolDoc(id: string, data: Record<string, unknown>): PoolPuzzleDoc {
-  let hydrated: Record<string, unknown> = data;
-  if (
-    !Array.isArray(data.moves) &&
-    typeof data.movesJson === 'string' &&
-    data.movesJson.trim().startsWith('[')
-  ) {
-    try {
-      const parsedMoves = JSON.parse(data.movesJson);
-      if (Array.isArray(parsedMoves)) {
-        hydrated = { ...data, moves: parsedMoves };
-      }
-    } catch {
-      // ignore corrupted movesJson
-    }
-  }
-  const normalized = normalizeDraftPuzzle({ ...hydrated, id });
+  const normalized = normalizeDraftPuzzle({ ...data, moves: readStoredTree(data), id });
   return {
     ...normalized,
     commercialUse: true,
@@ -386,6 +320,35 @@ export async function deletePuzzlesBatchFromPool(
   return deleted;
 }
 
+async function bookDocs(collectionId: string) {
+  const snap = await getDocs(
+    query(
+      collection(requireDb(), 'problemPool'),
+      where('collectionId', '==', collectionId)
+    )
+  );
+  return snap.docs;
+}
+
+/**
+ * Every problem of a book, whatever filters are active on screen. Problems without a book
+ * (`classical-misc`) have no ID to search for, so for them the whole pool is read once.
+ */
+export async function fetchBookPuzzles(collectionId: string): Promise<BookEntry[]> {
+  if (collectionId === 'classical-misc') {
+    const all = await queryProblemPool({ kind: 'puzzle', maxResults: 10000 });
+    return all.filter((p) => !p.collectionId && classifyPoolSection(p) === 'classical');
+  }
+  return (await bookDocs(collectionId)).map((d) => {
+    const { title, collectionIndex } = d.data();
+    return {
+      id: d.id,
+      title: String(title ?? ''),
+      ...(typeof collectionIndex === 'number' ? { collectionIndex } : {}),
+    };
+  });
+}
+
 /**
  * Deletes EVERY puzzle belonging to a classical book pack (`collectionId`),
  * querying Firestore directly so no puzzle is missed by client-side filters or pagination caps.
@@ -394,19 +357,10 @@ export async function deleteClassicalBookFromPool(
   collectionId: string,
   fallbackIds: readonly string[] = []
 ): Promise<{ deletedCount: number; deletedIds: string[] }> {
-  const firestore = requireDb();
   const idSet = new Set<string>(fallbackIds.map((id) => toPoolDocId(id)).filter(Boolean));
   const cleanColId = collectionId.trim();
   if (cleanColId && cleanColId !== 'classical-misc') {
-    const snap = await getDocs(
-      query(
-        collection(firestore, 'problemPool'),
-        where('collectionId', '==', cleanColId)
-      )
-    );
-    for (const d of snap.docs) {
-      idSet.add(d.id);
-    }
+    for (const d of await bookDocs(cleanColId)) idSet.add(d.id);
   }
   const allIds = Array.from(idSet);
   const deletedCount = await deletePuzzlesBatchFromPool(allIds);

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from collections import deque
 import json
-import os
-import select
 import subprocess
 import sys
 import threading
@@ -13,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from tsumego_frame import build_tsumego_frame_stones
+from solver_core import GPU_LIMITS, LineReader, exchange, solve_position
 
 from sgf_core import (
     build_board_snapshots,
@@ -32,6 +30,7 @@ class KataGoGpuEngine:
         self.model_path = model_path
         self.config_path = config_path
         self.proc: subprocess.Popen | None = None
+        self._reader: LineReader | None = None
         self.stderr_tail: deque[str] = deque(maxlen=100)
         self._lock = threading.Lock()
         self._qid = 0
@@ -63,6 +62,8 @@ class KataGoGpuEngine:
                 print(f"[katago] {cleaned}", file=sys.stderr, flush=True)
 
         threading.Thread(target=_drain_stderr, daemon=True).start()
+        assert self.proc.stdout
+        self._reader = LineReader(self.proc.stdout)
 
     def _ensure_alive(self) -> None:
         if self.proc is None or self.proc.poll() is not None:
@@ -81,15 +82,8 @@ class KataGoGpuEngine:
                 self.proc = None
 
     def _readline_with_timeout(self, deadline: float) -> str:
-        assert self.proc and self.proc.stdout
-        if os.name == "posix":
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Timed out waiting for KataGo response.")
-            ready, _, _ = select.select([self.proc.stdout], [], [], remaining)
-            if not ready:
-                raise TimeoutError("Timed out waiting for KataGo response.")
-        return self.proc.stdout.readline()
+        assert self._reader
+        return self._reader.readline(deadline)
 
     def query_turns(
         self,
@@ -180,500 +174,57 @@ class KataGoGpuEngine:
 
             return results
 
+    def _ask(self, queries: list[dict[str, Any]], timeout_sec: float) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            self._ensure_alive()
+            assert self.proc and self.proc.stdin and self._reader
+            self._qid += 1
+            try:
+                answers = exchange(self.proc.stdin, self._reader, f"pos-{self._qid}", queries, timeout_sec)
+            except (EOFError, OSError) as exc:
+                tail = "\n".join(list(self.stderr_tail)[-15:])
+                self.close()
+                raise RuntimeError(f"KataGo terminated unexpectedly:\n{tail}") from exc
+            if not answers:
+                # Nothing at all came back: treat the process as hung and start fresh next time.
+                self.close()
+            return answers
+
     def analyze_single_position(
         self,
         *,
         board_size: int,
         stones: list[dict[str, Any]],
         to_play: str,
-        ruleset: str = "chinese",
-        komi: float = 7.5,
         moves: list[dict[str, Any]] | None = None,
         handicap: int = 0,
-        max_visits: int = 180,
-        focus_box: dict[str, int] | None = None,
-        local_depth: int = 12,
-        expand_tree: bool = False,
-        wrong_refutation_count: int = 3,
-        use_tsumego_frame: bool = False,
-        wall_color: str = "auto",
+        **options: Any,
     ) -> dict[str, Any]:
-        """Stateless single-position deep check (0 Firestore writes) for What-If & local Tsumego."""
-        visits = max(24, min(5000, int(max_visits)))
-        t0 = time.monotonic()
-
-        frame_applied = False
-        detected_wall: str | None = None
-        ko_threat_pts: list[tuple[int, int]] = []
-        effective_stones = stones
-        use_moves = _can_replay_clean_moves(moves, to_play, board_size, handicap)
-        if not use_moves and use_tsumego_frame and board_size >= 13:
-            wall_override = wall_color if wall_color in ("B", "W") else "auto"
-            effective_stones, detected_wall, frame_applied, ko_threat_pts = build_tsumego_frame_stones(
-                stones,
-                board_size,
-                "W" if to_play == "W" else "B",
-                focus_box=focus_box,
-                wall_color_override=wall_override,
-            )
-
-        if use_moves:
+        """Stateless single-position deep check (0 Firestore writes). See solver_core.solve_position."""
+        replay = None
+        if _can_replay_clean_moves(moves, to_play, board_size, handicap):
             assert moves is not None
-            initial_stones_gtp = [
-                ["B", xy_to_gtp(hx, hy, board_size)]
-                for hx, hy in _get_handicap_stones(board_size, handicap)
-            ]
-            moves_gtp = [
+            replay = (
+                [["B", xy_to_gtp(x, y, board_size)] for x, y in _get_handicap_stones(board_size, handicap)],
                 [
-                    "W" if mv.get("color") == "W" else "B",
-                    "pass"
-                    if (mv.get("isPass") or mv.get("type") == "pass")
-                    else xy_to_gtp(int(mv["x"]), int(mv["y"]), board_size),
-                ]
-                for mv in moves
-            ]
-            initial_player = moves_gtp[0][0]
-        else:
-            seen_pts: set[tuple[int, int]] = set()
-            initial_stones_gtp = []
-            for s in effective_stones:
-                sx, sy = int(s["x"]), int(s["y"])
-                if sx < 0 or sy < 0 or sx >= board_size or sy >= board_size or (sx, sy) in seen_pts:
-                    continue
-                seen_pts.add((sx, sy))
-                initial_stones_gtp.append(
-                    ["W" if s.get("color") == "W" else "B", xy_to_gtp(sx, sy, board_size)]
-                )
-            moves_gtp = []
-            initial_player = to_play
-
-        with self._lock:
-            self._ensure_alive()
-            assert self.proc and self.proc.stdin and self.proc.stdout
-
-            ko_gtps = [xy_to_gtp(kx, ky, board_size) for kx, ky in ko_threat_pts]
-            ko_gtp_set = set(ko_gtps)
-
-            def _trim_ko_pv(pv_seq: list[str], max_len: int) -> list[str]:
-                trimmed: list[str] = []
-                for mv in pv_seq:
-                    u = (mv or "").upper()
-                    if not u or u in ko_gtp_set:
-                        break
-                    trimmed.append(u)
-                    if len(trimmed) >= max_len:
-                        break
-                return trimmed
-
-            local_restricted = False
-            local_bounds: tuple[int, int, int, int] | None = None
-            outside_gtps: list[str] = []
-            depth = max(1, min(30, int(local_depth)))
-            if focus_box is not None:
-                min_x = max(0, min(board_size - 1, int(focus_box.get("minX", 0))))
-                max_x = max(min_x, min(board_size - 1, int(focus_box.get("maxX", board_size - 1))))
-                min_y = max(0, min(board_size - 1, int(focus_box.get("minY", 0))))
-                max_y = max(min_y, min(board_size - 1, int(focus_box.get("maxY", board_size - 1))))
-                local_bounds = (min_x, max_x, min_y, max_y)
-                outside_gtps = [
-                    xy_to_gtp(x, y, board_size)
-                    for y in range(board_size)
-                    for x in range(board_size)
-                    if not (min_x <= x <= max_x and min_y <= y <= max_y)
-                    and xy_to_gtp(x, y, board_size) not in ko_gtp_set
-                ]
-                if outside_gtps and len(outside_gtps) < board_size * board_size:
-                    local_restricted = True
-
-            # Dynamic Komi auto-calibration for local tsumego (~15ms on GPU):
-            # Prevents winrate saturation at 0.0% / 100.0% when one side has far more stones/wall!
-            # Shifts komi so `to_play`'s root sits near +3.0 pts (~68% winrate), maximizing MCTS sharpness.
-            effective_komi = float(komi)
-            if local_restricted and not use_moves:
-                self._qid += 1
-                probe_qid = f"pos-cal-{self._qid}"
-                probe_req: dict[str, Any] = {
-                    "id": probe_qid,
-                    "rules": "japanese" if ruleset == "japanese" else "chinese",
-                    "komi": effective_komi,
-                    "boardXSize": board_size,
-                    "boardYSize": board_size,
-                    "initialPlayer": initial_player,
-                    "initialStones": initial_stones_gtp,
-                    "moves": moves_gtp,
-                    "analyzeTurns": [len(moves_gtp)],
-                    "maxVisits": 16,
-                    "includePolicy": False,
-                    "includeOwnership": False,
-                    "overrideSettings": {
-                        "reportAnalysisWinratesAs": "BLACK",
-                        "ignorePreRootHistory": True,
-                        "dynamicScoreUtilityFactor": 0.5,
-                        "staticScoreUtilityFactor": 0.5,
-                    },
-                    "avoidMoves": [
-                        {"player": "B", "moves": outside_gtps, "untilDepth": depth},
-                        {"player": "W", "moves": outside_gtps, "untilDepth": depth},
-                        {"player": to_play, "moves": ["pass"] + ko_gtps, "untilDepth": 1},
-                    ],
-                }
-                self.proc.stdin.write(json.dumps(probe_req) + "\n")
-                self.proc.stdin.flush()
-                probe_deadline = time.monotonic() + 15.0
-                while True:
-                    try:
-                        pline = self._readline_with_timeout(probe_deadline)
-                    except TimeoutError:
-                        break
-                    if not pline:
-                        break
-                    pline = pline.strip()
-                    if not pline:
-                        continue
-                    try:
-                        pparsed = json.loads(pline)
-                    except json.JSONDecodeError:
-                        continue
-                    if pparsed.get("id") != probe_qid or pparsed.get("isDuringSearch"):
-                        continue
-                    if "error" not in pparsed and not pparsed.get("noResults"):
-                        probe_sc = float((pparsed.get("rootInfo") or {}).get("scoreLead", 0.0))
-                        # Calibrate to 0.0 pts (~50% winrate) across full KataGo komi range (±140):
-                        # Large whole-side Guanzipu problems easily have ±60..±90 pt base score,
-                        # so clamping at ±45 left them stuck at 100.0% (+35 pts) dead-zone!
-                        calibrated = round((effective_komi + probe_sc) * 2.0) / 2.0
-                        effective_komi = max(-140.0, min(140.0, calibrated))
-                    break
-
-            self._qid += 1
-            qid = f"pos-{self._qid}"
-
-            override_settings: dict[str, Any] = {"reportAnalysisWinratesAs": "BLACK"}
-            if local_restricted:
-                override_settings.update(
-                    {
-                        "ignorePreRootHistory": True,
-                        "dynamicScoreUtilityFactor": 0.5,
-                        "staticScoreUtilityFactor": 0.5,
-                        "wideRootNoise": 0.02,
-                    }
-                )
-
-            req: dict[str, Any] = {
-                "id": qid,
-                "rules": "japanese" if ruleset == "japanese" else "chinese",
-                "komi": effective_komi,
-                "boardXSize": board_size,
-                "boardYSize": board_size,
-                "initialPlayer": initial_player,
-                "initialStones": initial_stones_gtp,
-                "moves": moves_gtp,
-                "analyzeTurns": [len(moves_gtp)],
-                "maxVisits": visits,
-                "includePolicy": bool(expand_tree),
-                "includeOwnership": True,
-                "overrideSettings": override_settings,
-            }
-            if local_restricted:
-                req["avoidMoves"] = [
-                    {"player": "B", "moves": outside_gtps, "untilDepth": depth},
-                    {"player": "W", "moves": outside_gtps, "untilDepth": depth},
-                    {"player": to_play, "moves": ["pass"] + ko_gtps, "untilDepth": 1},
-                ]
-            self.proc.stdin.write(json.dumps(req) + "\n")
-            self.proc.stdin.flush()
-
-            deadline = time.monotonic() + 45.0
-            resp: dict[str, Any] | None = None
-            while True:
-                try:
-                    line = self._readline_with_timeout(deadline)
-                except TimeoutError as exc:
-                    tail = "\n".join(list(self.stderr_tail)[-15:])
-                    self.close()
-                    raise RuntimeError(f"KataGo position check timed out.\n{tail}") from exc
-                if not line:
-                    tail = "\n".join(list(self.stderr_tail)[-15:])
-                    self.close()
-                    raise RuntimeError(f"KataGo terminated unexpectedly:\n{tail}")
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if parsed.get("id") != qid:
-                    continue
-                if "error" in parsed:
-                    raise RuntimeError(f"KataGo error: {parsed['error']}")
-                if parsed.get("isDuringSearch"):
-                    continue
-                if parsed.get("noResults"):
-                    raise RuntimeError("KataGo returned noResults for position.")
-                resp = parsed
-                break
-
-        assert resp is not None
-        root = resp.get("rootInfo") or {}
-        black_wr = round(float(root.get("winrate", 0.5)) * 100.0, 1)
-        black_sc = round(float(root.get("scoreLead", 0.0)), 1)
-
-        raw_candidates: list[dict[str, Any]] = []
-        seen_gtps: set[str] = set()
-        limit_infos = 10 if expand_tree else 4
-        for info in (resp.get("moveInfos") or [])[:limit_infos]:
-            gtp = (info.get("move") or "").upper()
-            xy = gtp_to_xy(gtp, board_size)
-            if not xy or gtp in seen_gtps or gtp in ko_gtp_set:
-                continue
-            seen_gtps.add(gtp)
-            wr_m = _mover_winrate(float(info.get("winrate", 0.5)), to_play)
-            sc_m = _mover_score_lead(float(info.get("scoreLead", 0.0)), to_play)
-            raw_candidates.append(
-                {
-                    "gtp": gtp,
-                    "x": xy[0],
-                    "y": xy[1],
-                    "winrate": round(wr_m * 100.0, 1),
-                    "scoreLead": round(sc_m, 1),
-                    "prior": round(float(info.get("prior", 0.0)), 4),
-                    "_rootVisits": int(info.get("visits", 0)),
-                    "pv": _trim_ko_pv(list(info.get("pv") or [gtp]), 18) or [gtp],
-                }
+                    [
+                        "W" if mv.get("color") == "W" else "B",
+                        "pass"
+                        if (mv.get("isPass") or mv.get("type") == "pass")
+                        else xy_to_gtp(int(mv["x"]), int(mv["y"]), board_size),
+                    ]
+                    for mv in moves
+                ],
             )
-
-        def _sort_candidates_tsumego(cands: list[dict[str, Any]]) -> None:
-            if not cands:
-                return
-            # CRITICAL: Never let a 1-5 visit MCTS hallucination (e.g. T11 +8.7 at 2 visits)
-            # outrank deeply-verified moves (e.g. 400+ visits)! Only moves with sufficient
-            # search visits compete in the top scoreLead tier; unverified low-visit moves
-            # always sort behind verified moves until Stage-2 deeply verifies them.
-            max_v = max(int(c.get("_effectiveVisits", c.get("_rootVisits", 0))) for c in cands)
-            min_verified = max(12, int(max_v * 0.08))
-            cands.sort(
-                key=lambda c: (
-                    0 if int(c.get("_effectiveVisits", c.get("_rootVisits", 0))) >= min_verified else 1,
-                    -round(float(c["scoreLead"]) / 0.3),
-                    -float(c["scoreLead"]),
-                    -float(c["winrate"]),
-                )
-            )
-
-        if local_restricted:
-            _sort_candidates_tsumego(raw_candidates)
-
-        tree_expanded = False
-        if expand_tree and raw_candidates:
-            top = raw_candidates[0]
-            max_root_v = max(int(c.get("_rootVisits", 0)) for c in raw_candidates)
-            min_root_verified = max(12, int(max_root_v * 0.08))
-            right_list = [top]
-            wrong_pool: list[dict[str, Any]] = []
-            for cand in raw_candidates[1:]:
-                sc_drop = top["scoreLead"] - cand["scoreLead"]
-                is_ver = int(cand.get("_rootVisits", 0)) >= min_root_verified
-                if len(right_list) < 2 and is_ver and sc_drop <= 1.0:
-                    right_list.append(cand)
-                else:
-                    wrong_pool.append(cand)
-
-            # Supplement tempting human-intuitive wrong moves from neural policy inside local box
-            target_wrong = max(0, min(5, int(wrong_refutation_count)))
-            policy = resp.get("policy")
-            if isinstance(policy, list) and len(policy) >= board_size * board_size and len(wrong_pool) < target_wrong:
-                policy_extras: list[tuple[float, int, int, str]] = []
-                for y in range(board_size):
-                    for x in range(board_size):
-                        if local_bounds is not None:
-                            if not (local_bounds[0] <= x <= local_bounds[1] and local_bounds[2] <= y <= local_bounds[3]):
-                                continue
-                        p_val = float(policy[y * board_size + x])
-                        if p_val <= 0.008:
-                            continue
-                        gtp = xy_to_gtp(x, y, board_size)
-                        if gtp in seen_gtps or gtp in ko_gtp_set:
-                            continue
-                        policy_extras.append((p_val, x, y, gtp))
-                policy_extras.sort(key=lambda item: item[0], reverse=True)
-                for p_val, x, y, gtp in policy_extras:
-                    if len(wrong_pool) >= target_wrong:
-                        break
-                    seen_gtps.add(gtp)
-                    wrong_pool.append(
-                        {
-                            "gtp": gtp,
-                            "x": x,
-                            "y": y,
-                            "winrate": round(max(0.1, top["winrate"] - 20.0), 1),
-                            "scoreLead": round(top["scoreLead"] - 8.0, 1),
-                            "prior": round(p_val, 4),
-                            "_rootVisits": 0,
-                            "pv": [gtp],
-                        }
-                    )
-
-            # Pick the most tempting wrong moves by human intuition (`prior`)
-            wrong_pool.sort(key=lambda c: float(c.get("prior", 0.0)), reverse=True)
-            chosen_wrongs = wrong_pool[:target_wrong]
-
-            # Batch follow-up queries on L4 GPU:
-            # 1) After top正解 -> capture opponent's top 2 toughest resistances (dual defense tree)
-            # 2) After each tempting wrong move -> capture opponent's sharpest 6-10 move refutation!
-            # Scale Stage-2 follow-up visits proportionally with root visits so deep 1000v/3000v
-            # root lines are NEVER overwritten by a shallow 120v follow-up search!
-            right_sub_visits = max(160, min(1500, visits // 2))
-            wrong_sub_visits = max(120, min(800, visits // 3))
-            followup_specs: list[tuple[str, dict[str, Any], int]] = []
-            followup_specs.append(("right", top, right_sub_visits))
-            for w_cand in chosen_wrongs:
-                followup_specs.append(("wrong", w_cand, wrong_sub_visits))
-
-            followup_resps: dict[str, dict[str, Any]] = {}
-            sent_specs: list[tuple[str, str, dict[str, Any]]] = []
-            with self._lock:
-                self._ensure_alive()
-                assert self.proc and self.proc.stdin and self.proc.stdout
-                pending_ids: dict[str, tuple[str, dict[str, Any]]] = {}
-                sub_depth = max(1, depth - 1)
-                for kind, cand, sub_visits in followup_specs:
-                    self._qid += 1
-                    sub_qid = f"pos-sub-{self._qid}"
-                    sent_specs.append((sub_qid, kind, cand))
-                    sub_moves = list(moves_gtp) + [[to_play, cand["gtp"]]]
-                    sub_req: dict[str, Any] = {
-                        "id": sub_qid,
-                        "rules": "japanese" if ruleset == "japanese" else "chinese",
-                        "komi": effective_komi,
-                        "boardXSize": board_size,
-                        "boardYSize": board_size,
-                        "initialPlayer": initial_player,
-                        "initialStones": initial_stones_gtp,
-                        "moves": sub_moves,
-                        "analyzeTurns": [len(sub_moves)],
-                        "maxVisits": sub_visits,
-                        "includePolicy": False,
-                        "includeOwnership": False,
-                        "overrideSettings": (
-                            {
-                                "reportAnalysisWinratesAs": "BLACK",
-                                "ignorePreRootHistory": True,
-                                "dynamicScoreUtilityFactor": 0.5,
-                                "staticScoreUtilityFactor": 0.5,
-                            }
-                            if local_restricted
-                            else {"reportAnalysisWinratesAs": "BLACK"}
-                        ),
-                    }
-                    if local_restricted and outside_gtps:
-                        sub_req["avoidMoves"] = [
-                            {"player": "B", "moves": outside_gtps, "untilDepth": sub_depth},
-                            {"player": "W", "moves": outside_gtps, "untilDepth": sub_depth},
-                        ]
-                    self.proc.stdin.write(json.dumps(sub_req) + "\n")
-                    pending_ids[sub_qid] = (kind, cand)
-                self.proc.stdin.flush()
-
-                sub_deadline = time.monotonic() + 45.0
-                while pending_ids:
-                    try:
-                        line = self._readline_with_timeout(sub_deadline)
-                    except TimeoutError:
-                        break
-                    if not line:
-                        break
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        parsed = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    pid = parsed.get("id")
-                    if pid not in pending_ids:
-                        continue
-                    if parsed.get("isDuringSearch"):
-                        continue
-                    pending_ids.pop(pid, None)
-                    if "error" not in parsed and not parsed.get("noResults"):
-                        followup_resps[pid] = parsed
-
-            # Map responses back to candidates using exact recorded sub_qid (thread-safe)
-            for sub_resp_id, kind, cand in sent_specs:
-                sub_resp = followup_resps.get(sub_resp_id)
-                if not sub_resp:
-                    continue
-                sub_infos = sub_resp.get("moveInfos") or []
-                sub_root = sub_resp.get("rootInfo") or {}
-                sub_actual_visits = int(sub_root.get("visits", 0))
-                root_mv_visits = int(cand.get("_rootVisits", 0))
-                cand["_effectiveVisits"] = max(root_mv_visits, sub_actual_visits)
-                if kind == "right" and sub_infos:
-                    # Only replace root PV if Stage-2 searched at least as deeply as root did on this move
-                    opp1 = sub_infos[0]
-                    opp1_pv = _trim_ko_pv([cand["gtp"]] + list(opp1.get("pv") or [opp1.get("move", "")]), 18)
-                    if opp1_pv and (sub_actual_visits >= root_mv_visits or len(opp1_pv) > len(cand.get("pv") or [])):
-                        cand["pv"] = opp1_pv
-                    # If Stage-2 searched deeper than root on this candidate, update its scoreLead/winrate too
-                    # so a hallucinated #1 is immediately demoted if Stage-2 refutes it!
-                    if sub_actual_visits >= root_mv_visits:
-                        wr_after = _mover_winrate(float(sub_root.get("winrate", 0.5)), to_play)
-                        sc_after = _mover_score_lead(float(sub_root.get("scoreLead", 0.0)), to_play)
-                        cand["winrate"] = round(wr_after * 100.0, 1)
-                        cand["scoreLead"] = round(sc_after, 1)
-                    if len(sub_infos) >= 2:
-                        opp2 = sub_infos[1]
-                        opp2_visits = int(opp2.get("visits", 0))
-                        opp1_sc = float(opp1.get("scoreLead", 0.0))
-                        opp2_sc = float(opp2.get("scoreLead", 0.0))
-                        if opp2_visits >= 12 or abs(opp1_sc - opp2_sc) <= 4.0:
-                            opp2_pv = _trim_ko_pv([cand["gtp"]] + list(opp2.get("pv") or [opp2.get("move", "")]), 18)
-                            if len(opp2_pv) >= 2:
-                                cand["extraPvs"] = [opp2_pv]
-                    tree_expanded = True
-                elif kind == "wrong" and sub_infos:
-                    ref_info = sub_infos[0]
-                    ref_pv = _trim_ko_pv([cand["gtp"]] + list(ref_info.get("pv") or [ref_info.get("move", "")]), 16)
-                    if ref_pv and (sub_actual_visits >= root_mv_visits or len(ref_pv) > len(cand.get("pv") or [])):
-                        cand["pv"] = ref_pv
-                    # Only overwrite root's winrate/scoreLead when Stage-2 actually searched deeper than root
-                    # (e.g. policy-injected or low-visit wrong candidates), never downgrade a deep root eval!
-                    if sub_actual_visits >= root_mv_visits:
-                        wr_after = _mover_winrate(float(sub_root.get("winrate", 0.5)), to_play)
-                        sc_after = _mover_score_lead(float(sub_root.get("scoreLead", 0.0)), to_play)
-                        cand["winrate"] = round(wr_after * 100.0, 1)
-                        cand["scoreLead"] = round(sc_after, 1)
-                    cand["deepRefuted"] = True
-                    tree_expanded = True
-
-            # Re-sort combined list with visit-verified scoreLead ranking
-            best_moves = right_list + chosen_wrongs
-            _sort_candidates_tsumego(best_moves)
-        else:
-            best_moves = raw_candidates[:4]
-
-        for bm in best_moves:
-            eff_v = int(bm.pop("_effectiveVisits", bm.get("_rootVisits", 0)))
-            bm.pop("_rootVisits", None)
-            bm["visits"] = eff_v
-
-        ownership_encoded = encode_ownership_map(resp.get("ownership"), board_size)
-        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
-        return {
-            "blackWinrate": black_wr,
-            "blackScoreLead": black_sc,
-            "toPlay": to_play,
-            "bestMoves": best_moves,
-            "ownershipMap": ownership_encoded,
-            "visits": int(root.get("visits", visits)),
-            "elapsedMs": elapsed_ms,
-            "engine": "gpu",
-            "localRestricted": local_restricted,
-            "treeExpanded": tree_expanded,
-            "tsumegoFrameApplied": frame_applied,
-            "wallColor": detected_wall,
-        }
+        return solve_position(
+            self._ask,
+            GPU_LIMITS,
+            board_size=board_size,
+            stones=stones,
+            to_play=to_play,
+            replay=replay,
+            **options,
+        )
 
 
 def _mover_winrate(black_wr: float, mover_color: str) -> float:
