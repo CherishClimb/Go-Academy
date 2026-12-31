@@ -569,8 +569,28 @@ export function SgfAutoSolveView() {
       return;
     }
 
-    // Auto-fill collection title from folder name if empty
-    let effectiveTitle = collectionTitle.trim();
+    // If workspace already has items, ask whether to replace (start new book) or append!
+    let replaceExisting = false;
+    if (items.length > 0) {
+      replaceExisting = window.confirm(
+        locale === 'zh'
+          ? `当前工作台已有 ${items.length} 题（${collectionTitle.trim() || '未命名题集'}）。\n\n点「确定」：清空旧题并开一本新书（自动更新书名与编号）\n点「取消」：追加到当前题集末尾`
+          : `Workspace already has ${items.length} problem(s).\n\nOK: Replace with a new book (auto-update title/ID)\nCancel: Append to current collection`
+      );
+    }
+
+    const startingFresh = items.length === 0 || replaceExisting;
+    let effectiveTitle = startingFresh ? '' : collectionTitle.trim();
+    if (startingFresh) {
+      setCollectionTitle('');
+      setCollectionId('');
+      setCollectionAuthor('');
+      setCollectionDesc('');
+      setVolumeLevelMap({});
+      setCheckedIds(new Set());
+    }
+
+    // Auto-fill collection title from folder name when starting a fresh book
     if (!effectiveTitle) {
       const rel = (
         sgfFiles[0] as File & { webkitRelativePath?: string }
@@ -578,15 +598,13 @@ export function SgfAutoSolveView() {
       if (rel && rel.includes('/')) {
         effectiveTitle = rel.split('/')[0].trim();
         setCollectionTitle(effectiveTitle);
-        if (!collectionId.trim()) {
-          setCollectionId(slugifyCollectionId(effectiveTitle));
-        }
+        setCollectionId(slugifyCollectionId(effectiveTitle));
       }
     }
 
     const added: AutoSolveQueueItem[] = [];
     const errors: string[] = [];
-    const baseCount = items.length;
+    const baseCount = startingFresh ? 0 : items.length;
 
     for (let i = 0; i < sgfFiles.length; i += 1) {
       const file = sgfFiles[i];
@@ -599,11 +617,12 @@ export function SgfAutoSolveView() {
         if (!effectiveTitle && collectionResult.collectionTitle) {
           effectiveTitle = collectionResult.collectionTitle;
           setCollectionTitle(effectiveTitle);
-          if (!collectionId.trim()) {
-            setCollectionId(slugifyCollectionId(effectiveTitle));
-          }
+          setCollectionId(slugifyCollectionId(effectiveTitle));
         }
-        if (!collectionDesc.trim() && collectionResult.collectionDescription) {
+        if (
+          (startingFresh || !collectionDesc.trim()) &&
+          collectionResult.collectionDescription
+        ) {
           setCollectionDesc(collectionResult.collectionDescription);
         }
         for (const parsed of collectionResult.items) {
@@ -618,6 +637,18 @@ export function SgfAutoSolveView() {
       }
     }
 
+    // Fallback: infer book title from first problem's classical title (e.g. "官子谱上卷第1题" -> "官子谱")
+    if (!effectiveTitle && added.length > 0) {
+      const firstTitle = added[0].title.trim();
+      const cnBookMatch = firstTitle.match(/^(.+?)(?:[上中下]卷|第\s*\d+\s*[卷册章题部])/);
+      const inferred = cnBookMatch?.[1]?.trim() || firstTitle.slice(0, 32);
+      if (inferred) {
+        effectiveTitle = inferred;
+        setCollectionTitle(inferred);
+        setCollectionId(slugifyCollectionId(inferred));
+      }
+    }
+
     if (added.length > 0) {
       const volCounts = new Map<string, number>();
       for (const it of added) {
@@ -626,7 +657,9 @@ export function SgfAutoSolveView() {
       }
       if (volCounts.size >= 2) {
         const suggested = suggestLevelsForVolumes(Array.from(volCounts.keys()));
-        setVolumeLevelMap((prev) => ({ ...suggested, ...prev }));
+        setVolumeLevelMap((prev) =>
+          startingFresh ? suggested : { ...suggested, ...prev }
+        );
         // Apply progressive volume levels immediately & keep KataGo auto-level OFF so levels stay accurate!
         for (const it of added) {
           const vk = extractVolumeKey(it.title, it.parsed.fileName);
@@ -636,8 +669,10 @@ export function SgfAutoSolveView() {
         }
         setAutoEstimateLevel(false);
       }
-      setItems((prev) => [...prev, ...added]);
-      setSelectedId((prev) => prev ?? added[0].parsed.id);
+      setItems((prev) => (startingFresh ? added : [...prev, ...added]));
+      setSelectedId((prev) =>
+        startingFresh ? added[0].parsed.id : prev ?? added[0].parsed.id
+      );
     }
 
     if (errors.length > 0) {
@@ -1930,6 +1965,12 @@ export function SgfAutoSolveView() {
                           setItems([]);
                           setSelectedId(null);
                           setCheckedIds(new Set());
+                          setCollectionTitle('');
+                          setCollectionId('');
+                          setCollectionAuthor('');
+                          setCollectionDesc('');
+                          setVolumeLevelMap({});
+                          setLevelAppliedNotice(null);
                           setFeedback(null);
                           setAutoSavedAt(null);
                           try {
