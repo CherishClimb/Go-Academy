@@ -52,9 +52,10 @@ Transform the student & class experience (`/academy/class/:classId`, `/academy`,
 ---
 
 ## 5. Verification Evidence & Status (2027-01-01)
-- **Status:** Implemented & E2E-verified locally (deployment pending explicit user confirmation).
+- **Status:** Implemented, E2E-verified, pushed, and deployed.
+- **Commits on `origin/main`:** `ea643ae` (`autosolve` human verification, original-book-first, pinned Go boards) · `c3c3dc1` (`student-ux` Homework/Footprint split, copy slimming, rules hardening, Emulator E2E suite)
 - **Unit & Adversarial Tests:** `node --experimental-strip-types --test tests/*.test.ts` → **150 / 150 passed** (including `tests/studentExperience.test.ts` & `tests/autoSolveReview.test.ts`).
 - **Production Build:** `npm run build` (`tsc -b && vite build`) → **0 errors**.
 - **Independent Read-Only Audit (Workflow Rule 4):** Audited `firestore.rules`, `lessonSummaryService.ts`, `studentClassState.ts`, `ClassPage.tsx`, `ClassHomeworkPanel.tsx`, `StudentFootprintPanel.tsx`, `FootprintPuzzleReviewer.tsx`, `ProtectedRoute.tsx`, `AuthContext.tsx`, and `autoSolveReview.ts`. 0 P0 issues; all 6 P1 & 6 P2 findings consolidated in one pass with regression tests.
 - **5-Scenario Real-Browser E2E (`Playwright` + local Firebase Auth & Firestore Emulators via `firebase emulators:exec --only auth,firestore --project demo-fwga "node e2e/run-e2e.mjs"`):** **4 / 4 test suites (all 5 acceptance scenarios) passed in 1.2m**, zero `pageerror`s.
-- **Deploy Status:** Not yet deployed (`firestore.rules` + Firebase Hosting awaiting explicit confirmation).
+- **Deploy Status:** Deployed to `fun-with-go-academy` (`firestore.rules` released + Firebase Hosting live at `https://fun-with-go-academy.web.app`, 33 files).
