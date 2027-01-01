@@ -52,6 +52,7 @@ class KataGoGpuEngine:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=True,  # lets stop_process end everything the engine started
         )
 
         def _drain_stderr() -> None:

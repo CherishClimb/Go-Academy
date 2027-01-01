@@ -19,7 +19,13 @@ export interface CheckpointStore<T extends object> {
   load(): Promise<(T & { savedAt: number }) | null>;
   /** Time of the saved copy, or null when no backend accepted it. */
   save(payload: T): Promise<number | null>;
-  clear(): Promise<void>;
+  /**
+   * Like `save`, for a page that may be gone at any moment: also puts a copy into the fallback
+   * before returning, without waiting for writes that are still running.
+   */
+  saveBeforeLeaving(payload: T): Promise<number | null>;
+  /** False when an old copy may still be there and would be restored. */
+  clear(): Promise<boolean>;
 }
 
 export function createCheckpointStore<T extends object>(
@@ -28,6 +34,8 @@ export function createCheckpointStore<T extends object>(
   now: () => number = Date.now
 ): CheckpointStore<T> {
   let last = 0;
+  /** `savedAt` of the copy left by `saveBeforeLeaving`; an older save must not remove it. */
+  let leftBehind = 0;
   let queue: Promise<unknown> = Promise.resolve();
 
   // One operation after the other: a slow old write must not finish after a newer one.
@@ -52,7 +60,18 @@ export function createCheckpointStore<T extends object>(
       return null;
     }
   };
+  // Taken when an operation is requested, not when its turn comes: the later request must win.
   const nextStamp = () => (last = Math.max(now(), last + 1));
+  const save = (payload: T): Promise<number | null> => {
+    const stamped = { ...payload, savedAt: nextStamp() };
+    return inOrder(async () => {
+      if (await tryTo(() => primary.write(stamped))) {
+        if (leftBehind < stamped.savedAt) await tryTo(() => fallback.clear());
+        return stamped.savedAt;
+      }
+      return (await tryTo(() => fallback.write(stamped))) ? stamped.savedAt : null;
+    });
+  };
 
   return {
     load: () =>
@@ -62,21 +81,27 @@ export function createCheckpointStore<T extends object>(
         last = Math.max(last, newest?.savedAt ?? 0);
         return newest && !newest.cleared ? { ...newest, savedAt: newest.savedAt ?? 0 } : null;
       }),
-    save: (payload) =>
-      inOrder(async () => {
-        const stamped = { ...payload, savedAt: nextStamp() };
-        if (await tryTo(() => primary.write(stamped))) {
-          await tryTo(() => fallback.clear());
-          return stamped.savedAt;
-        }
-        return (await tryTo(() => fallback.write(stamped))) ? stamped.savedAt : null;
-      }),
-    clear: () =>
-      inOrder(async () => {
-        const marker = { savedAt: nextStamp(), cleared: true };
-        const primaryGone = await tryTo(() => primary.clear());
-        await tryTo(() => (primaryGone ? fallback.clear() : fallback.write(marker)));
-      }),
+    save,
+    saveBeforeLeaving: (payload) => {
+      const stamped = { ...payload, savedAt: nextStamp() };
+      leftBehind = stamped.savedAt;
+      void tryTo(() => fallback.write(stamped));
+      return save(payload);
+    },
+    clear: () => {
+      const marker = { savedAt: nextStamp(), cleared: true };
+      return inOrder(async () => {
+        const [primaryGone, fallbackGone] = [
+          await tryTo(() => primary.clear()),
+          await tryTo(() => fallback.clear()),
+        ];
+        if (primaryGone && fallbackGone) return true;
+        // A newer marker on either side outranks whatever could not be deleted.
+        return (
+          (await tryTo(() => fallback.write(marker))) || (await tryTo(() => primary.write(marker)))
+        );
+      });
+    },
   };
 }
 

@@ -47,7 +47,7 @@ import {
 import { parseSgf, type ParsedSgf } from '../lib/sgf';
 import { parseSolvedJsonForPoolImport } from '../lib/sgfAutoSolve';
 import { importIssueText, knownIssueText } from '../lib/importIssue';
-import { describePoolSaveError, PoolConflictError } from '../lib/poolPayload';
+import { describePoolSaveError, PoolConflictError, positionKey } from '../lib/poolPayload';
 import {
   bookVolumes,
   CLASSICAL_DAN,
@@ -2742,9 +2742,20 @@ export function ProblemPoolView({
       );
     } catch (err: unknown) {
       setError(describePoolSaveError(err, locale));
+      // So that opening the problem again shows what is stored now.
+      if (err instanceof PoolConflictError) await refreshInList(previewPuzzle.id).catch(() => {});
     } finally {
       setSavingTags(false);
     }
+  }
+
+  /** Reads one problem again and updates the list. Null when it no longer exists. */
+  async function refreshInList(puzzleId: string): Promise<PoolPuzzleDoc | null> {
+    const [newest = null] = await fetchPuzzlesByIds([puzzleId]);
+    setPool((prev) =>
+      prev.flatMap((item) => (item.id !== puzzleId ? [item] : newest ? [newest] : []))
+    );
+    return newest;
   }
 
   /** Writes the edited answers to the pool; the list and the open preview follow at once. */
@@ -2764,6 +2775,7 @@ export function ProblemPoolView({
       return 'saved';
     } catch (err: unknown) {
       if (err instanceof PoolConflictError && err.reason === 'changed') return 'conflict';
+      if (err instanceof PoolConflictError && err.reason === 'replaced') return 'replaced';
       setError(describePoolSaveError(err, locale));
       return 'failed';
     } finally {
@@ -2775,10 +2787,16 @@ export function ProblemPoolView({
     if (!previewPuzzle) return null;
     setSavingTags(true);
     try {
-      const [newest] = await fetchPuzzlesByIds([previewPuzzle.id]);
+      const newest = await refreshInList(previewPuzzle.id);
       if (!newest) throw new PoolConflictError('deleted');
+      if (positionKey(newest) !== positionKey(previewPuzzle)) {
+        // Another problem by now: nothing shown or typed for the old one may reach it.
+        setPreviewPuzzle(newest);
+        loadTagFields(newest);
+        setUnsavedLine(false);
+        return newest;
+      }
       const { id, moves, rightMoves, wrongMoves, otherMoves } = newest;
-      setPool((prev) => prev.map((item) => (item.id === id ? newest : item)));
       setPreviewPuzzle((cur) =>
         cur?.id === id ? { ...cur, moves, rightMoves, wrongMoves, otherMoves } : cur
       );
@@ -4776,7 +4794,7 @@ export function ProblemPoolView({
               <p className="mb-2 rounded-lg border border-red-200 bg-red-50 p-2 text-xs text-red-900">{error}</p>
             )}
             <PoolAnswerEditor
-              key={previewPuzzle.id}
+              key={`${previewPuzzle.id}|${positionKey(previewPuzzle)}`}
               puzzle={previewPuzzle}
               onSave={uid ? handleSavePreviewAnswers : undefined}
               onReload={handleReloadPreview}

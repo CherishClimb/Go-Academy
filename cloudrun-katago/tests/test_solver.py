@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import os
 import sys
 import threading
 import time
@@ -248,6 +249,51 @@ def test_full_game_analysis_gives_up_on_an_engine_that_stops_reading(monkeypatch
         assert set(engine.query_turns(game=game, analyze_turns=[0], max_visits=5, timeout_sec=15.0)) == {0}
     finally:
         engine.close()
+
+
+# Starts a child that inherits stdin; neither of them ever reads.
+DEAF_FAMILY = """
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(6)"], stdin=sys.stdin)
+print(child.pid, flush=True)
+time.sleep(60)
+"""
+
+
+def test_a_child_that_keeps_the_pipe_open_cannot_hold_up_the_service(monkeypatch, tmp_path):
+    (tmp_path / "family.py").write_text(DEAF_FAMILY, encoding="utf-8")
+    (tmp_path / "good.py").write_text(BURST, encoding="utf-8")
+    real, children = scorer.subprocess.Popen, []
+
+    def popen(_cmd, **kw):
+        script = "good.py" if children else "family.py"
+        proc = real([sys.executable, str(tmp_path / script), "1"], **kw)
+        if not children:
+            children.append(int(proc.stdout.readline()))  # both processes are running now
+        return proc
+
+    monkeypatch.setattr(scorer.subprocess, "Popen", popen)
+    engine = scorer.PersistentKataGoScorer()
+    try:
+        t0 = time.monotonic()
+        assert engine._ask([{"id": "a", "pad": HUGE}], 0.3) == {}
+        assert time.monotonic() - t0 < 4.5 and not engine._lock.locked()
+        assert set(engine._ask([{"id": "b"}], 15.0)) == {"b"}
+        if os.name == "posix":
+            deadline = time.monotonic() + 3
+            while alive(children[0]) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not alive(children[0])
+    finally:
+        engine.shutdown()
+
+
+def alive(pid: int) -> bool:
+    """Linux only. A killed process that nobody has collected yet counts as gone."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
 
 
 def test_answers_survive_when_the_cancel_message_cannot_be_sent(monkeypatch):

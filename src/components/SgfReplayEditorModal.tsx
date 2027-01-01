@@ -13,6 +13,7 @@ import { MultiGoToolbar } from './MultiGoToolbar';
 import { WinrateChart } from './WinrateChart';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
+import { describePoolSaveError } from '../lib/poolPayload';
 import {
   CURRICULUM_UNITS_CATALOG,
   getCurriculumUnitTitle,
@@ -1286,7 +1287,7 @@ export function SgfReplayEditorModal({
         if (nextM) selectMomentMove(nextM.moveNumber);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describePoolSaveError(err, locale));
     } finally {
       setBusy(false);
     }

@@ -442,6 +442,8 @@ export const de: TranslationDict = {
         statusCorrect: 'Richtig! Super Zug!',
         statusWrong: 'Nicht ganz — probiere es nochmal oder weiter.',
         statusUncovered: 'Nicht gelisteter Zug — versuche einen anderen Punkt.',
+        nothingSolvable: 'Keine Aufgabe dieser Lektion hat eine bestätigte Lösung.',
+        statusNotReady: 'Die Lösung dieser Aufgabe wird noch geprüft. Sie wird vorerst nicht gewertet.',
         statusSolution: 'Lösung angezeigt.',
         finishedTitle: 'Rückblick geschafft!',
         praiseHigh: '🌟 Fantastisch! Du hast heute richtig scharf gelesen!',

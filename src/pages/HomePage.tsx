@@ -304,7 +304,7 @@ export function HomePage() {
     if (!activeDailyPuzzle || showSolution || puzzleState !== 'playing') return;
     if (dailyBoardRender.stones.some((s) => s.x === x && s.y === y)) return;
 
-    const verdict = judgeStudentMove(activeDailyPuzzle.unlistedMoves ?? 'wrong', branchCursor, x, y);
+    const verdict = judgeStudentMove(fromAcademyPuzzle(activeDailyPuzzle).unlistedPolicy, branchCursor, x, y);
     if (verdict.kind === 'unconfirmed') return;
 
     playStoneClick();

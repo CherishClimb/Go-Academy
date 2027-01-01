@@ -17,6 +17,7 @@ import { VariationTreeGraph } from './VariationTreeGraph';
 import { WarmupLeaderboard } from './WarmupLeaderboard';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
+import { importIssueText } from '../lib/importIssue';
 import type { GameMove } from '../lib/goEngine';
 import {
   PUZZLE_LEVELS,
@@ -26,7 +27,7 @@ import {
 import { resolveTreePath } from '../lib/variationTree';
 import {
   aggregateTopMissed,
-  fromAcademyPuzzle,
+  toStudentPuzzles,
   isPlayable,
   parseUploadedWarmupJson,
   rankWarmupResults,
@@ -75,7 +76,7 @@ export function ClassWarmupPanel({
   canManage: boolean;
   currentUid: string;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const uploadRef = useRef<HTMLInputElement | null>(null);
 
   const [warmup, setWarmup] = useState<ActiveWarmupDoc | null>(null);
@@ -163,7 +164,7 @@ export function ClassWarmupPanel({
       let cancelled = false;
       fetchPuzzlesByIds(warmup.puzzleIds)
         .then((docs) => {
-          if (!cancelled) setWarmupPuzzles(docs.map(fromAcademyPuzzle));
+          if (!cancelled) setWarmupPuzzles(toStudentPuzzles(docs));
         })
         .catch(() => {});
       return () => {
@@ -257,17 +258,24 @@ export function ClassWarmupPanel({
     setFeedback(null);
     try {
       const text = await file.text();
-      const parsed = parseUploadedWarmupJson(text);
+      const { puzzles: parsed, skipped } = parseUploadedWarmupJson(text);
       if (parsed.length > 50) {
         throw new Error('Max 50 puzzles per uploaded warm-up set.');
       }
       setUploadedPuzzles(parsed);
       setUploadedFileName(file.name);
+      if (skipped > 0) {
+        setFeedback(
+          locale === 'zh'
+            ? `已载入 ${parsed.length} 题；另有 ${skipped} 题没有已确认的正解，未载入。`
+            : locale === 'de'
+              ? `${parsed.length} Aufgabe(n) geladen; ${skipped} ohne bestätigte Lösung ausgelassen.`
+              : `${parsed.length} problem(s) loaded; ${skipped} without a confirmed answer left out.`
+        );
+      }
       if (!title.trim()) setTitle(file.name.replace(/\.json$/i, ''));
     } catch (err: unknown) {
-      setFeedback(
-        `Error: ${err instanceof Error ? err.message : 'Invalid JSON set.'}`
-      );
+      setFeedback(`Error: ${importIssueText(err, locale)}`);
     }
   }
 
@@ -286,7 +294,10 @@ export function ClassWarmupPanel({
         if (!lec || lec.puzzleIds.length === 0) {
           throw new Error('Please choose a lecture that contains at least 1 puzzle.');
         }
-        puzzleIds = lec.puzzleIds;
+        puzzleIds = (await fetchPuzzlesByIds(lec.puzzleIds)).filter(isPlayable).map((p) => p.id);
+        if (puzzleIds.length === 0) {
+          throw new Error(t.classPage.warmup.runner.nothingSolvable);
+        }
         sourceLabel = lec.title;
         if (!finalTitle) finalTitle = lec.title;
       } else if (sourceType === 'pool') {

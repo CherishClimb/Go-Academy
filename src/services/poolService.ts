@@ -10,9 +10,9 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  Timestamp,
   where,
   writeBatch,
-  type Timestamp,
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import type { BookEntry } from '../lib/bookLevels';
@@ -20,13 +20,12 @@ import { classifyPoolSection, normalizeDraftPuzzle, normalizeVariationTree } fro
 import {
   answerFields,
   answerUpdate,
-  buildPoolFields,
+  applyFields,
   byteLength,
   commitBatches,
   MAX_POOL_DOC_BYTES,
   mergeFields,
   planPoolWrites,
-  PoolConflictError,
   PoolSaveError,
   readStoredTrees,
   recheckWrites,
@@ -111,29 +110,32 @@ async function fetchExistingDocs(
 }
 
 /**
- * Saves (or updates) a single approved puzzle into Firestore problemPool/{puzzleId}.
+ * Saves (or updates) a single approved puzzle into Firestore problemPool/{puzzleId}. Refuses, like
+ * an import, when the ID already belongs to another position. With `keepExisting` a stored puzzle
+ * stays exactly as it is, for callers that only need it to be there.
  */
 export async function savePuzzleToPool(
   puzzle: AuthorDraftPuzzle,
-  actorUid: string
+  actorUid: string,
+  options: { keepExisting?: boolean } = {}
 ): Promise<string> {
   const firestore = requireDb();
-  const { docId, fields } = buildPoolFields(puzzle);
-  if (byteLength(withoutRemovals(fields)) > MAX_POOL_DOC_BYTES) {
-    throw new PoolSaveError('The variation tree is too large to store.', {
-      problems: [{ docId, title: puzzle.title, reason: 'too_large' }],
-    });
-  }
-  const ref = doc(firestore, 'problemPool', docId);
+  const ref = doc(firestore, 'problemPool', toPoolDocId(puzzle.id));
   await runTransaction(firestore, async (tx) => {
-    const existing = await tx.get(ref);
-    if (existing.exists()) tx.update(ref, toMergePayload(mergeFields(fields, existing.data()), actorUid));
-    else tx.set(ref, toCreatePayload(fields, actorUid));
+    const snap = await tx.get(ref);
+    const stored = new Map<string, PoolFields>();
+    if (snap.exists()) stored.set(ref.id, snap.data());
+    const [{ fields, isNew }] = planPoolWrites([puzzle], stored);
+    if (isNew) tx.set(ref, toCreatePayload(fields, actorUid));
+    else if (!options.keepExisting) tx.update(ref, toMergePayload(fields, actorUid));
   });
-  return docId;
+  return ref.id;
 }
 
-/** Changes part of one stored puzzle and returns it as it is afterwards. */
+/**
+ * Changes part of one stored puzzle and returns exactly the version that was committed. Reading it
+ * again would hide what somebody else saved a moment later, and undoing would then overwrite that.
+ */
 async function updatePuzzle(
   puzzleId: string,
   actorUid: string,
@@ -141,19 +143,22 @@ async function updatePuzzle(
 ): Promise<PoolPuzzleDoc> {
   const firestore = requireDb();
   const ref = doc(firestore, 'problemPool', toPoolDocId(puzzleId));
-  await runTransaction(firestore, async (tx) => {
+  return runTransaction(firestore, async (tx) => {
     const snap = await tx.get(ref);
-    const fields = plan(snap.exists() ? mapPoolDoc(snap.id, snap.data()) : null);
+    const stored = snap.data();
+    const fields = plan(stored ? mapPoolDoc(ref.id, stored) : null);
     if (byteLength(withoutRemovals(fields)) > MAX_POOL_DOC_BYTES) {
       throw new PoolSaveError('The variation tree is too large to store.', {
         problems: [{ docId: ref.id, title: ref.id, reason: 'too_large' }],
       });
     }
     tx.update(ref, toMergePayload(fields, actorUid));
+    return mapPoolDoc(ref.id, {
+      ...applyFields(stored ?? {}, fields),
+      updatedBy: actorUid,
+      updatedAt: Timestamp.now(),
+    });
   });
-  const saved = await getDoc(ref);
-  if (!saved.exists()) throw new PoolConflictError('deleted');
-  return mapPoolDoc(saved.id, saved.data());
 }
 
 /**
@@ -174,27 +179,21 @@ export function updatePoolTags(
   after: AuthorDraftPuzzle,
   actorUid: string
 ): Promise<PoolPuzzleDoc> {
-  return updatePuzzle(before.id, actorUid, (stored) => {
-    if (!stored) throw new PoolConflictError('deleted');
-    return tagUpdate(before, after);
-  });
+  return updatePuzzle(before.id, actorUid, (stored) => tagUpdate(before, after, stored));
 }
 
-/** Writes one batch. Every document is read again first, so nothing created meanwhile is lost. */
-async function commitRechecked(
-  writes: readonly PlannedWrite[],
-  actorUid: string,
-  onUpdate: (fields: PoolFields, stored: PoolFields) => PoolFields
-): Promise<void> {
+/** Writes one batch. Every document is read again first, so nothing done meanwhile is lost. */
+async function commitRechecked(writes: readonly PlannedWrite[], actorUid: string): Promise<void> {
   const firestore = requireDb();
   await runTransaction(firestore, async (tx) => {
     const refs = writes.map((w) => doc(firestore, 'problemPool', w.docId));
     const snaps = await Promise.all(refs.map((ref) => tx.get(ref)));
     const stored = new Map<string, PoolFields>();
     for (const snap of snaps) if (snap.exists()) stored.set(snap.id, snap.data());
-    recheckWrites(writes, stored).forEach(({ docId, fields, isNew }, i) => {
+    recheckWrites(writes, stored);
+    writes.forEach(({ fields, isNew }, i) => {
       if (isNew) tx.set(refs[i], toCreatePayload(fields, actorUid));
-      else tx.update(refs[i], toMergePayload(onUpdate(fields, stored.get(docId)!), actorUid));
+      else tx.update(refs[i], toMergePayload(fields, actorUid));
     });
   });
 }
@@ -212,11 +211,7 @@ export async function saveBatchToPool(
   if (puzzles.length === 0) return 0;
   const existing = await fetchExistingDocs(puzzles.map((p) => toPoolDocId(String(p.id))));
   const batches = splitIntoBatches(planPoolWrites(puzzles, existing));
-  return commitBatches(
-    batches,
-    (writes) => commitRechecked(writes, actorUid, mergeFields),
-    onProgress
-  );
+  return commitBatches(batches, (writes) => commitRechecked(writes, actorUid), onProgress);
 }
 
 /**
@@ -236,13 +231,10 @@ export async function syncVariationsToPool(
     status: p.moves && !p.moves.some((n) => n.outcome === 'right') ? ('draft' as const) : ('ready' as const),
   }));
   const existing = await fetchExistingDocs(reviewed.map((p) => toPoolDocId(String(p.id))));
-  const batches = splitIntoBatches(planPoolWrites(reviewed, existing));
-  return commitBatches(
-    batches,
-    (writes) =>
-      commitRechecked(writes, actorUid, (fields, stored) => mergeFields(answerFields(fields), stored)),
-    onProgress
-  );
+  const answersOnly = (fields: PoolFields, stored: PoolFields) =>
+    mergeFields(answerFields(fields), stored);
+  const batches = splitIntoBatches(planPoolWrites(reviewed, existing, answersOnly));
+  return commitBatches(batches, (writes) => commitRechecked(writes, actorUid), onProgress);
 }
 
 function mapPoolDoc(id: string, data: Record<string, unknown>): PoolPuzzleDoc {

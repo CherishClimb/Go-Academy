@@ -21,6 +21,7 @@ import {
   pairStudentsByRank,
 } from '../lib/rankPairing';
 import { replayVariationToStep } from '../lib/authorPlayback';
+import { describePoolSaveError } from '../lib/poolPayload';
 import {
   defaultKomiFor,
   replayPositionWithCaptures,
@@ -35,7 +36,8 @@ import {
 } from '../lib/variationTree';
 import {
   aggregateTopMissed,
-  fromAcademyPuzzle,
+  isPlayable,
+  toStudentPuzzles,
   rankWarmupResults,
   type WarmupDurationSec,
   type WarmupMode,
@@ -577,7 +579,7 @@ export function LiveClassroomStage({
     fetchPuzzlesByIds(activeWarmup.puzzleIds)
       .then((docs) => {
         if (!cancelled) {
-          setWarmupPuzzles(docs.map(fromAcademyPuzzle));
+          setWarmupPuzzles(toStudentPuzzles(docs));
         }
       })
       .catch((err) => {
@@ -1393,7 +1395,7 @@ export function LiveClassroomStage({
         setNotice(fmt(ls.replay.savedAllNotice, { count: targets.length }));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describePoolSaveError(err, locale));
     } finally {
       setBusy(false);
     }
@@ -1935,6 +1937,11 @@ export function LiveClassroomStage({
       setError(ls.recapNeedLecture);
       return;
     }
+    const solvable = lecturePuzzles.filter(isPlayable);
+    if (solvable.length === 0) {
+      setError(t.classPage.warmup.runner.nothingSolvable);
+      return;
+    }
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -1949,7 +1956,7 @@ export function LiveClassroomStage({
         maxPlayerMoves: recapDepth,
         sourceType: 'lecture',
         sourceLabel: selectedLecture?.title || '',
-        puzzleIds: lecturePuzzles.map((p) => p.id),
+        puzzleIds: solvable.map((p) => p.id),
       });
       if (classroom) {
         await setClassroomMode(classDoc.id, profile.uid, 'recap');

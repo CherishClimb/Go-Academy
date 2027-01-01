@@ -14,6 +14,7 @@ import {
   parseSgfCollectionText,
   parseSolvedJsonForPoolImport,
   parseUnansweredSgfItem,
+  readOriginalBranches,
   restoreAnswers,
   type CollectionBuildItemInput,
   type TsumegoCollectionProblemEntry,
@@ -28,6 +29,7 @@ import {
   setFirstMoveOutcome,
 } from '../src/lib/solvedTree.ts';
 import { importIssueText, knownIssueText } from '../src/lib/importIssue.ts';
+import { importSgfToPuzzleDraft } from '../src/lib/variationTree.ts';
 import type { PuzzleLevel, VariationMoveNode } from '../src/types/puzzle.ts';
 
 const node = (
@@ -380,6 +382,61 @@ test('SGF lines with a pass never turn into two moves of the same colour', () =>
   assert.deepEqual(branch.moves, [{ x: 5, y: 5, color: 'B' }]);
   assert.equal(branch.pv.at(-1), 'PASS');
   assert.equal(branch.hintOutcome, 'right');
+});
+
+test('an unconfirmed reply does not take back a confirmed first move', () => {
+  const { sgf, back } = viaSgf([node('B', 4, 5, 'right', [node('W', 6, 5, 'unknown')])]);
+  const [branch] = back.originalBranches ?? [];
+  assert.deepEqual([branch.firstOutcome, branch.hintOutcome], ['right', 'unknown']);
+  const right = { id: 'a', gtp: '?', x: 4, y: 5, outcome: 'right' as const, pv: [], moves: [] };
+  assert.equal(compareOriginalWithKataGo(back.originalBranches, [right]).verdict, 'match');
+  // The draft import keeps "unknown" too, instead of concluding it from the moves below.
+  const open = importSgfToPuzzleDraft('(;SZ[19]AB[aa];B[cc]C[UNKNOWN];W[dd]TE[1])', 'x.sgf', 'x');
+  assert.equal(open.moves?.[0].outcome, 'unknown');
+  assert.equal(importSgfToPuzzleDraft(sgf, 'x.sgf', 'x').moves?.[0].outcome, 'right');
+});
+
+test('a line that starts with a pass is listed, and cannot match a stone', () => {
+  const item = parseUnansweredSgfItem('x.sgf', '(;SZ[19]PL[B]AB[aa]AW[bb](;B[]C[正解])(;B[cc]BM[1]))');
+  const [passed, other] = item.originalBranches ?? [];
+  assert.deepEqual([passed.firstGtp, passed.firstX, passed.hintOutcome, other.hintOutcome], ['PASS', undefined, 'right', 'wrong']);
+  const right = { id: 'a', gtp: '?', x: 2, y: 2, outcome: 'right' as const, pv: [], moves: [] };
+  assert.equal(compareOriginalWithKataGo(item.originalBranches, [right]).verdict, 'diff');
+  assert.equal(parseUnansweredSgfItem('x.sgf', '(;SZ[19]AB[aa];W[])').toPlay, 'W');
+});
+
+test('an answer the book never states is compared, but marked as assumed', () => {
+  const compare = (sgf: string, outcome: 'right' | 'unknown' = 'right') => {
+    const { originalBranches } = parseUnansweredSgfItem('x.sgf', sgf);
+    const right = { id: 'a', gtp: '?', x: 6, y: 6, outcome, pv: [], moves: [] };
+    const { verdict, assumed } = compareOriginalWithKataGo(originalBranches, [right]);
+    return [verdict, assumed];
+  };
+  assert.deepEqual(compare('(;SZ[19]AB[aa];B[gg]C[?])'), ['match', true]);
+  assert.deepEqual(compare('(;SZ[19]AB[aa];B[gg]TE[1])'), ['match', false]);
+  // Nothing computed is confirmed, so there is nothing to compare with.
+  assert.deepEqual(compare('(;SZ[19]AB[aa];B[gg]TE[1])', 'unknown'), ['none', false]);
+  // Data saved by earlier versions does not say it; the comment does.
+  const old = (comment: string) =>
+    readOriginalBranches([{ label: '#1', firstGtp: 'G13', firstX: 6, firstY: 6, moves: [], pv: [], comment, hintOutcome: 'right' }])[0].assumed;
+  assert.deepEqual([old('?'), old('正解')], [true, false]);
+});
+
+test('numbers already given out are found in the IDs when the file does not state them', () => {
+  const file = (problems: object[], lastIndex?: number) =>
+    parseCollectionExportJson(JSON.stringify({
+      format: 'fun-with-tsumego-collection', collection: { id: 'abc', title: 'ABC', lastIndex }, problems,
+    }));
+  const problem = (extra: object) => ({
+    title: 'T', boardSize: 9, toPlay: 'B', stones: [{ x: 0, y: 0, color: 'B' }], moves: [], ...extra,
+  });
+  const old = file([problem({ id: 'book-abc-0003', index: 3 }), problem({ id: 'book-abc-0004' })]);
+  assert.deepEqual([old.problems.map((p) => p.index), old.lastIndex], [[3, 4], 4]);
+  // The older ID format, a damaged entry, and a stated number all count; another book's ID does not.
+  assert.equal(file([problem({ id: 'abc-007', index: 1 })]).lastIndex, 7);
+  assert.equal(file([problem({ id: 'book-abc-0001', index: 1 }), { id: 'book-abc-0009' }]).lastIndex, 9);
+  assert.equal(file([problem({ id: 'book-abc-0001', index: 1 })], 12).lastIndex, 12);
+  assert.equal(file([problem({ id: 'book-other-0099', index: 2 })]).lastIndex, 2);
 });
 
 test('SGF export carries rules and komi', () => {

@@ -13,7 +13,9 @@ Design rules (see docs/HANDOFF_TSUMEGO_OVERHAUL.md, Phase 1):
 from __future__ import annotations
 
 import json
+import os
 import queue
+import signal
 import threading
 import time
 from dataclasses import dataclass
@@ -73,12 +75,32 @@ def send(stdin: Any, messages: list[dict[str, Any]], deadline: float) -> None:
 
 
 def stop_process(proc: Any) -> None:
-    """Ends the engine at once. Killing comes first: a blocked writer holds stdin until then."""
-    for step in (proc.kill, lambda: proc.wait(timeout=3), proc.stdin.close):
+    """Ends the engine within a few seconds, whatever state it is in.
+
+    Killing comes first: a blocked writer holds stdin until then. Engines are started with
+    `start_new_session=True`, so on Linux everything they started is killed with them. A process
+    that survives elsewhere can still hold the pipe open, and closing stdin would then wait for
+    the blocked writer; that is left to a background thread, so the caller is never held up.
+    """
+    for step in (lambda: _kill_group(proc.pid), proc.kill, lambda: proc.wait(timeout=3)):
         try:
             step()
         except Exception:  # noqa: BLE001 - whatever is wrong, the process is given up anyway
             pass
+
+    def close() -> None:
+        try:
+            proc.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=close, daemon=True).start()
+
+
+def _kill_group(pid: int) -> None:
+    # Only if the process leads its own group: otherwise this would end the service itself.
+    if os.name == "posix" and os.getpgid(pid) == pid:
+        os.killpg(pid, signal.SIGKILL)
 
 
 class LineReader:

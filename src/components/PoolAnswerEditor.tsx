@@ -4,6 +4,7 @@ import { VariationTreeGraph } from './VariationTreeGraph';
 import { useI18n } from '../context/LanguageContext';
 import { replayVariationToStep } from '../lib/authorPlayback';
 import type { GameMove } from '../lib/goEngine';
+import { positionKey } from '../lib/poolPayload';
 import { hasRightAnswer, mergeVariation, setBranchOutcome } from '../lib/solvedTree';
 import {
   buildUnifiedMoveTree,
@@ -18,8 +19,11 @@ import type { VariationMoveNode, VariationOutcome } from '../types/puzzle';
 
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
-/** 'conflict': somebody else changed the answers since they were loaded; nothing was saved. */
-export type AnswerSaveResult = 'saved' | 'failed' | 'conflict';
+/**
+ * 'conflict': somebody else changed the answers since they were loaded. 'replaced': the ID now
+ * belongs to another position. Nothing was saved in either case.
+ */
+export type AnswerSaveResult = 'saved' | 'failed' | 'conflict' | 'replaced';
 
 interface PoolAnswerEditorProps {
   puzzle: AuthorDraftPuzzle & { otherMoves?: VariationMoveNode[] };
@@ -33,7 +37,7 @@ interface PoolAnswerEditorProps {
   children?: React.ReactNode;
 }
 
-/** Board and variation tree of one pool puzzle. Mount it with `key={puzzle.id}`. */
+/** Board and variation tree of one pool puzzle. Needs a `key` made of its ID and its position. */
 export function PoolAnswerEditor({
   puzzle,
   onSave,
@@ -50,7 +54,7 @@ export function PoolAnswerEditor({
   /** Moves played beyond the selected node; not part of the tree yet. */
   const [played, setPlayedState] = useState<GameMove[]>([]);
   const [undoRoots, setUndoRoots] = useState<VariationMoveNode[] | null>(null);
-  const [problem, setProblem] = useState<'failed' | 'conflict' | null>(null);
+  const [problem, setProblem] = useState<Exclude<AnswerSaveResult, 'saved'> | null>(null);
   /** Shows the second tree of a puzzle that holds two different ones. */
   const [showOther, setShowOther] = useState(false);
 
@@ -151,7 +155,8 @@ export function PoolAnswerEditor({
   /** Continues on the newest stored version. Moves just played stay on the board to be saved again. */
   async function reload() {
     const newest = onReload && !saving ? await onReload() : null;
-    if (!newest) return;
+    // Another position: this editor is replaced, and moves played on the old one mean nothing.
+    if (!newest || positionKey(newest) !== positionKey(puzzle)) return;
     setProblem(null);
     setShowOther(false);
     // The last change was made to a version that no longer exists.
@@ -354,10 +359,14 @@ export function PoolAnswerEditor({
               </>
             )}
             {saving && <p className="text-stone-500">{say('保存中…', 'Saving…', 'Wird gespeichert…')}</p>}
-            {problem === 'conflict' && !saving && (
+            {(problem === 'conflict' || problem === 'replaced') && !saving && (
               <div className="space-y-1.5">
                 <p className="font-semibold text-red-700">
-                  {say(
+                  {problem === 'replaced' ? say(
+                    '没有保存：这个编号现在是另一道题（棋形不同），刚才的修改不再适用。请载入最新版本。',
+                    'Not saved: this ID now belongs to a different position, so your change no longer applies. Please load the newest version.',
+                    'Nicht gespeichert: Diese ID gehört jetzt zu einer anderen Stellung, die Änderung passt nicht mehr. Bitte die neueste Version laden.'
+                  ) : say(
                     '没有保存：打开之后，这道题的答案被别人改过。载入最新版本后可以继续；刚才摆的棋会保留在棋盘上。',
                     'Not saved: somebody else changed the answers after you opened this puzzle. Load the newest version to go on; the moves you just played stay on the board.',
                     'Nicht gespeichert: Die Lösungen wurden inzwischen von jemand anderem geändert. Nach dem Laden der neuesten Version geht es weiter; gerade gespielte Züge bleiben auf dem Brett.'

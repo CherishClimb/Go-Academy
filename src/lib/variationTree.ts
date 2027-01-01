@@ -647,6 +647,11 @@ function inferAnnotationFromSgfNode(
   return {};
 }
 
+/** What an SGF node says about its own move; undefined when it says nothing. */
+export function outcomeOfSgfNode(node: BoardNode): VariationOutcome | undefined {
+  return /^\s*UNKNOWN\b/.test(node.comment ?? '') ? 'unknown' : inferAnnotationFromSgfNode(node).outcome;
+}
+
 /**
  * Imports any MultiGo / Sabaki SGF file (setup stones + branching variation tree +
  * SGF move annotations TE/BM/DO/IT/GB/GW/DM + comments) directly into an editable
@@ -676,7 +681,8 @@ export function importSgfToPuzzleDraft(
     if (depth > 28) return null;
     const raw = tree.nodes[nodeId];
     if (!raw?.move) return null;
-    const { annotation, outcome } = inferAnnotationFromSgfNode(raw);
+    const { annotation } = inferAnnotationFromSgfNode(raw);
+    const outcome = outcomeOfSgfNode(raw);
     const children: VariationMoveNode[] = [];
     for (const cid of raw.children) {
       const converted = convertNode(cid, depth + 1);

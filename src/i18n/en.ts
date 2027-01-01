@@ -439,6 +439,8 @@ export const en = {
         statusCorrect: 'Correct! Great move!',
         statusWrong: 'Not quite — try again or move on.',
         statusUncovered: 'Unlisted move — try another intersection.',
+        nothingSolvable: 'No problem in this lecture has a confirmed answer yet.',
+        statusNotReady: 'The solution of this problem is still being checked. It does not count for now.',
         statusSolution: 'Solution shown.',
         finishedTitle: 'Class Recap Complete!',
         praiseHigh: '🌟 Fantastic job! Your reading is super sharp today!',

@@ -44,6 +44,7 @@
 ### ADR-009 · Book IDs Are Assigned Once; an ID Never Changes Its Position
 - **Decision:** New book problems get `book-<collectionId>-0001` (`src/lib/problemIdentity.ts`), based on their number in the original book. An imported ID is kept unless the collection ID is deliberately changed, which makes a different book. A batch import is checked completely before its first write and refuses an ID that is already stored with other starting stones.
 - **Reason:** Extends ADR-003. A silently replaced position would change lectures that reference that ID. To correct a position, delete the old problem first.
+- **Refined 2027-01-01:** A number is never given out twice. The highest one counts the numbers inside existing IDs as well, and a book whose problems were all removed keeps it. Starting again at 1 needs "Replace" or "Clear".
 
 ### ADR-010 · Actions on a Whole Book Read the Whole Book
 - **Decision:** Whole-book actions in the pool query by `collectionId` (`fetchBookPuzzles`) and show the real count before writing. They never use the list on screen, which may be filtered or cut off. Problems whose title names no volume keep their level when leveling by volume. Pool loads carry a request token, so an older response never replaces a newer one.
@@ -51,8 +52,16 @@
 
 ### ADR-011 · Saving One Pool Problem Is a Checked, Partial Update
 - **Decision:** In the pool preview, saving answers writes only the answer fields and saving tags writes only the changed tags (`answerUpdate` / `tagUpdate` in `src/lib/poolPayload.ts`). Both run in a transaction. If the stored answers differ from the version the teacher opened, nothing is written; the teacher loads the newest version and keeps the moves just played. Batch imports read every document again inside the transaction that writes it. The side to move is part of a position's identity (extends ADR-009). Answers without a tree never change a problem that already has one, except in an explicit pack import or approval, where they become the tree. If an old document holds two different trees that both fit its answers, a teacher chooses.
+- **Refined 2027-01-01:** Every write to an existing problem checks the position first, also `savePuzzleToPool` and tag saves. A tag that two people changed differently is a conflict. A save returns exactly the version it committed, so undo can never cover something saved a moment later. Whoever writes a tree writes the answer lists derived from it. An import compares each document with what it saw when it was checked; anything created, changed or deleted meanwhile stays as it is and is reported as not saved. Exception: whole-book levelling (`batchUpdatePoolLevels`) has no position check, because the level follows from the place in the book, which the ID fixes.
 - **Reason:** Whole-document saves silently undid another teacher's work, and two imports running at the same time could mix two problems under one ID.
 
 ### ADR-012 · "Solved" Means a Confirmed Right Answer, Everywhere
 - **Decision:** A problem counts as solved only if one first move is `right`. Engine moves are judged only with the service's `verified` flag or enough visits; missing figures mean `unknown`. Students meet one rule on every page (`judgeStudentMove` in `src/lib/warmupAdapter.ts`): an `unknown` move, or an unlisted move when `unlistedMoves` is `uncovered`, shows a notice, places no stone and records nothing. The original book is compared only when it states an answer. SGF is an export for other programs; JSON is the format to import again.
+- **Refined 2027-01-01:** Every puzzle passes `prepareForStudents` before a student sees it, whether it comes from the pool, an uploaded set or a stored class session.
+  1. A missing outcome is filled only from the answer lists or from marked moves below it (`resolveOutcomes`); otherwise it is `unknown`, never right.
+  2. A line ends where the student would have no confirmed correct move. A confirmed first move therefore solves the problem even if the book line goes on unconfirmed.
+  3. Passing is never required of a student, because the board has no button for it.
+  4. A problem without a confirmed answer, or with two contradicting trees, is not graded at all.
+  5. The tree decides over older answer lists, as it does for the teacher.
+- **Comparison with the book:** only 2 of the 1475 answers in the Guanzipu files are stated; the others are simply the first line. The comparison stays (ADR-006, point 5), but such an answer is marked `assumed` and the screen says so.
 - **Reason:** Unconfirmed moves were shown as solved, exported as the answer, or graded as right or wrong for students.

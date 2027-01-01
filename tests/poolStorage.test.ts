@@ -5,6 +5,7 @@ import { normalizeDraftPuzzle, readPuzzleList } from '../src/lib/packExport.ts';
 import {
   answerFields,
   answerUpdate,
+  applyFields,
   buildPoolFields,
   commitBatches,
   describePoolSaveError,
@@ -149,7 +150,11 @@ test('saving answers writes nothing else and refuses to overwrite newer ones', (
   const other = structuredClone(opened);
   other.moves![0].children[0].comment = 'by somebody else';
   conflict(other, 'changed');
-  conflict({ ...opened, toPlay: 'W' }, 'changed');
+  // Only the list of wrong answers, or only the second of two stored trees, differs.
+  conflict({ ...opened, wrongMoves: [{ x: 9, y: 9 }] }, 'changed');
+  conflict({ ...opened, otherMoves: line(3, 5) } as AuthorDraftPuzzle, 'changed');
+  conflict({ ...opened, toPlay: 'W' }, 'replaced');
+  conflict({ ...opened, stones: [{ x: 1, y: 1, color: 'W' }] }, 'replaced');
   conflict(null, 'deleted');
   // Another teacher's new tags are no conflict.
   assert.doesNotThrow(() => answerUpdate(opened, edited, { ...opened, stage: '布局', title: 'Renamed' }));
@@ -159,9 +164,59 @@ test('saving tags writes only the changed ones and really removes cleared ones',
   const before = read(merge({}, buildPoolFields(
     puzzle(line(2, 1), { stage: '中盘', topic: ['死活'], explanation: 'old', levels: ['1d-3d'] })
   ).fields));
-  const patch = tagUpdate(before, { ...before, stage: undefined, explanation: undefined, objective: 'new', moves: [] });
-  assert.deepEqual(patch, { stage: REMOVE_FIELD, explanation: REMOVE_FIELD, objective: 'new' });
-  assert.deepEqual(tagUpdate(before, { ...before }), {});
+  const edited = { ...before, stage: undefined, explanation: undefined, objective: 'new', moves: [] };
+  assert.deepEqual(tagUpdate(before, edited, before), { stage: REMOVE_FIELD, explanation: REMOVE_FIELD, objective: 'new' });
+  assert.deepEqual(tagUpdate(before, { ...before }, before), {});
+
+  const conflict = (stored: AuthorDraftPuzzle | null, reason: string) =>
+    assert.throws(
+      () => tagUpdate(before, edited, stored),
+      (err: unknown) => err instanceof PoolConflictError && err.reason === reason
+    );
+  conflict(null, 'deleted');
+  conflict({ ...before, toPlay: 'W' }, 'replaced');
+  conflict({ ...before, stones: [{ x: 1, y: 1, color: 'W' }] }, 'replaced');
+  conflict({ ...before, stage: '布局' }, 'tags');
+  // Other tags and answers changed by somebody else, or the same change, are no conflict.
+  for (const other of [{ topic: ['手筋'] }, { stage: undefined }, puzzle(line(4, 9))]) {
+    assert.deepEqual(tagUpdate(before, edited, { ...before, ...other, ...{ id: before.id } } as AuthorDraftPuzzle).objective, 'new');
+  }
+});
+
+test('undo starts from the version that was committed, not from what somebody saved afterwards', () => {
+  const stored: Record<string, unknown> = merge({}, buildPoolFields(puzzle(line(2, 1))).fields);
+  const a = read(stored);
+  const b = { ...a, ...puzzle(line(3, 2)) };
+  const committed = applyFields(stored, answerUpdate(a, b, a));
+  assert.equal(read(committed).moves?.[0].y, 2);
+  assert.ok(!Object.values(committed).includes(REMOVE_FIELD));
+  // Somebody else saves C. Going back from B to A must notice it.
+  const c = { ...a, ...puzzle(line(3, 3)) };
+  assert.throws(() => answerUpdate(read(committed), a, c), PoolConflictError);
+  assert.doesNotThrow(() => answerUpdate(read(committed), a, read(committed)));
+});
+
+test('whoever brings a tree replaces both answer lists', () => {
+  const stored = merge({}, buildPoolFields(puzzle(undefined, {
+    rightMoves: [{ x: 3, y: 0 }], wrongMoves: [{ x: 4, y: 0 }],
+  })).fields);
+  const only5: VariationMoveNode[] = [{ color: 'B', x: 5, y: 0, outcome: 'right', children: [] }];
+  // An import with nothing but the tree, and an edit that still carries the old lists.
+  const { rightMoves: _r, wrongMoves: _w, ...treeOnly } = puzzle(only5);
+  for (const fields of [
+    mergeFields(buildPoolFields(treeOnly).fields, stored),
+    answerUpdate(read(stored), { ...read(stored), moves: only5 }, read(stored)),
+  ]) {
+    const back = read(merge(stored, fields));
+    assert.deepEqual([back.rightMoves?.map((m) => 'x' in m && m.x), back.wrongMoves], [[5], []]);
+  }
+  // A first move the tree leaves open keeps the outcome from the list; engine figures survive.
+  const open: VariationMoveNode[] = [{ color: 'B', x: 3, y: 0, children: [] }];
+  const listed = buildPoolFields(puzzle(open, { rightMoves: [{ x: 3, y: 0, scoreLead: 2.5 }], wrongMoves: [] })).fields;
+  assert.deepEqual(
+    (listed.rightMoves as Array<{ x: number; scoreLead: number }>).map((m) => [m.x, m.scoreLead]), [[3, 2.5]]
+  );
+  assert.deepEqual(listed.moves, open, 'the tree itself is stored as it came');
 });
 
 test('the side to move belongs to the identity of a position', () => {
@@ -174,9 +229,7 @@ test('the side to move belongs to the identity of a position', () => {
 
 test('a document created by somebody else during the import is noticed before writing', async () => {
   const plan = planPoolWrites(['a', 'b', 'c'].map((id) => puzzle(line(1, 1), { id })), new Map());
-  const same = puzzle(line(3, 1), { id: 'b' });
-  assert.deepEqual(recheckWrites(plan, new Map([['b', same]])).map((w) => w.isNew), [true, false, true]);
-  const taken = new Map([['b', { ...same, toPlay: 'W' }]]);
+  const taken = new Map([['b', { ...puzzle(line(3, 1), { id: 'b' }) }]]);
   let error: unknown;
   try {
     await commitBatches(splitIntoBatches(plan, 1), async (batch) => void recheckWrites(batch, taken));
@@ -189,6 +242,25 @@ test('a document created by somebody else during the import is noticed before wr
   assert.doesNotMatch(describePoolSaveError(error, 'zh'), /没有写入/);
   assert.doesNotMatch(describePoolSaveError(error, 'en'), /Nothing/);
   assert.doesNotMatch(describePoolSaveError(error, 'de'), /Nichts/);
+});
+
+test('an import neither brings back a deleted problem nor covers newer answers', () => {
+  const stored: PoolFields = merge({ createdBy: 't' }, buildPoolFields(puzzle(line(2, 1), { id: 'a', stage: '中盘' })).fields);
+  const before = new Map([['a', stored]]);
+  const next = puzzle(line(3, 2), { id: 'a', stage: '中盘' });
+  const plan = planPoolWrites([next], before);
+  const now = (doc?: PoolFields) => () => recheckWrites(plan, new Map(doc ? [['a', doc]] : []));
+  const meanwhile = (err: unknown) => err instanceof PoolSaveError && err.problems[0].reason === 'changed_meanwhile';
+  assert.doesNotThrow(now(structuredClone(stored)));
+  assert.throws(now(), meanwhile, 'deleted');
+  assert.throws(now({ ...stored, ...withoutRemovals(answerFields(buildPoolFields(puzzle(line(2, 5))).fields)) }), meanwhile, 'new answers');
+  assert.throws(now({ ...stored, toPlay: 'W' }), meanwhile, 'another position');
+  assert.throws(now({ ...stored, stage: '布局' }), meanwhile, 'a tag this import would overwrite');
+  // Bookkeeping and tags the import does not write are no conflict.
+  assert.doesNotThrow(now({ ...stored, updatedBy: 'x', gameEvent: 'Cup' }));
+  const answersOnly = planPoolWrites([next], before, (f, s) => mergeFields(answerFields(f), s));
+  assert.deepEqual(Object.keys(answersOnly[0].fields).sort(), ['moves', 'movesJson', 'rightMoves', 'wrongMoves']);
+  assert.doesNotThrow(() => recheckWrites(answersOnly, new Map([['a', { ...stored, stage: '布局' }]])));
 });
 
 test('an interrupted levelling says what to do, not "import again"', async () => {
@@ -316,4 +388,48 @@ test('overlapping saves are written in order', async () => {
   const store = createCheckpointStore<{ v: number }>(slowFirst, memoryBackend().backend);
   await Promise.all([store.save({ v: 1 }), store.save({ v: 2 })]);
   assert.equal((await store.load())?.v, 2);
+});
+
+test('clearing reports whether an old copy can still come back', async () => {
+  for (const [primaryFails, fallbackFails] of [[false, false], [true, false], [false, true]]) {
+    const idb = memoryBackend({ v: 'old', savedAt: 5 });
+    const local = memoryBackend({ v: 'older', savedAt: 4 });
+    Object.assign(idb.state, { failClears: primaryFails, failWrites: primaryFails });
+    Object.assign(local.state, { failClears: fallbackFails, failWrites: fallbackFails });
+    const store = createCheckpointStore<{ v: string }>(idb.backend, local.backend);
+    assert.equal(await store.clear(), true);
+    assert.equal(await createCheckpointStore(idb.backend, local.backend).load(), null);
+  }
+  const broken = memoryBackend({ v: 'old' });
+  Object.assign(broken.state, { failClears: true, failWrites: true });
+  assert.equal(await createCheckpointStore(broken.backend, broken.backend).clear(), false);
+});
+
+test('work saved right after clearing is not taken for cleared', async () => {
+  const idb = memoryBackend({ v: 'old' });
+  idb.state.failClears = true;
+  const local = memoryBackend();
+  const store = createCheckpointStore<{ v: string }>(idb.backend, local.backend);
+  await Promise.all([store.clear(), store.save({ v: 'new' })]);
+  assert.equal((await createCheckpointStore<{ v: string }>(idb.backend, local.backend).load())?.v, 'new');
+});
+
+test('leaving the page keeps the newest work even while an older save is still running', async () => {
+  const idb = memoryBackend();
+  const local = memoryBackend();
+  let finish = () => {};
+  const stuck = new Promise<void>((resolve) => { finish = resolve; });
+  let writes = 0;
+  const slow: CheckpointBackend = {
+    ...idb.backend,
+    write: async (v) => { writes += 1; if (writes === 1) await stuck; else await new Promise(() => {}); await idb.backend.write(v); },
+  };
+  const store = createCheckpointStore<{ v: number }>(slow, local.backend);
+  const first = store.save({ v: 1 });
+  void store.saveBeforeLeaving({ v: 2 });
+  assert.equal((local.state.value as { v: number }).v, 2, 'there at once');
+  finish();
+  await first;
+  // The page is gone before the second write to IndexedDB finishes.
+  assert.equal((await createCheckpointStore<{ v: number }>(idb.backend, local.backend).load())?.v, 2);
 });

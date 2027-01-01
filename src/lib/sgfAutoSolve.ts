@@ -8,10 +8,12 @@ import {
   type StoneColor,
 } from './goEngine.ts';
 import { parseSgf } from './sgf.ts';
-import { exportPuzzleToSgf, nodeToGameMove } from './variationTree.ts';
+import { exportPuzzleToSgf, nodeToGameMove, outcomeOfSgfNode } from './variationTree.ts';
 import { normalizeVariationTree } from './packExport.ts';
 import { normalizeLegacyLevel } from './puzzleTags.ts';
 import {
+  highestIndex,
+  indexInBook,
   parseProblemId,
   resolveProblemId,
   slugifyCollectionId,
@@ -289,14 +291,22 @@ export function parseGtpPoint(
 export interface OriginalSgfBranch {
   label: string;
   firstGtp: string;
-  firstX: number;
-  firstY: number;
+  /** Missing when the line starts with a pass. */
+  firstX?: number;
+  firstY?: number;
   /** Stones only: a line stops at its first pass, which is then the last entry of `pv`. */
   moves: Array<{ x: number; y: number; color: StoneColor }>;
   pv: string[];
   comment: string;
-  /** Heuristic tag from SGF comments/properties: 'right' | 'wrong' | 'unknown'. */
+  /** What the file says about the whole line: 'right' | 'wrong' | 'unknown'. */
   hintOutcome: VariationOutcome;
+  /** What it says about the first move alone, where it says so separately (our own exports). */
+  firstOutcome?: VariationOutcome;
+  /**
+   * True when the file names no answer and the line is taken for it only because it comes first,
+   * as in most printed books. Missing in data saved by earlier versions.
+   */
+  assumed?: boolean;
 }
 
 export interface ParsedSgfSolveItem {
@@ -680,7 +690,8 @@ function extractOriginalSgfBranches(
     pv: string[],
     comments: string[],
     marks: Array<{ color: StoneColor; good: boolean; bad: boolean }>,
-    depth: number
+    depth: number,
+    knownFirst?: VariationOutcome
   ) {
     if (branches.length >= MAX_BRANCHES) return;
     const node = tree.nodes[nodeId];
@@ -694,6 +705,11 @@ function extractOriginalSgfBranches(
     const nodeName = node.sgfProperties?.N?.[0]?.trim();
     if (nodeName) nextComments.push(nodeName);
     if (node.comment?.trim()) nextComments.push(node.comment.trim());
+
+    // Our own export marks every move, so the first one is read by itself: an unconfirmed
+    // reply further down does not take back a confirmed first move.
+    const firstOutcome =
+      knownFirst ?? (node.move ? (outcomeOfSgfNode(node) ?? 'unknown') : undefined);
 
     const passed = nextPv[nextPv.length - 1] === 'PASS';
     if (node.move?.type === 'pass' && !passed) nextPv.push('PASS');
@@ -711,38 +727,39 @@ function extractOriginalSgfBranches(
     }
 
     if (node.children.length === 0 || depth >= 20) {
-      if (nextMoves.length > 0) {
+      if (nextPv.length > 0) {
         const fullComment = Array.from(new Set(nextComments)).join(' · ');
         const idx = branches.length;
         const judge = (isFirstBranch: boolean) =>
           inferOriginalBranchOutcome({
             comment: fullComment,
-            solver: nextMoves[0].color,
+            solver: nextMarks[0].color,
             marks: nextMarks,
             isFirstBranch,
           });
-        const stated = judge(false);
+        const stated = ownFile ? (outcomeOfSgfNode(node) ?? 'unknown') : judge(false);
         const hintOutcome = idx === 0 && !ownFile ? judge(true) : stated;
         if (hintOutcome !== stated) firstIsAssumed = true;
         branches.push({
           label: nodeName && nodeName.length <= 16 ? nodeName : `#${idx + 1}`,
           firstGtp: nextPv[0],
-          firstX: nextMoves[0].x,
-          firstY: nextMoves[0].y,
+          ...(nextPv[0] === 'PASS' ? {} : { firstX: nextMoves[0].x, firstY: nextMoves[0].y }),
           moves: nextMoves,
           pv: nextPv,
           comment: fullComment.slice(0, 180),
           hintOutcome,
+          ...(idx === 0 ? { assumed: hintOutcome !== stated } : {}),
+          ...(ownFile ? { firstOutcome } : {}),
         });
       }
       return;
     }
 
     // Explore all branches before move 1, and up to 3 sub-variations after move 1
-    const maxFanout = nextMoves.length === 0 ? 12 : 3;
+    const maxFanout = nextPv.length === 0 ? 12 : 3;
     const kids = node.children.slice(0, maxFanout);
     for (const kidId of kids) {
-      collect(kidId, nextMoves, nextPv, nextComments, nextMarks, depth + 1);
+      collect(kidId, nextMoves, nextPv, nextComments, nextMarks, depth + 1, firstOutcome);
       if (branches.length >= MAX_BRANCHES) break;
     }
   }
@@ -754,16 +771,30 @@ function extractOriginalSgfBranches(
   // The file names its answer further down, so the unmarked first line is not it.
   if (firstIsAssumed && branches.slice(1).some((b) => b.hintOutcome === 'right')) {
     branches[0].hintOutcome = 'unknown';
+    branches[0].assumed = false;
   }
   return branches;
 }
 
 export type ComparisonVerdict = 'match' | 'diff' | 'none';
 
+/** Branches saved by an earlier version did not say when the answer was only assumed. */
+export function readOriginalBranches(saved: readonly OriginalSgfBranch[]): OriginalSgfBranch[] {
+  const [first, ...rest] = saved;
+  if (!first || first.assumed !== undefined || first.hintOutcome !== 'right') return [...saved];
+  const stated = inferOriginalBranchOutcome({
+    comment: first.comment ?? '',
+    solver: first.moves[0]?.color ?? 'B',
+    marks: [],
+    isFirstBranch: false,
+  });
+  return [{ ...first, assumed: stated !== 'right' }, ...rest];
+}
+
 /**
- * Compares the FIRST MOVE of the book's answer with the computed right candidates.
- * A match says nothing about the rest of the line, and without a stated answer there is
- * nothing to compare.
+ * Compares the FIRST MOVE of the book's answer with the computed right candidates. A match says
+ * nothing about the rest of the line. Both sides need an answer. Most printed books never say
+ * which line is theirs; `assumed` then tells that the first line was taken for it (ADR-006).
  */
 export function compareOriginalWithKataGo(
   originalBranches: readonly OriginalSgfBranch[] | undefined,
@@ -772,22 +803,26 @@ export function compareOriginalWithKataGo(
   verdict: ComparisonVerdict;
   firstMoveMatch: boolean;
   originalPrimary: OriginalSgfBranch | null;
+  /** The book's answer is a guess from the order of its lines, not something it states. */
+  assumed: boolean;
   matchedKataIndex: number;
   originalInKataCandidate: AutoSolvedCandidate | null;
 } {
-  const targets = (originalBranches ?? []).filter((b) => b.hintOutcome === 'right');
-  if (targets.length === 0 || kataCandidates.length === 0) {
+  const targets = (originalBranches ?? []).filter((b) => (b.firstOutcome ?? b.hintOutcome) === 'right');
+  const kataRights = kataCandidates.filter((c) => c.outcome === 'right');
+  const assumed = targets[0]?.assumed === true;
+  if (targets.length === 0 || kataRights.length === 0) {
     return {
       verdict: 'none',
       firstMoveMatch: false,
       originalPrimary: originalBranches?.[0] ?? null,
+      assumed: false,
       matchedKataIndex: -1,
       originalInKataCandidate: null,
     };
   }
   const primary = targets[0];
 
-  const kataRights = kataCandidates.filter((c) => c.outcome === 'right');
   const hitIdx = kataRights.findIndex((kc) =>
     targets.some((ob) => ob.firstX === kc.x && ob.firstY === kc.y)
   );
@@ -796,6 +831,7 @@ export function compareOriginalWithKataGo(
       verdict: 'match',
       firstMoveMatch: true,
       originalPrimary: primary,
+      assumed,
       matchedKataIndex: hitIdx,
       originalInKataCandidate: kataRights[hitIdx],
     };
@@ -810,6 +846,7 @@ export function compareOriginalWithKataGo(
     verdict: 'diff',
     firstMoveMatch: false,
     originalPrimary: primary,
+    assumed,
     matchedKataIndex: -1,
     originalInKataCandidate: foundAnywhere,
   };
@@ -884,7 +921,7 @@ export function parseUnansweredSgfItem(
         // Old books often carry a stale `PL[B]` although the answer starts with White. The
         // answer wins over the header, but the contradiction is reported, never hidden.
         const answer = extracted.find((b) => b.hintOutcome === 'right');
-        const firstMove = (answer ?? extracted[0]).moves[0].color;
+        const firstMove = (answer ?? extracted[0]).moves[0]?.color ?? moveNodes[0].move!.color;
         if (statedTurn && statedTurn !== firstMove) {
           turnConflict = { stated: statedTurn, firstMove };
         }
@@ -1865,10 +1902,9 @@ function finishImport(
   const statedName = `${meta.title} ${meta.id}`.toLowerCase();
   const suspectedTitle =
     inTitles && !statedName.includes(inTitles.toLowerCase()) ? inTitles : undefined;
-  const lastIndex = unique.reduce(
-    (max, p) => Math.max(max, p.index),
-    Number.isInteger(statedLastIndex) ? (statedLastIndex as number) : 0
-  );
+  // Entries that could not be read keep their ID too: a repaired file may bring them back.
+  const unread = invalid.map(({ id }) => ({ id }));
+  const lastIndex = highestIndex(meta.id, [...unique, ...unread], statedLastIndex);
   return { meta, problems: unique, invalid, lastIndex, ...(suspectedTitle ? { suspectedTitle } : {}) };
 }
 
@@ -1999,7 +2035,9 @@ export function parseCollectionExportJson(rawText: string): ParsedCollectionJson
       p.candidates
     );
     const index =
-      Number.isInteger(p.index) && (p.index as number) > 0 ? (p.index as number) : position + 1;
+      Number.isInteger(p.index) && (p.index as number) > 0
+        ? (p.index as number)
+        : (indexInBook(asText(p.id), meta.id) ?? position + 1);
     const focusBox = readFocusBox(p.focusBox, boardSize);
     const levels = readLevels(p.levels);
     const topics = readTopics(p.topics);
@@ -2021,7 +2059,7 @@ export function parseCollectionExportJson(rawText: string): ParsedCollectionJson
       ...readUnlisted(p.unlistedMoves),
       ...readRules(p),
       ...(Array.isArray(p.originalBranches) && p.originalBranches.length > 0
-        ? { originalBranches: p.originalBranches as OriginalSgfBranch[] }
+        ? { originalBranches: readOriginalBranches(p.originalBranches as OriginalSgfBranch[]) }
         : {}),
       ...(asRecord(p.engine)
         ? { engine: p.engine as TsumegoCollectionProblemEntry['engine'] }

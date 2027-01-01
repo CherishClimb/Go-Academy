@@ -7,6 +7,7 @@ import {
   PUZZLE_STAGES,
   PUZZLE_TOPICS,
 } from '../lib/puzzleTags';
+import { describePoolSaveError } from '../lib/poolPayload';
 import {
   saveGameAnalysis,
   type GameKeyMoment,
@@ -45,7 +46,7 @@ export function QuickPoolTagModal({
   onSaved,
   onClose,
 }: QuickPoolTagModalProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const qt = t.sgfLibrary.quickTag;
   const ls = t.classPage.liveStage;
 
@@ -157,7 +158,7 @@ export function QuickPoolTagModal({
       onSaved(updatedMoments);
       setNotice(fmt(qt.savedNotice, { count: targets.length }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(describePoolSaveError(err, locale));
     } finally {
       setBusy(false);
     }

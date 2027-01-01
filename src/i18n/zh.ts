@@ -432,6 +432,8 @@ export const zh: TranslationDict = {
         statusCorrect: '答对了！漂亮的一手！',
         statusWrong: '不对哦，再想想或进入下一题。',
         statusUncovered: '未收录变化，请换一个交叉点试试。',
+        nothingSolvable: '这一课的题目都还没有已确认的正解，不能用来练习。',
+        statusNotReady: '这道题的答案还在核对中，暂时不计分。',
         statusSolution: '已展示正解。',
         finishedTitle: '课堂总结完成！',
         praiseHigh: '🌟 太棒了！思路非常清晰，今天的知识掌握得真牢固！',

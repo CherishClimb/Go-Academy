@@ -24,8 +24,9 @@ import {
 } from '../lib/variationTree';
 import {
   fromAcademyPuzzle,
-  isPlayable,
+  isSolvable,
   judgeStudentMove,
+  toStudentPuzzles,
   type WarmupDurationSec,
   type WarmupMoveDepth,
   type WarmupMoveNode,
@@ -197,8 +198,7 @@ export function StudentWorkbookPage() {
   }, [assignedPuzzles, lectures, lectureFilter]);
 
   const rushWarmupPuzzles = useMemo<WarmupPuzzle[]>(() => {
-    const playable = assignedPuzzles.filter(isPlayable);
-    return shuffleArray(playable).map(fromAcademyPuzzle);
+    return shuffleArray(toStudentPuzzles(assignedPuzzles));
     // Re-shuffle when rushRunKey increments
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assignedPuzzles, rushRunKey]);
@@ -620,6 +620,8 @@ function InteractiveWorkbookPlayer({
     [currentPuzzle]
   );
 
+  const canSolve = warmupVersion !== null && isSolvable(warmupVersion);
+
   const unifiedTree = useMemo(
     () => (currentPuzzle ? buildUnifiedMoveTree(currentPuzzle) : []),
     [currentPuzzle]
@@ -802,9 +804,10 @@ function InteractiveWorkbookPlayer({
       return;
     }
 
-    const verdict = judgeStudentMove(currentPuzzle.unlistedMoves ?? 'wrong', branchCursor, x, y);
+    const verdict = judgeStudentMove(warmupVersion.unlistedPolicy, branchCursor, x, y);
     if (verdict.kind === 'unconfirmed') {
-      setFeedback(t.classPage.warmup.runner.statusUncovered);
+      const { statusUncovered, statusNotReady } = t.classPage.warmup.runner;
+      setFeedback(canSolve ? statusUncovered : statusNotReady);
       return;
     }
     playStoneClick();
@@ -1112,7 +1115,7 @@ function InteractiveWorkbookPlayer({
                   </span>
                 ) : (
                   <span className="font-normal text-stone-500">
-                    {t.workbook.solveHint}
+                    {canSolve ? t.workbook.solveHint : t.classPage.warmup.runner.statusNotReady}
                   </span>
                 )}
               </div>
@@ -1129,6 +1132,7 @@ function InteractiveWorkbookPlayer({
                 )}
                 <button
                   type="button"
+                  disabled={!canSolve}
                   onClick={() => {
                     const next = !showFullPv;
                     setShowFullPv(next);
@@ -1137,7 +1141,7 @@ function InteractiveWorkbookPlayer({
                       setPvFreeMoves([]);
                     }
                   }}
-                  className={`cursor-pointer rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                  className={`cursor-pointer rounded-lg px-3.5 py-1.5 text-xs font-bold transition disabled:opacity-40 ${
                     showFullPv
                       ? 'border border-stone-300 bg-stone-100 text-stone-800 hover:bg-stone-200'
                       : 'bg-amber-600 text-white hover:bg-amber-700'

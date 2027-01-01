@@ -1,8 +1,9 @@
 import { importCandidatePack } from './candidateImport.ts';
 import { opposite } from './goEngine.ts';
 import { parsePuzzlePack } from './packExport.ts';
+import { resolveOutcomes } from './solvedTree.ts';
 import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum.ts';
-import type { PuzzleAnswer, PuzzleSourceCategory } from '../types/puzzle.ts';
+import type { PuzzleAnswer, PuzzleSourceCategory, VariationMoveNode } from '../types/puzzle.ts';
 
 const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
 
@@ -171,24 +172,50 @@ function answerToMoveNode(
   return node;
 }
 
+/** A confirmed correct move that a student can make: the board has no button for passing. */
+const isSolution = (move: WarmupMoveNode) => move.outcome === 'right' && !move.pass;
+
 /**
- * After a correct move the line goes on only as far as it is confirmed. Otherwise the student
- * would be led into a position where no move can be judged.
+ * Cuts every line where it stops being confirmed, so that a student always has a correct move to
+ * find. After a correct move the line goes on only to a position with a confirmed solution;
+ * otherwise the problem is solved there. After a mistake only the confirmed refutation is shown.
+ * An unconfirmed move is never played for the opponent.
  */
-function endAtUnconfirmed(move: WarmupMoveNode): WarmupMoveNode {
-  if (move.outcome !== 'right') return move;
+function cutAtUnconfirmed(move: WarmupMoveNode): WarmupMoveNode {
+  if (move.outcome !== 'right' && move.outcome !== 'wrong') return { ...move, children: [] };
   return {
     ...move,
     children: move.children
-      .filter((reply) => reply.outcome !== 'unknown')
-      .map((reply) => ({
-        ...reply,
-        children: reply.children.some((next) => next.outcome !== 'unknown')
-          ? reply.children.map(endAtUnconfirmed)
-          : [],
-      })),
+      .filter((reply) => reply.outcome === 'right' || reply.outcome === 'wrong')
+      .map((reply) => {
+        const next =
+          move.outcome === 'right'
+            ? reply.children.some(isSolution)
+              ? reply.children
+              : []
+            : reply.children.filter((n) => n.outcome === 'wrong' && !n.pass);
+        return { ...reply, children: next.map(cutAtUnconfirmed) };
+      }),
   };
 }
+
+/**
+ * What a student may be given, whatever source the puzzle comes from. Without a confirmed answer
+ * nothing is offered and every move is `unconfirmed`, so nobody is graded on it.
+ */
+export function prepareForStudents(puzzle: WarmupPuzzle): WarmupPuzzle {
+  const moves = resolveOutcomes(puzzle.moves).map(cutAtUnconfirmed);
+  return moves.some(isSolution)
+    ? { ...puzzle, moves }
+    : { ...puzzle, moves: [], unlistedPolicy: 'uncovered' };
+}
+
+/** Whether a prepared puzzle can be solved by a student. */
+export const isSolvable = (puzzle: WarmupPuzzle): boolean => puzzle.moves.some(isSolution);
+
+/** Only the puzzles that students can solve, ready to play. */
+export const toStudentPuzzles = (puzzles: readonly StudentPuzzleSource[]): WarmupPuzzle[] =>
+  puzzles.map(fromAcademyPuzzle).filter(isSolvable);
 
 export type MoveVerdict =
   /** Nobody has confirmed this move: show a notice, place no stone, record nothing. */
@@ -204,24 +231,26 @@ export function judgeStudentMove(
   y: number
 ): MoveVerdict {
   const node = options.find((n) => !n.pass && n.x === x && n.y === y) ?? null;
-  if (node ? node.outcome === 'unknown' : policy === 'uncovered') return { kind: 'unconfirmed' };
-  return !node || node.outcome === 'wrong' ? { kind: 'wrong', node } : { kind: 'right', node };
+  if (!node) return policy === 'uncovered' ? { kind: 'unconfirmed' } : { kind: 'wrong', node };
+  return node.outcome === 'right' || node.outcome === 'wrong'
+    ? { kind: node.outcome, node }
+    : { kind: 'unconfirmed' };
 }
 
 /** Whether a student can solve the puzzle at all. */
-export function isPlayable(puzzle: Pick<AuthorDraftPuzzle, 'moves' | 'rightMoves'>): boolean {
-  return (
-    (puzzle.rightMoves?.length ?? 0) > 0 ||
-    (puzzle.moves ?? []).some((n) => n.outcome !== 'unknown' && n.outcome !== 'wrong')
-  );
-}
+export const isPlayable = (puzzle: StudentPuzzleSource): boolean =>
+  isSolvable(fromAcademyPuzzle(puzzle));
+
+/** `otherMoves`: a second stored tree that contradicts `moves` until a teacher has chosen one. */
+export type StudentPuzzleSource = AuthorDraftPuzzle & { otherMoves?: readonly VariationMoveNode[] };
 
 /**
  * Converts an Academy Pool / Lecture / Author puzzle into the unified WarmupPuzzle runner format.
- * Prioritizes branching `puzzle.moves[]` (teacher-authored or Colab KataGo expanded) and merges
- * any additional top-level `rightMoves` / `wrongMoves` not already present at the root.
+ * The tree decides, as it does for the teacher. Older documents can hold answer lists that do not
+ * belong to it: a right answer found only there is contradicted by the tree and stays
+ * unconfirmed, a wrong one follows the rule for unlisted moves.
  */
-export function fromAcademyPuzzle(puzzle: AuthorDraftPuzzle): WarmupPuzzle {
+export function fromAcademyPuzzle(puzzle: StudentPuzzleSource): WarmupPuzzle {
   const cloneNode = (n: WarmupMoveNode): WarmupMoveNode => ({
     color: n.color,
     ...(n.pass ? { pass: true } : { x: n.x, y: n.y }),
@@ -234,20 +263,26 @@ export function fromAcademyPuzzle(puzzle: AuthorDraftPuzzle): WarmupPuzzle {
     children: (n.children ?? []).map(cloneNode),
   });
 
-  const moves: WarmupMoveNode[] = (puzzle.moves ?? []).map(cloneNode).map(endAtUnconfirmed);
+  const unlistedPolicy = puzzle.unlistedMoves ?? 'wrong';
+  const contradictory = (puzzle.otherMoves?.length ?? 0) > 0;
+  const moves: WarmupMoveNode[] = contradictory
+    ? []
+    : resolveOutcomes((puzzle.moves ?? []).map(cloneNode), puzzle.rightMoves, puzzle.wrongMoves);
+  const hasTree = moves.length > 0;
   const rootKey = (n: WarmupMoveNode) =>
     n.pass ? `${n.color}:pass` : `${n.color}:${n.x},${n.y}`;
   const seen = new Set(moves.map(rootKey));
 
-  for (const ans of puzzle.rightMoves ?? []) {
+  for (const ans of contradictory ? [] : (puzzle.rightMoves ?? [])) {
     const node = answerToMoveNode(ans, puzzle.toPlay, puzzle.boardSize, 'right');
     const k = rootKey(node);
     if (!seen.has(k)) {
       seen.add(k);
-      moves.push(node);
+      moves.push(hasTree ? { ...node, outcome: 'unknown' } : node);
     }
   }
-  for (const ans of puzzle.wrongMoves ?? []) {
+  const showListedMistakes = !contradictory && !(hasTree && unlistedPolicy === 'uncovered');
+  for (const ans of showListedMistakes ? (puzzle.wrongMoves ?? []) : []) {
     const node = answerToMoveNode(ans, puzzle.toPlay, puzzle.boardSize, 'wrong');
     const k = rootKey(node);
     if (!seen.has(k)) {
@@ -256,7 +291,7 @@ export function fromAcademyPuzzle(puzzle: AuthorDraftPuzzle): WarmupPuzzle {
     }
   }
 
-  return {
+  return prepareForStudents({
     id: puzzle.id,
     title: puzzle.title,
     boardSize: puzzle.boardSize,
@@ -264,10 +299,10 @@ export function fromAcademyPuzzle(puzzle: AuthorDraftPuzzle): WarmupPuzzle {
     objective: puzzle.objective,
     stones: puzzle.stones.map((s) => ({ x: s.x, y: s.y, color: s.color })),
     moves,
-    unlistedPolicy: puzzle.unlistedMoves ?? 'wrong',
+    unlistedPolicy,
     explanation: puzzle.explanation ?? puzzle.aiSummary,
     ...(puzzle.sourceCategory ? { sourceCategory: puzzle.sourceCategory } : {}),
-  };
+  });
 }
 
 function normalizeTreeNode(
@@ -403,24 +438,20 @@ function parseTreeFormatArray(entries: unknown[]): WarmupPuzzle[] {
  * 2) Raw KataGo candidate arrays (`candidates.json`)
  * 3) Tree-format JSON arrays (`blackStones`, `whiteStones`, `moves[]`)
  */
-export function parseUploadedWarmupJson(rawJson: string): WarmupPuzzle[] {
+export function parseUploadedWarmupJson(rawJson: string): { puzzles: WarmupPuzzle[]; skipped: number } {
+  const all = readUploadedWarmupJson(rawJson);
+  const puzzles = all.map(prepareForStudents).filter(isSolvable);
+  if (puzzles.length === 0) throw new Error('No problem in this file has a confirmed answer.');
+  return { puzzles, skipped: all.length - puzzles.length };
+}
+
+function readUploadedWarmupJson(rawJson: string): WarmupPuzzle[] {
   const clean = rawJson.replace(/^\uFEFF/, '');
   const parsed: unknown = JSON.parse(clean);
 
   // 1) Try standard Academy PuzzlePack
   try {
-    const pack = parsePuzzlePack(clean);
-    const playable = pack.puzzles
-      .filter(
-        (p) => (p.rightMoves?.length ?? 0) > 0 || (p.moves?.length ?? 0) > 0
-      )
-      .map(fromAcademyPuzzle);
-    if (playable.length === 0) {
-      throw new Error(
-        'Pack contains no puzzles with rightMoves or moves answers to grade.'
-      );
-    }
-    return playable;
+    return parsePuzzlePack(clean).puzzles.map(fromAcademyPuzzle);
   } catch {
     // Try next format
   }

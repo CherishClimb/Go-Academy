@@ -9,6 +9,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
+import { isSolvable, prepareForStudents } from '../lib/warmupAdapter';
 import type {
   WarmupDurationSec,
   WarmupMode,
@@ -104,7 +105,7 @@ function mapWarmupDoc(data: Record<string, unknown>): ActiveWarmupDoc {
       ? data.puzzleIds.filter((v): v is string => typeof v === 'string')
       : [],
     inlinePuzzles: Array.isArray(data.inlinePuzzles)
-      ? (data.inlinePuzzles as WarmupPuzzle[])
+      ? (data.inlinePuzzles as WarmupPuzzle[]).map(prepareForStudents).filter(isSolvable)
       : [],
     active: Boolean(data.active),
     awardsSaved: Boolean(data.awardsSaved),

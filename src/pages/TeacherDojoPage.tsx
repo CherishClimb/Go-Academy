@@ -1168,7 +1168,9 @@ export function TeacherDojoPage() {
             id: item.id,
             status: 'ready',
           },
-          profile.uid
+          profile.uid,
+          // A miss says nothing about the answers: a problem already in the pool stays as it is.
+          { keepExisting: true }
         );
         await addPuzzlesToStudyVault(profile.uid, [poolId]);
         setNotice(d.missedAddedToVaultNotice);

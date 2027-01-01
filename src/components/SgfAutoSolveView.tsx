@@ -22,6 +22,7 @@ import {
   buildFunWithTsumegoExport,
   buildSolvedCollectionSgf,
   compareOriginalWithKataGo,
+  readOriginalBranches,
   compareSgfFileNames,
   computeAutoFocusBox,
   estimateKataGoDifficulty,
@@ -39,7 +40,7 @@ import {
   type ParsedSgfSolveItem,
   type UnlistedMoves,
 } from '../lib/sgfAutoSolve';
-import { resolveProblemId, type AssignedProblemId } from '../lib/problemIdentity';
+import { highestIndex, resolveProblemId, type AssignedProblemId } from '../lib/problemIdentity';
 import {
   candidatesFromTree,
   hasRightAnswer,
@@ -114,12 +115,12 @@ function withAnswers(item: AutoSolveQueueItem, moves: VariationMoveNode[]): Auto
   };
 }
 
-const lastCollectionIndex = (items: readonly AutoSolveQueueItem[]) =>
-  items.reduce((max, it) => Math.max(max, it.collectionIndex), 0);
 
 /** First moves the book itself gives as answers (GTP), at most 4. */
 function bookAnswerMoves(parsed: ParsedSgfSolveItem): string[] {
-  const answers = (parsed.originalBranches ?? []).filter((b) => b.hintOutcome === 'right');
+  const answers = (parsed.originalBranches ?? []).filter(
+    (b) => b.firstX !== undefined && (b.firstOutcome ?? b.hintOutcome) === 'right'
+  );
   return [...new Set(answers.map((b) => b.firstGtp))].slice(0, 4);
 }
 
@@ -191,6 +192,9 @@ function upgradeSavedItem(item: AutoSolveQueueItem, position: number): AutoSolve
   return {
     ...item,
     ...answers,
+    ...(item.parsed.originalBranches
+      ? { parsed: { ...item.parsed, originalBranches: readOriginalBranches(item.parsed.originalBranches) } }
+      : {}),
     collectionIndex: item.collectionIndex ?? position + 1,
     status:
       item.status === 'solving' || item.status === 'solved' ? statusOf(answers.moves) : item.status,
@@ -374,7 +378,9 @@ export function SgfAutoSolveView() {
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
   /** Numbers up to this one were given out already; they are never used for another problem. */
   const [lastIndex, setLastIndex] = useState(0);
-  const [saveState, setSaveState] = useState<'none' | 'pending' | 'saved' | 'failed'>('none');
+  const [saveState, setSaveState] = useState<'none' | 'pending' | 'saved' | 'failed' | 'notCleared'>(
+    'none'
+  );
   // Until the last checkpoint is back, nothing may be loaded on top of it.
   const [restoring, setRestoring] = useState(true);
   const [replacePrompt, setReplacePrompt] = useState<{
@@ -479,7 +485,8 @@ export function SgfAutoSolveView() {
         if (cancelled) return;
         checkpointRestoredRef.current = true;
         setRestoring(false);
-        if (!saved || !Array.isArray(saved.items) || saved.items.length === 0) {
+        // A book whose problems were all removed is kept for the numbers it has given out.
+        if (!saved || !Array.isArray(saved.items) || (saved.items.length === 0 && !saved.lastIndex)) {
           return;
         }
         // Rows are addressed by ID: earlier versions could store the same one twice.
@@ -501,8 +508,15 @@ export function SgfAutoSolveView() {
           setLicenseScope(saved.licenseScope);
         }
         setItems(restored);
-        setLastIndex(Math.max(saved.lastIndex ?? 0, lastCollectionIndex(restored)));
-        setSelectedId(restored[0]?.parsed.id ?? null);
+        setLastIndex(
+          highestIndex(
+            saved.collectionId ?? '',
+            restored.map((it) => ({ index: it.collectionIndex, id: it.assignedId?.id })),
+            saved.lastIndex
+          )
+        );
+        if (restored.length === 0) return;
+        setSelectedId(restored[0].parsed.id);
         const solvedCnt = restored.filter((x) => x.status === 'solved').length;
         setFeedback(
           locale === 'zh'
@@ -524,38 +538,45 @@ export function SgfAutoSolveView() {
   // The work still to be saved. Kept in a ref so that leaving the page can save it at once.
   const pendingSaveRef = useRef<CheckpointPayload | null>(null);
   const solvedSinceSaveRef = useRef(0);
-  /** Whether the browser holds (or is about to hold) a copy of a collection. */
-  const hasCopyRef = useRef(false);
+  /** Whether an old copy still has to be deleted from the browser. */
+  const clearPendingRef = useRef(false);
 
   /** Forgets the saved copy, also one that is still waiting to be written. */
-  const discardCopy = useCallback(() => {
+  const discardCopy = useCallback(async () => {
     pendingSaveRef.current = null;
-    hasCopyRef.current = false;
+    clearPendingRef.current = true;
     setSaveState('none');
-    void checkpointStore.clear();
+    const cleared = await checkpointStore.clear();
+    // Work that came in meanwhile is saved with a newer date and replaces the old copy anyway.
+    if (pendingSaveRef.current) return;
+    clearPendingRef.current = !cleared;
+    if (!cleared) setSaveState('notCleared');
   }, []);
 
-  const savePending = useCallback(async () => {
+  /** Saves the waiting work. It counts as waiting until a backend has confirmed it. */
+  const savePending = useCallback(async (leaving = false) => {
     const payload = pendingSaveRef.current;
-    if (!payload) return;
-    pendingSaveRef.current = null;
+    if (!payload) {
+      if (leaving && clearPendingRef.current) void checkpointStore.clear();
+      return;
+    }
     solvedSinceSaveRef.current = 0;
-    const savedAt = await checkpointStore.save(payload);
+    const savedAt = await (leaving
+      ? checkpointStore.saveBeforeLeaving(payload)
+      : checkpointStore.save(payload));
     // Newer changes may have arrived meanwhile, or the collection was cleared.
-    if (pendingSaveRef.current || !hasCopyRef.current) return;
-    // Nothing was stored: keep the work, so that leaving the page tries once more.
-    if (savedAt === null) pendingSaveRef.current = payload;
+    if (pendingSaveRef.current !== payload) return;
+    if (savedAt !== null) {
+      pendingSaveRef.current = null;
+      clearPendingRef.current = false;
+    }
     setSaveState(savedAt === null ? 'failed' : 'saved');
   }, []);
 
   useEffect(() => {
     if (!checkpointRestoredRef.current) return;
-    if (items.length === 0) {
-      // The last problem was removed. Keeping the old copy would bring it back later.
-      if (hasCopyRef.current) discardCopy();
-      return;
-    }
-    hasCopyRef.current = true;
+    // Nothing loaded, and no book whose numbers have to be remembered.
+    if (items.length === 0 && lastIndex === 0) return;
     pendingSaveRef.current = {
       collectionTitle,
       collectionId,
@@ -589,15 +610,14 @@ export function SgfAutoSolveView() {
     licenseScope,
     lastIndex,
     savePending,
-    discardCopy,
   ]);
 
   // Leaving the tab, the page or this view must not lose the last changes.
   useEffect(() => {
     const onHide = () => {
-      if (document.visibilityState === 'hidden') void savePending();
+      if (document.visibilityState === 'hidden') void savePending(true);
     };
-    const onLeave = () => void savePending();
+    const onLeave = () => void savePending(true);
     document.addEventListener('visibilitychange', onHide);
     window.addEventListener('pagehide', onLeave);
     window.addEventListener('beforeunload', onLeave);
@@ -605,7 +625,7 @@ export function SgfAutoSolveView() {
       document.removeEventListener('visibilitychange', onHide);
       window.removeEventListener('pagehide', onLeave);
       window.removeEventListener('beforeunload', onLeave);
-      void savePending();
+      void savePending(true);
     };
   }, [savePending]);
 
@@ -956,7 +976,7 @@ export function SgfAutoSolveView() {
     }
 
     let choice: ReplaceChoice = 'replace';
-    if (items.length > 0) {
+    if (items.length > 0 || lastIndex > 0) {
       choice = await askReplace(readableCount, true);
       if (choice === 'cancel') return;
     }
@@ -1137,7 +1157,9 @@ export function SgfAutoSolveView() {
       });
 
       setItems(restored);
-      setLastIndex(highest);
+      // An older backup of the same book does not know the numbers given out since.
+      const sameBook = slugifyCollectionId(collectionId) === slugifyCollectionId(meta.id);
+      setLastIndex(sameBook ? Math.max(highest, lastIndex) : highest);
       const firstPending = restored.find((x) => x.status === 'pending');
       setSelectedId((firstPending ?? restored[0])?.parsed.id ?? null);
       const solvedCnt = restored.filter((x) => x.status === 'solved').length;
@@ -2048,14 +2070,15 @@ export function SgfAutoSolveView() {
     // Also show original SGF's primary first move marker ("原") on the board if not already covered
     const orig = activeItem.parsed.originalBranches?.[0];
     if (
-      orig &&
+      orig?.firstX !== undefined &&
+      orig.firstY !== undefined &&
       !markers.some((m) => m.x === orig.firstX && m.y === orig.firstY)
     ) {
       markers.push({
         x: orig.firstX,
         y: orig.firstY,
         label: locale === 'zh' ? '原' : 'O',
-        outcome: orig.hintOutcome,
+        outcome: orig.firstOutcome ?? orig.hintOutcome,
       });
     }
     return markers;
@@ -2268,7 +2291,13 @@ export function SgfAutoSolveView() {
                   : `${replacePrompt.incoming} problem(s) read. What next?`}
             </p>
             <p className="text-xs leading-relaxed text-stone-600">
-              {locale === 'zh'
+              {items.length === 0
+                ? locale === 'zh'
+                  ? `「${collectionTitle.trim() || '未命名题集'}」的题目都已移除，编号用到第 ${lastIndex} 号。追加：仍算这本书，从第 ${lastIndex + 1} 号继续。替换：作为新书从第 1 号开始。`
+                  : locale === 'de'
+                    ? `Aus „${collectionTitle.trim() || 'Ohne Titel'}“ wurden alle Aufgaben entfernt; vergeben sind die Nummern bis ${lastIndex}. Anhängen führt dieses Buch mit Nummer ${lastIndex + 1} fort, Ersetzen beginnt ein neues Buch bei 1.`
+                    : `All problems of "${collectionTitle.trim() || 'Untitled'}" were removed; numbers up to ${lastIndex} have been used. Append continues this book at number ${lastIndex + 1}, Replace starts a new book at 1.`
+                : locale === 'zh'
                 ? `工作台现在有「${collectionTitle.trim() || '未命名题集'}」共 ${items.length} 题，其中 ${solvedCount} 题已有答案。替换后这些内容会从浏览器里清除，请确认已经导出备份。`
                 : locale === 'de'
                   ? `Geladen ist „${collectionTitle.trim() || 'Ohne Titel'}“ mit ${items.length} Aufgaben (${solvedCount} mit Antworten). Beim Ersetzen geht dieser Stand verloren, sofern er nicht exportiert wurde.`
@@ -2346,6 +2375,20 @@ export function SgfAutoSolveView() {
                       ? '… Nicht gespeichert'
                       : '… Unsaved'}
               </span>
+            )}
+            {saveState === 'notCleared' && (
+              <button
+                type="button"
+                onClick={() => void discardCopy()}
+                className="shrink-0 cursor-pointer rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900"
+              >
+                ⚠️{' '}
+                {locale === 'zh'
+                  ? '浏览器里的旧存档没有删掉，刷新后可能又出现。点这里重试'
+                  : locale === 'de'
+                    ? 'Alter Stand nicht gelöscht, er kann beim Neuladen wieder erscheinen. Erneut versuchen'
+                    : 'The old copy was not deleted and may come back on reload. Try again'}
+              </button>
             )}
             {saveState === 'failed' && (
               <span
@@ -2440,7 +2483,7 @@ export function SgfAutoSolveView() {
                     <span>🔄</span>
                     <span>{locale === 'zh' ? '导入 JSON（进度 / 题包）' : 'Import JSON (Progress / Pack)'}</span>
                   </button>
-                  {items.length > 0 && (
+                  {(items.length > 0 || lastIndex > 0) && (
                     <>
                       <div className="my-1 border-t border-stone-100" />
                       <button
@@ -2456,7 +2499,7 @@ export function SgfAutoSolveView() {
                                 : `Clear the collection "${name}"?\n\n${items.length} problems, ${solvedCount} of them with answers. This cannot be undone.\nIf you have no backup, cancel and export the progress JSON first.`
                           );
                           if (!sure) return;
-                          discardCopy();
+                          void discardCopy();
                           setItems([]);
                           setLastIndex(0);
                           setSelectedId(null);
@@ -4161,6 +4204,15 @@ export function SgfAutoSolveView() {
                                 {activeItem.candidates[0]?.gtp ?? ''}
                               </span>
                             )}
+                            {activeComparison?.assumed && activeComparison.verdict !== 'none' && (
+                              <span className="text-[10px] text-stone-500">
+                                {locale === 'zh'
+                                  ? '原谱没有注明正解，这里按第一条变化推测'
+                                  : locale === 'de'
+                                    ? 'Das Buch nennt keine Lösung; verglichen wird mit seiner ersten Variante'
+                                    : 'The book states no answer; its first line is assumed to be it'}
+                              </span>
+                            )}
                           </div>
                           <div className="space-y-1">
                             {activeItem.parsed.originalBranches.map((ob, bIdx) => {
@@ -4195,7 +4247,9 @@ export function SgfAutoSolveView() {
                                         {ob.hintOutcome === 'wrong'
                                           ? '原·错'
                                           : ob.hintOutcome === 'right'
-                                            ? '原·正'
+                                            ? ob.assumed
+                                              ? '原·首'
+                                              : '原·正'
                                             : ob.label}
                                       </span>
                                       <span className="shrink-0 font-mono font-bold text-stone-900">

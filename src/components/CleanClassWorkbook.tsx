@@ -22,7 +22,9 @@ import {
 import { buildUnifiedMoveTree, resolveTreePath } from '../lib/variationTree';
 import {
   fromAcademyPuzzle,
+  isSolvable,
   judgeStudentMove,
+  toStudentPuzzles,
   type WarmupMoveNode,
 } from '../lib/warmupAdapter';
 import {
@@ -224,6 +226,8 @@ export function CleanClassWorkbook({
     [currentPoolPuzzle]
   );
 
+  const canSolve = currentWarmupPuzzle !== null && isSolvable(currentWarmupPuzzle);
+
   const variationRoots = useMemo(
     () => (currentPoolPuzzle ? buildUnifiedMoveTree(currentPoolPuzzle) : []),
     [currentPoolPuzzle]
@@ -332,7 +336,8 @@ export function CleanClassWorkbook({
 
     const verdict = judgeStudentMove(currentWarmupPuzzle.unlistedPolicy, branchCursor, x, y);
     if (verdict.kind === 'unconfirmed') {
-      setFeedback(t.classPage.warmup.runner.statusUncovered);
+      const { statusUncovered, statusNotReady } = t.classPage.warmup.runner;
+      setFeedback(canSolve ? statusUncovered : statusNotReady);
       return;
     }
 
@@ -514,7 +519,7 @@ export function CleanClassWorkbook({
   );
 
   const rushPuzzles = useMemo(
-    () => assignedPuzzles.map(fromAcademyPuzzle),
+    () => toStudentPuzzles(assignedPuzzles),
     [assignedPuzzles]
   );
 
@@ -853,7 +858,7 @@ export function CleanClassWorkbook({
               >
                 ↺ {cw.retryBtn}
               </button>
-              {variationRoots.length > 0 && (
+              {variationRoots.length > 0 && (canSolve || isTeacherView) && (
                 <button
                   type="button"
                   onClick={() => {

@@ -209,6 +209,7 @@ class PersistentKataGoScorer:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=True,  # lets stop_process end everything the engine started
         )
         t = threading.Thread(
             target=self._drain_stderr, args=(self._proc.stderr,), daemon=True

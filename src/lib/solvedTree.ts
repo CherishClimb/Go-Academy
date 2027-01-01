@@ -293,6 +293,51 @@ export function candidatesFromTree(
   return withDrops(list);
 }
 
+type Judged<T> = {
+  color: StoneColor;
+  x?: number;
+  y?: number;
+  pass?: boolean;
+  outcome?: VariationOutcome;
+  children: T[];
+};
+
+/** First move of a node or an answer, as one key. */
+export const firstMoveKey = (m: object): string => {
+  const { x, y, pass, type } = m as { x?: number; y?: number; pass?: boolean; type?: string };
+  return pass === true || type === 'pass' || x === undefined ? 'pass' : `${x},${y}`;
+};
+
+/**
+ * Fills in the outcomes a tree from an older version or another program leaves out. A first move
+ * is what the answer lists call it; any other move is what the moves below it say: right if one
+ * of them is right, wrong if all are wrong. Where nothing is said, it is `unknown`, never right.
+ */
+export function resolveOutcomes<T extends Judged<T>>(
+  roots: readonly T[],
+  rightMoves: readonly PuzzleAnswer[] = [],
+  wrongMoves: readonly PuzzleAnswer[] = []
+): T[] {
+  const resolve = (node: T): T => {
+    const children = node.children.map(resolve);
+    const outcome: VariationOutcome =
+      node.outcome ??
+      (children.some((c) => c.outcome === 'right')
+        ? 'right'
+        : children.length > 0 && children.every((c) => c.outcome === 'wrong')
+          ? 'wrong'
+          : 'unknown');
+    return { ...node, outcome, children };
+  };
+  const right = new Set(rightMoves.map(firstMoveKey));
+  const wrong = new Set(wrongMoves.map(firstMoveKey));
+  return roots.map((root) => {
+    const key = firstMoveKey(root);
+    const listed = right.has(key) ? 'right' : wrong.has(key) ? 'wrong' : undefined;
+    return resolve(root.outcome || !listed ? root : { ...root, outcome: listed });
+  });
+}
+
 /** `rightMoves` / `wrongMoves` for the pool. First moves still to be checked appear in neither. */
 export function answersFromTree(
   boardSize: number,

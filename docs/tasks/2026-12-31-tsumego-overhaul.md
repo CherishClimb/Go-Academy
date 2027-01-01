@@ -92,3 +92,27 @@ Found while checking: the class workbook and the home page graded `unknown` move
 | Guanzipu SGF, before and after | same result for all 1476 files |
 
 The class workbook was checked through the shared rule's unit tests and the build, not in a browser.
+
+## Second Codex review (2027-01-01, of `7761b05`)
+
+**Mini-Spec.** Goal: no student is graded on something unconfirmed, and no teacher's work is undone silently. Source of truth: `moves` tree, `prepareForStudents`, `planPoolWrites` / `recheckWrites`. Non-goals: schema changes, new dependencies, live Firebase, Cloud Run.
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | Undo could cover a colleague's newer answers | The transaction returns the committed version; no second read |
+| 2 | Tags and single saves reached a replaced problem | Position check on both; same-tag conflict; reload replaces the whole problem |
+| 3 | New tree beside old answer lists | Lists are always derived from the tree |
+| 4 | Students graded on one of two contradicting trees | Not graded until a teacher has chosen; both trees are part of the conflict check |
+| 5 | Missing outcome counted as right; positions without a solution | `resolveOutcomes`, `cutAtUnconfirmed` |
+| 6 | Uploaded and stored class sets skipped the rules | All sources go through `prepareForStudents`; sets without any solvable problem are refused |
+| 7 | Import restored deleted problems | Compared with the version seen at the check; reported as not saved |
+| 8 | Numbers given out twice | `highestIndex` reads IDs; an emptied book keeps its number |
+| 9 | `UNKNOWN` further down changed the first move; unmarked books shown as agreeing | First move and line are read separately; pass branches are listed; assumed answers are marked as such, **not** hidden (ADR-012) |
+| 10 | Failed clearing was silent; save on leaving had a gap | `clear()` reports the result and can be retried; `saveBeforeLeaving` |
+| 11 | Cleaning up a stuck engine could block | Own process group on Linux, killed as a whole; closing the pipe never waits |
+
+Found while fixing: a problem missed in the Dojo was written back to the pool and could overwrite newer answers (now `keepExisting`); save errors on the game pages were English only.
+
+**Evidence.** TypeScript 139/139, Python 66/66, build without errors. Engine tests also in a Linux container (46/46). Real `poolService` with `firestore.rules` on the local emulator 26/26. Browser with simulated services: pool 47/47, Studio 29/29, warm-up 3/3, class workbook 6/6. 22 of 22 deliberately broken rules were caught by the tests.
+
+**Not verified.** Live Firestore, real GPU engine on Cloud Run, two real teachers at the same time.

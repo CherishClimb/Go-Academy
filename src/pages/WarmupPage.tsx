@@ -5,7 +5,7 @@ import { WarmupRunner } from '../components/WarmupRunner';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/LanguageContext';
 import {
-  fromAcademyPuzzle,
+  toStudentPuzzles,
   rankWarmupResults,
   type WarmupPuzzle,
   type WarmupResultEntry,
@@ -83,7 +83,7 @@ export function WarmupPage() {
       fetchPuzzlesByIds(warmup.puzzleIds)
         .then((poolDocs) => {
           if (cancelled) return;
-          setPuzzles(poolDocs.map(fromAcademyPuzzle));
+          setPuzzles(toStudentPuzzles(poolDocs));
         })
         .catch((err: unknown) => {
           if (!cancelled) {

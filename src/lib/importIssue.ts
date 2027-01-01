@@ -15,6 +15,7 @@ const TRANSLATIONS: Translation[] = [
   [/^two stones on \((.+)\)$/, '($1) 上有两颗棋子', 'zwei Steine auf ($1)'],
   [/^this ID appears twice in the file$/, '编号在文件里重复', 'ID kommt doppelt vor'],
   [/^This file contains no problems\.$|^The file contains no puzzles\.$/, '文件里没有题目。', 'Die Datei enthält keine Aufgaben.'],
+  [/^No problem in this file has a confirmed answer\.$/, '文件里没有一道题有已确认的正解。', 'Keine Aufgabe in dieser Datei hat eine bestätigte Lösung.'],
   [/^not a problem object$/, '不是题目数据', 'kein Aufgaben-Objekt'],
   [/^blackStones and whiteStones are missing$|^stones are missing$/, '缺少棋子数据', 'Steine fehlen'],
   [/^a stone is not an \[x, y\] pair$/, '棋子坐标不是 [x, y]', 'eine Steinkoordinate ist kein Paar [x, y]'],
