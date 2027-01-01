@@ -623,6 +623,7 @@ export const en = {
         studentWaitingPairTitle: 'In-Class Play Time!',
         studentWaitingPairDesc: 'Waiting for your teacher to pair you — or watch your classmates play live below.',
         closeAllFinishedBtn: 'Close Finished',
+        closeFinishedFailed: '{count} game(s) could not be closed. Please try again.',
         finishedSavedNote: 'Game ended & SGF saved automatically for teacher review.',
       },
       replay: {
@@ -1001,6 +1002,8 @@ export const en = {
     cancelBtn: 'Cancel',
     closeShortBtn: 'Close',
     teacherCloseGameBtn: 'Close Match',
+    teacherCloseGameConfirm:
+      'Close this unfinished game? It will have no result and cannot be reopened.',
     downloadSgfBtn: 'SGF',
     backToClass: '← Back to Class Hub',
     blackPlayer: 'Black',

@@ -18,6 +18,13 @@ import {
   subscribeToClassGames,
   updateGameScheduleTime,
 } from '../services/gameService';
+import {
+  addOlder,
+  keepPushedOut,
+  pageEnd,
+  visibleClassGames,
+  type GameCursor,
+} from '../lib/classGamePages';
 import { SCALE_CONFIG } from '../config/scaleConfig';
 import type { ClassDoc, UserProfile } from '../types/models';
 import type { GameDoc, TimeControlConfig } from '../types/phase3';
@@ -65,11 +72,9 @@ export function ClassGamesPanel({
   const { locale, t } = useI18n();
   const navigate = useNavigate();
 
-  const [liveGames, setLiveGames] = useState<GameDoc[]>([]);
-  const [rawLiveCount, setRawLiveCount] = useState(0);
-  const [liveTailCursor, setLiveTailCursor] = useState<GameDoc['updatedAt']>(null);
-  const [olderTailCursor, setOlderTailCursor] = useState<GameDoc['updatedAt']>(null);
-  const [olderGames, setOlderGames] = useState<GameDoc[]>([]);
+  const [liveGames, setLiveGames] = useState<readonly GameDoc[]>([]);
+  const [olderGames, setOlderGames] = useState<readonly GameDoc[]>([]);
+  const [olderEnd, setOlderEnd] = useState<GameCursor | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMoreOlder, setHasMoreOlder] = useState(true);
   const [visibleArchiveCount, setVisibleArchiveCount] = useState(12);
@@ -117,44 +122,37 @@ export function ClassGamesPanel({
   }, []);
 
   useEffect(() => {
+    setLiveGames([]);
     setOlderGames([]);
-    setRawLiveCount(0);
-    setLiveTailCursor(null);
-    setOlderTailCursor(null);
+    setOlderEnd(null);
     setHasMoreOlder(true);
     setVisibleArchiveCount(12);
+    let before: readonly GameDoc[] = [];
     return subscribeToClassGames(
       classDoc.id,
-      (list) => {
-        setRawLiveCount(list.length);
-        const tail = list.slice().reverse().find((g) => g.updatedAt !== null)?.updatedAt ?? null;
-        setLiveTailCursor(tail);
-        setLiveGames(list.filter((g) => g.status !== 'cancelled'));
+      (now) => {
+        const previous = before;
+        before = now;
+        setOlderGames((older) =>
+          keepPushedOut(older, previous, now, SCALE_CONFIG.CLASS_GAMES_LIVE_LIMIT)
+        );
+        setLiveGames(now);
       },
       (err) => setFeedback(err.message)
     );
   }, [classDoc.id]);
 
-  const games = useMemo(() => {
-    if (olderGames.length === 0) return liveGames;
-    const merged = new Map<string, GameDoc>();
-    for (const g of liveGames) merged.set(g.id, g);
-    for (const g of olderGames) {
-      if (!merged.has(g.id) && g.status !== 'cancelled') {
-        merged.set(g.id, g);
-      }
-    }
-    return Array.from(merged.values()).sort((a, b) => {
-      const aMs = (a.updatedAt ?? a.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;
-      const bMs = (b.updatedAt ?? b.createdAt)?.toMillis() ?? Number.MAX_SAFE_INTEGER;
-      return bMs - aMs || a.id.localeCompare(b.id);
-    });
-  }, [liveGames, olderGames]);
+  const games = useMemo(
+    () => visibleClassGames(liveGames, olderGames),
+    [liveGames, olderGames]
+  );
+  const mayHaveEarlier =
+    hasMoreOlder && liveGames.length >= SCALE_CONFIG.CLASS_GAMES_LIVE_LIMIT;
 
   async function handleLoadEarlierGames() {
     if (loadingOlder) return;
-    const oldestCursor = olderTailCursor ?? liveTailCursor;
-    if (!oldestCursor) {
+    const cursor = olderEnd ?? pageEnd(liveGames);
+    if (!cursor) {
       setHasMoreOlder(false);
       return;
     }
@@ -163,20 +161,12 @@ export function ClassGamesPanel({
     try {
       const page = await fetchOlderClassGames(
         classDoc.id,
-        oldestCursor,
+        cursor,
         SCALE_CONFIG.CLASS_GAMES_LIVE_LIMIT
       );
-      const nextTail =
-        page.slice().reverse().find((g) => g.updatedAt !== null)?.updatedAt ?? null;
-      if (nextTail) setOlderTailCursor(nextTail);
-      const activePage = page.filter((g) => g.status !== 'cancelled');
-      if (activePage.length > 0) {
-        setOlderGames((prev) => {
-          const seen = new Set(prev.map((g) => g.id));
-          return [...prev, ...activePage.filter((g) => !seen.has(g.id))];
-        });
-        setVisibleArchiveCount((prev) => prev + activePage.length);
-      }
+      setOlderEnd(pageEnd(page) ?? cursor);
+      setOlderGames((older) => addOlder(older, page));
+      setVisibleArchiveCount((prev) => prev + page.length);
       if (page.length < SCALE_CONFIG.CLASS_GAMES_LIVE_LIMIT) {
         setHasMoreOlder(false);
       }
@@ -443,6 +433,8 @@ export function ClassGamesPanel({
     return (
       <div
         key={g.id}
+        data-testid="game-card"
+        data-game-id={g.id}
         className={`flex flex-col justify-between gap-2.5 rounded-xl border p-3.5 text-xs ${
           g.status === 'scheduled' && isParticipant
             ? 'border-sky-300 bg-sky-50/40'
@@ -1095,7 +1087,7 @@ export function ClassGamesPanel({
         </form>
       )}
 
-      {games.length === 0 ? (
+      {games.length === 0 && !mayHaveEarlier ? (
         <p className="rounded-xl border border-dashed border-stone-200 py-8 text-center text-xs text-stone-500">
           {t.games.emptyGames}
         </p>
@@ -1120,46 +1112,42 @@ export function ClassGamesPanel({
               <div className="grid gap-2.5 sm:grid-cols-2">
                 {finishedGames.slice(0, visibleArchiveCount).map(renderGameCard)}
               </div>
-              {(finishedGames.length > visibleArchiveCount ||
-                (rawLiveCount >= SCALE_CONFIG.CLASS_GAMES_LIVE_LIMIT &&
-                  hasMoreOlder)) && (
-                <div className="flex flex-wrap justify-center gap-2 pt-2">
-                  {finishedGames.length > visibleArchiveCount && (
-                    <button
-                      type="button"
-                      onClick={() => setVisibleArchiveCount((n) => n + 24)}
-                      className="cursor-pointer rounded-lg border border-stone-300 bg-white px-4 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
-                    >
-                      {locale === 'de'
-                        ? `Mehr anzeigen (${finishedGames.length - visibleArchiveCount} weitere)`
-                        : locale === 'zh'
-                          ? `展开更多棋谱（还有 ${finishedGames.length - visibleArchiveCount} 盘）`
-                          : `Show more (${finishedGames.length - visibleArchiveCount} more)`}
-                    </button>
-                  )}
-                  {finishedGames.length <= visibleArchiveCount &&
-                    rawLiveCount >= SCALE_CONFIG.CLASS_GAMES_LIVE_LIMIT &&
-                    hasMoreOlder && (
-                      <button
-                        type="button"
-                        disabled={loadingOlder}
-                        onClick={() => void handleLoadEarlierGames()}
-                        className="cursor-pointer rounded-lg border border-stone-300 bg-white px-4 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50"
-                      >
-                        {loadingOlder
-                          ? locale === 'de'
-                            ? 'Lade ältere Partien…'
-                            : locale === 'zh'
-                              ? '正在加载更早棋谱…'
-                              : 'Loading earlier games…'
-                          : locale === 'de'
-                            ? 'Ältere Partien laden'
-                            : locale === 'zh'
-                              ? '加载更早棋谱'
-                              : 'Load earlier games'}
-                      </button>
-                    )}
-                </div>
+            </div>
+          )}
+          {(finishedGames.length > visibleArchiveCount || mayHaveEarlier) && (
+            <div className="flex flex-wrap justify-center gap-2 pt-2">
+              {finishedGames.length > visibleArchiveCount && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleArchiveCount((n) => n + 24)}
+                  className="cursor-pointer rounded-lg border border-stone-300 bg-white px-4 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                >
+                  {locale === 'de'
+                    ? `Mehr anzeigen (${finishedGames.length - visibleArchiveCount} weitere)`
+                    : locale === 'zh'
+                      ? `展开更多棋谱（还有 ${finishedGames.length - visibleArchiveCount} 盘）`
+                      : `Show more (${finishedGames.length - visibleArchiveCount} more)`}
+                </button>
+              )}
+              {finishedGames.length <= visibleArchiveCount && mayHaveEarlier && (
+                <button
+                  type="button"
+                  disabled={loadingOlder}
+                  onClick={() => void handleLoadEarlierGames()}
+                  className="cursor-pointer rounded-lg border border-stone-300 bg-white px-4 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50"
+                >
+                  {loadingOlder
+                    ? locale === 'de'
+                      ? 'Lade ältere Partien…'
+                      : locale === 'zh'
+                        ? '正在加载更早棋谱…'
+                        : 'Loading earlier games…'
+                    : locale === 'de'
+                      ? 'Ältere Partien laden'
+                      : locale === 'zh'
+                        ? '加载更早棋谱'
+                        : 'Load earlier games'}
+                </button>
               )}
             </div>
           )}

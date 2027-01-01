@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { SgfReplayEditorModal } from '../components/SgfReplayEditorModal';
 import { auth } from '../config/firebase';
+import { SCALE_CONFIG } from '../config/scaleConfig';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
 import { buildZipBlob, triggerBlobDownload } from '../lib/zipExport';
@@ -971,7 +972,7 @@ export function StudentSgfLibraryPage() {
   };
 
   // Matches Cloud Run `--max-instances 2 --concurrency 1` so queuing 5-20 games NEVER hits 429/503 Failed to fetch!
-  const MAX_CONCURRENT_GPU_JOBS = 2;
+  const { MAX_CONCURRENT_GPU_JOBS } = SCALE_CONFIG;
 
   const runSingleGpuJob = async (row: UnifiedGameRow) => {
     const rowTitle = getRowTitle(row);

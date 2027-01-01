@@ -17,6 +17,7 @@ import {
   subscribeConfirmMoveEnabled,
   toggleConfirmMoveEnabled,
 } from '../lib/confirmMovePref';
+import { automaticVerdict, canResumePlay } from '../lib/gameState';
 import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
 import { confirmMutualEndWithJudgment } from '../services/gameEndHelper';
 import {
@@ -90,6 +91,7 @@ function LiveMiniGameCard({
   nowMs,
   canManage,
   actorUid,
+  onError,
   onReviewOnBigBoard,
 }: {
   classId: string;
@@ -97,6 +99,7 @@ function LiveMiniGameCard({
   nowMs: number;
   canManage: boolean;
   actorUid: string;
+  onError?: (message: string) => void;
   onReviewOnBigBoard?: (game: GameDoc) => void;
 }) {
   const { t } = useI18n();
@@ -151,7 +154,11 @@ function LiveMiniGameCard({
           : game.result || t.games.statusFinished;
 
   return (
-    <div className="flex flex-col gap-2.5 rounded-2xl border border-stone-200 bg-white p-3.5 shadow-xs">
+    <div
+      data-testid="match-board"
+      data-game-id={game.id}
+      className="flex flex-col gap-2.5 rounded-2xl border border-stone-200 bg-white p-3.5 shadow-xs"
+    >
       {/* Players & Live Turn Header */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -181,11 +188,18 @@ function LiveMiniGameCard({
           <button
             type="button"
             onClick={() => {
-              if (game.status === 'finished') {
-                void markGameReviewed(game.id);
-              } else {
-                void cancelOpenGame(game.id, actorUid);
+              if (
+                game.status !== 'finished' &&
+                !window.confirm(t.games.teacherCloseGameConfirm)
+              ) {
+                return;
               }
+              (game.status === 'finished'
+                ? markGameReviewed(game.id)
+                : cancelOpenGame(game.id, actorUid)
+              ).catch((err: unknown) =>
+                onError?.(err instanceof Error ? err.message : String(err))
+              );
             }}
             className="cursor-pointer rounded-md border border-stone-200 bg-stone-50 px-2 py-0.5 text-[11px] font-semibold text-stone-600 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
             title={t.games.teacherCloseGameBtn}
@@ -343,9 +357,15 @@ export function InClassMatchStage({
             <button
               type="button"
               onClick={() => {
+                setActionError(null);
                 void Promise.allSettled(
                   finishedInClassGames.map((g) => markGameReviewed(g.id))
-                );
+                ).then((results) => {
+                  const failed = results.filter((r) => r.status === 'rejected').length;
+                  if (failed > 0) {
+                    setActionError(fmt(ic.closeFinishedFailed, { count: failed }));
+                  }
+                });
               }}
               className="cursor-pointer rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
             >
@@ -353,6 +373,12 @@ export function InClassMatchStage({
             </button>
           )}
         </div>
+
+        {actionError && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+            {actionError}
+          </div>
+        )}
 
         {inClassGames.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-stone-300 bg-white px-6 py-14 text-center text-xs text-stone-500">
@@ -368,6 +394,7 @@ export function InClassMatchStage({
                 nowMs={nowMs}
                 canManage
                 actorUid={profile.uid}
+                onError={setActionError}
                 onReviewOnBigBoard={onReviewOnBigBoard}
               />
             ))}
@@ -466,6 +493,7 @@ export function InClassMatchStage({
     myGame.status === 'active' &&
     ((myGame.toPlay === 'B' && isBlack) || (myGame.toPlay === 'W' && isWhite));
   const isScoring = myGame.status === 'scoring';
+  const verdict = automaticVerdict(myGame);
 
   const runAction = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -644,14 +672,14 @@ export function InClassMatchStage({
                 })()
               : myGame.result === 'Pending'
               ? t.games.pendingTeacherVerdict
-              : myGame.judgedSummary
-                ? myGame.judgedSummary.winner === 'B'
+              : verdict
+                ? verdict.winner === 'B'
                   ? fmt(t.games.judgedWinBlack, {
-                      pts: myGame.judgedSummary.margin.toFixed(1).replace(/\.0$/, ''),
+                      pts: verdict.margin.toFixed(1).replace(/\.0$/, ''),
                     })
-                  : myGame.judgedSummary.winner === 'W'
+                  : verdict.winner === 'W'
                     ? fmt(t.games.judgedWinWhite, {
-                        pts: myGame.judgedSummary.margin.toFixed(1).replace(/\.0$/, ''),
+                        pts: verdict.margin.toFixed(1).replace(/\.0$/, ''),
                       })
                     : t.games.judgedDraw
                 : fmt(t.games.finishedHeading, { result: myGame.result ?? '' })}
@@ -663,7 +691,7 @@ export function InClassMatchStage({
           >
             {myGame.result === 'Pending'
               ? t.games.pendingVerdictBannerNote
-              : myGame.judgedSummary
+              : verdict
                 ? t.games.judgedSentToTeacherNote
                 : ic.finishedSavedNote}
           </p>
@@ -850,7 +878,7 @@ export function InClassMatchStage({
               }
               onClick={() =>
                 void runAction(async () => {
-                  await agreeToScoring(myGame.id, profile.uid);
+                  await agreeToScoring(myGame.id, profile.uid, myGame.scoring);
                   playCorrectChime();
                 })
               }
@@ -858,18 +886,20 @@ export function InClassMatchStage({
             >
               {t.games.agreeBtn}
             </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                void runAction(() =>
-                  resumeGameFromScoring(myGame.id, profile.uid)
-                )
-              }
-              className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 font-semibold text-stone-700 hover:bg-stone-100"
-            >
-              {t.games.resumeBtn}
-            </button>
+            {canResumePlay(myGame) && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(() =>
+                    resumeGameFromScoring(myGame.id, profile.uid)
+                  )
+                }
+                className="cursor-pointer rounded-lg border border-stone-300 bg-white px-3 py-1.5 font-semibold text-stone-700 hover:bg-stone-100"
+              >
+                {t.games.resumeBtn}
+              </button>
+            )}
             <button
               type="button"
               disabled={busy || Boolean(myGame.scoring.disputeRequested)}
@@ -885,7 +915,7 @@ export function InClassMatchStage({
           </div>
         </div>
       )}
-      {unfinishedPrompt && (
+      {unfinishedPrompt && myGame.status === 'active' && (
         <UnfinishedGameModal
           openBorderCount={unfinishedPrompt.openBorderCount}
           busy={busy}

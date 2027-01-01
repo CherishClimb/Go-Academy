@@ -22,6 +22,7 @@ import {
   subscribeConfirmMoveEnabled,
   toggleConfirmMoveEnabled,
 } from '../lib/confirmMovePref';
+import { automaticVerdict, canResumePlay, storedScore } from '../lib/gameState';
 import { playCorrectChime, playStoneClick } from '../lib/stoneSound';
 import { subscribeToClass } from '../services/classService';
 import { decodeOwnershipMap } from '../services/gameAnalysisService';
@@ -366,20 +367,28 @@ export function GameRoomPage() {
   }, [activeTeacherJudge?.ownershipMap, game]);
 
   // Compute live Scoring Phase OR optional mid-game Estimate overlay
-  const activeScore = useMemo<ScoreResult | null>(() => {
+  const activeScore = useMemo<(ScoreResult & { detailsFit?: boolean }) | null>(() => {
     if (!game || !replayed || game.status === 'finished') return null;
     if (game.status === 'scoring' && game.scoring) {
-      return scoreGoPosition({
-        board: replayed.board,
-        toPlay: replayed.toPlay,
-        ruleset: game.ruleset ?? 'chinese',
-        komi: game.komi,
-        deadStones: game.scoring.deadStones,
-        capturedByBlack: replayed.blackCaptures,
-        capturedByWhite: replayed.whiteCaptures,
-        useEstimate: game.scoring.useEstimate,
-        precomputedEstimate: matchedCpuEstimate,
-      });
+      const { scoring } = game;
+      const withEstimate = (precomputedEstimate?: MonteCarloEstimate) => () =>
+        scoreGoPosition({
+          board: replayed.board,
+          toPlay: replayed.toPlay,
+          ruleset: game.ruleset ?? 'chinese',
+          komi: game.komi,
+          deadStones: scoring.deadStones,
+          capturedByBlack: replayed.blackCaptures,
+          capturedByWhite: replayed.whiteCaptures,
+          useEstimate: scoring.useEstimate,
+          precomputedEstimate,
+        });
+      return storedScore(
+        scoring,
+        matchedCpuEstimate
+          ? [withEstimate(matchedCpuEstimate), withEstimate()]
+          : [withEstimate()]
+      );
     }
     if (showLiveEstimate) {
       const est =
@@ -577,6 +586,8 @@ export function GameRoomPage() {
     }
   }
 
+  const verdict = automaticVerdict(game);
+
   return (
     <main className="mx-auto max-w-6xl space-y-4 px-4 py-6 sm:px-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -627,7 +638,7 @@ export function GameRoomPage() {
               >
                 🏁 {t.games.statusFinished}
               </span>
-              {game.judgedSummary && (
+              {verdict && (
                 <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-bold text-indigo-900">
                   📊 {t.games.judgedBadge}
                 </span>
@@ -656,15 +667,15 @@ export function GameRoomPage() {
                     })()
                   : game.result === 'Pending'
                   ? `⚖️ ${t.games.pendingTeacherVerdict}`
-                  : game.judgedSummary
+                  : verdict
                     ? `🏆 ${
-                        game.judgedSummary.winner === 'B'
+                        verdict.winner === 'B'
                           ? fmt(t.games.judgedWinBlack, {
-                              pts: game.judgedSummary.margin.toFixed(1),
+                              pts: verdict.margin.toFixed(1),
                             })
-                          : game.judgedSummary.winner === 'W'
+                          : verdict.winner === 'W'
                             ? fmt(t.games.judgedWinWhite, {
-                                pts: game.judgedSummary.margin.toFixed(1),
+                                pts: verdict.margin.toFixed(1),
                               })
                             : t.games.judgedDraw
                       }`
@@ -680,7 +691,7 @@ export function GameRoomPage() {
               {fmt(t.games.moveCount, { count: game.moves.length })}
               {game.result === 'Pending'
                 ? ` · ${t.games.pendingVerdictBannerNote}`
-                : game.judgedSummary
+                : verdict
                   ? ` · 📩 ${t.games.judgedSentToTeacherNote}`
                   : ''}
             </p>
@@ -1215,34 +1226,38 @@ export function GameRoomPage() {
                   <p className="font-bold text-stone-900">
                     ● {t.games.blackPlayer}: {activeScore.blackTotal}
                   </p>
-                  <p className="mt-0.5 text-[11px] text-stone-500">
-                    {ruleset === 'chinese'
-                      ? fmt(t.games.scoreBreakdownChinese, {
-                          stones: activeScore.blackStones,
-                          territory: activeScore.blackTerritory,
-                        })
-                      : fmt(t.games.scoreBreakdownJapanese, {
-                          territory: activeScore.blackTerritory,
-                          captures: activeScore.blackCaptures,
-                        })}
-                  </p>
+                  {activeScore.detailsFit !== false && (
+                    <p className="mt-0.5 text-[11px] text-stone-500">
+                      {ruleset === 'chinese'
+                        ? fmt(t.games.scoreBreakdownChinese, {
+                            stones: activeScore.blackStones,
+                            territory: activeScore.blackTerritory,
+                          })
+                        : fmt(t.games.scoreBreakdownJapanese, {
+                            territory: activeScore.blackTerritory,
+                            captures: activeScore.blackCaptures,
+                          })}
+                    </p>
+                  )}
                 </div>
                 <div className="rounded-xl border border-stone-200 bg-white p-3">
                   <p className="font-bold text-stone-900">
                     ○ {t.games.whitePlayer}: {activeScore.whiteTotal}
                   </p>
-                  <p className="mt-0.5 text-[11px] text-stone-500">
-                    {ruleset === 'chinese'
-                      ? fmt(t.games.scoreBreakdownChinese, {
-                          stones: activeScore.whiteStones,
-                          territory: activeScore.whiteTerritory,
-                        })
-                      : fmt(t.games.scoreBreakdownJapanese, {
-                          territory: activeScore.whiteTerritory,
-                          captures: activeScore.whiteCaptures,
-                        })}{' '}
-                    · {fmt(t.games.komiLabel, { komi: activeScore.komi })}
-                  </p>
+                  {activeScore.detailsFit !== false && (
+                    <p className="mt-0.5 text-[11px] text-stone-500">
+                      {ruleset === 'chinese'
+                        ? fmt(t.games.scoreBreakdownChinese, {
+                            stones: activeScore.whiteStones,
+                            territory: activeScore.whiteTerritory,
+                          })
+                        : fmt(t.games.scoreBreakdownJapanese, {
+                            territory: activeScore.whiteTerritory,
+                            captures: activeScore.whiteCaptures,
+                          })}{' '}
+                      · {fmt(t.games.komiLabel, { komi: activeScore.komi })}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1331,7 +1346,7 @@ export function GameRoomPage() {
                         onClick={() =>
                           void runAction(async () => {
                             playCorrectChime();
-                            await agreeToScoring(game.id, profile.uid);
+                            await agreeToScoring(game.id, profile.uid, game.scoring);
                           })
                         }
                         className="flex-1 cursor-pointer rounded-lg bg-emerald-600 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-45"
@@ -1339,7 +1354,7 @@ export function GameRoomPage() {
                         {t.games.agreeBtn}
                       </button>
                     )}
-                    {canEditScoring && (
+                    {canEditScoring && canResumePlay(game) && (
                       <button
                         type="button"
                         disabled={actionBusy}
@@ -1517,12 +1532,13 @@ export function GameRoomPage() {
                 <button
                   type="button"
                   disabled={actionBusy}
-                  onClick={() =>
+                  onClick={() => {
+                    if (!window.confirm(t.games.teacherCloseGameConfirm)) return;
                     void runAction(async () => {
                       await cancelOpenGame(game.id, profile.uid);
                       navigate(`/academy/class/${classId}`);
-                    })
-                  }
+                    });
+                  }}
                   className="cursor-pointer rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
                 >
                   ✕ {t.games.teacherCloseGameBtn}

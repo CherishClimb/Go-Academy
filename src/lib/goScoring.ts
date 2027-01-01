@@ -111,7 +111,7 @@ export function replayPositionWithCaptures(
   };
 }
 
-function formatScoreResultText(margin: number): {
+export function formatScoreResultText(margin: number): {
   winner: StoneColor | 'draw';
   resultText: string;
 } {

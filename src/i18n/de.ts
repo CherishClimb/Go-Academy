@@ -626,6 +626,7 @@ export const de: TranslationDict = {
         studentWaitingPairTitle: 'Unterrichts-Spielzeit!',
         studentWaitingPairDesc: 'Warte auf deine Paarung oder schaue unten live bei den Partien zu.',
         closeAllFinishedBtn: 'Beendete schließen',
+        closeFinishedFailed: '{count} Partie(n) konnten nicht geschlossen werden. Bitte noch einmal versuchen.',
         finishedSavedNote: 'Partie beendet & SGF automatisch für die Besprechung gespeichert.',
       },
       replay: {
@@ -1004,6 +1005,8 @@ export const de: TranslationDict = {
     cancelBtn: 'Abbrechen',
     closeShortBtn: 'Schließen',
     teacherCloseGameBtn: 'Partie schließen',
+    teacherCloseGameConfirm:
+      'Diese noch laufende Partie schließen? Sie wird nicht gewertet und lässt sich nicht wieder öffnen.',
     downloadSgfBtn: 'SGF',
     backToClass: '← Zurück zur Klasse',
     blackPlayer: 'Schwarz',

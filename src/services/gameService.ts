@@ -1,6 +1,8 @@
+import { FirebaseError } from 'firebase/app';
 import {
   collection,
   doc,
+  documentId,
   getDocs,
   limit,
   onSnapshot,
@@ -10,30 +12,34 @@ import {
   serverTimestamp,
   startAfter,
   where,
-  type Timestamp,
+  type DocumentData,
+  type Transaction,
 } from 'firebase/firestore';
 import { SCALE_CONFIG } from '../config/scaleConfig';
 import {
   applyMove,
   createPosition,
-  replayMoves,
   type BoardSize,
   type GameMove,
   type StoneColor,
 } from '../lib/goEngine';
 import {
   defaultKomiFor,
-  estimateUnfinishedBoard,
   replayPositionWithCaptures,
-  scoreGoPosition,
   type GoRuleset,
   type MonteCarloEstimate,
 } from '../lib/goScoring';
+import type { GameCursor } from '../lib/classGamePages';
+import {
+  canResumePlay,
+  openScoring,
+  positionForNextMove,
+  scoringState,
+} from '../lib/gameState';
 import { exportGameToSgf } from '../lib/sgf';
 import type {
   GameClockState,
   GameDoc,
-  GameScoringState,
   TimeControlConfig,
 } from '../types/phase3';
 import { checkPayloadSize, classAccess, requireActor, requireDb } from './phase3Access';
@@ -141,45 +147,6 @@ function advanceClockOnMove(
           lastMoveAtMs: nowMs,
         };
   return { nextClock, expired: rem.expired };
-}
-
-function computeScoringStateForGame(
-  game: Pick<GameDoc, 'boardSize' | 'moves' | 'handicap' | 'ruleset' | 'komi'>,
-  deadStones: readonly string[],
-  useEstimate: boolean,
-  blackAgreed: boolean,
-  whiteAgreed: boolean,
-  disputeRequested = false,
-  precomputedEstimate?: MonteCarloEstimate,
-  precisionApplied = false
-): GameScoringState {
-  const replayed = replayPositionWithCaptures(
-    game.boardSize,
-    game.moves,
-    game.handicap
-  );
-  const score = scoreGoPosition({
-    board: replayed.board,
-    toPlay: replayed.toPlay,
-    ruleset: game.ruleset ?? 'chinese',
-    komi: game.komi,
-    deadStones,
-    capturedByBlack: replayed.blackCaptures,
-    capturedByWhite: replayed.whiteCaptures,
-    useEstimate,
-    precomputedEstimate,
-  });
-  return {
-    deadStones: score.deadStones,
-    blackAgreed,
-    whiteAgreed,
-    useEstimate,
-    precisionApplied,
-    disputeRequested,
-    blackTotal: score.blackTotal,
-    whiteTotal: score.whiteTotal,
-    resultPreview: score.resultText,
-  };
 }
 
 /**
@@ -298,11 +265,12 @@ export function subscribeToClassGames(
 
 /**
  * On-demand cursor pagination for archived class games older than the live 60-game window.
- * Uses the deployed `(classId, updatedAt DESC)` composite index.
+ * Uses the deployed `(classId, updatedAt DESC)` composite index, whose ties are ordered by ID. The
+ * cursor names both: with the time alone, a second game with the same time would be skipped.
  */
 export async function fetchOlderClassGames(
   classId: string,
-  beforeUpdatedAt: Timestamp,
+  after: GameCursor,
   pageSize = SCALE_CONFIG.CLASS_GAMES_LIVE_LIMIT
 ): Promise<GameDoc[]> {
   const snap = await getDocs(
@@ -310,7 +278,8 @@ export async function fetchOlderClassGames(
       collection(requireDb(), 'games'),
       where('classId', '==', classId),
       orderBy('updatedAt', 'desc'),
-      startAfter(beforeUpdatedAt),
+      orderBy(documentId(), 'desc'),
+      startAfter(after.updatedAt, after.id),
       limit(pageSize)
     )
   );
@@ -644,27 +613,46 @@ export function startScheduledGame(gameId: string, actorUid: string) {
 
 type Access = Awaited<ReturnType<typeof classAccess>>;
 
+/**
+ * Transaction on one game that starts again when somebody else wrote first. The security rules ask
+ * for the next version number, so they refuse an outdated write with "permission-denied", and the
+ * SDK repeats a transaction only after other errors. Two players tapping at once is normal in class.
+ * The pause lets the other write become readable.
+ */
+async function gameTransaction(
+  gameId: string,
+  change: (transaction: Transaction, stored: DocumentData) => Promise<void>
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await runTransaction(requireDb(), async (transaction) => {
+        const snapshot = await transaction.get(gameRef(gameId));
+        if (!snapshot.exists()) throw new Error('Game does not exist.');
+        await change(transaction, snapshot.data());
+      });
+    } catch (err) {
+      const refused = err instanceof FirebaseError && err.code === 'permission-denied';
+      if (!refused || attempt === 3) throw err;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 200));
+    }
+  }
+}
+
 async function changeGame(
   gameId: string,
   actorUid: string,
   mutate: (game: GameDoc, access: Access) => Partial<GameDoc>
 ) {
   requireActor(actorUid);
-  const ref = gameRef(gameId);
-  await runTransaction(requireDb(), async (transaction) => {
-    const snapshot = await transaction.get(ref);
-    if (!snapshot.exists()) throw new Error('Game does not exist.');
-    const current = mapGameDoc(
-      snapshot.id,
-      snapshot.data() as Record<string, unknown>
-    );
+  await gameTransaction(gameId, async (transaction, stored) => {
+    const current = mapGameDoc(gameId, stored);
     const access = await classAccess(transaction, current.classId, actorUid);
     const patch = mutate(current, access);
     const finished =
       current.status !== 'finished' && patch.status === 'finished';
     const next = { ...current, ...patch, version: current.version + 1 };
     checkPayloadSize(next);
-    transaction.update(ref, {
+    transaction.update(gameRef(gameId), {
       ...patch,
       version: next.version,
       updatedAt: serverTimestamp(),
@@ -743,28 +731,7 @@ export function submitGameMove(
         'Game move limit is 1500; resign or export for teacher review.'
       );
     }
-    const rawPosition = replayMoves(game.boardSize, game.moves, game.handicap, {
-      allowResumeAfterPasses: true,
-    });
-    // After resuming from scoring (following 2 passes), game.consecutivePasses is reset to 0 while history keeps the passes.
-    const resumedAfterPasses =
-      rawPosition.finished &&
-      rawPosition.consecutivePasses >= 2 &&
-      game.consecutivePasses === 0;
-    const position = resumedAfterPasses
-      ? {
-          ...rawPosition,
-          consecutivePasses: 0,
-          finished: false,
-          previousBoardKey: null,
-        }
-      : rawPosition;
-    if (
-      position.toPlay !== game.toPlay ||
-      position.consecutivePasses !== game.consecutivePasses
-    ) {
-      throw new Error('Stored game state disagrees with move history.');
-    }
+    const position = positionForNextMove(game);
     const owner = position.toPlay === 'B' ? game.blackUid : game.whiteUid;
     if (owner !== actorUid) throw new Error('It is not your turn.');
 
@@ -831,33 +798,8 @@ export function submitGameMove(
 
     // Two consecutive passes -> enter Scoring Phase with automatic Monte Carlo dead-stone & unfinished-border estimate!
     if (next.finished) {
-      const replayed = replayPositionWithCaptures(
-        game.boardSize,
-        moves,
-        game.handicap
-      );
-      const est = estimateUnfinishedBoard(replayed.board, replayed.toPlay);
-      const score = scoreGoPosition({
-        board: replayed.board,
-        toPlay: replayed.toPlay,
-        ruleset: game.ruleset ?? 'chinese',
-        komi: game.komi,
-        deadStones: est.suggestedDeadStones,
-        capturedByBlack: replayed.blackCaptures,
-        capturedByWhite: replayed.whiteCaptures,
-        useEstimate: true,
-        precomputedEstimate: est,
-      });
       patch.status = 'scoring';
-      patch.scoring = {
-        deadStones: score.deadStones,
-        blackAgreed: false,
-        whiteAgreed: false,
-        useEstimate: true,
-        blackTotal: score.blackTotal,
-        whiteTotal: score.whiteTotal,
-        resultPreview: score.resultText,
-      };
+      patch.scoring = openScoring({ ...game, moves });
       if (nextClock) {
         patch.clock = { ...nextClock, lastMoveAtMs: null };
       }
@@ -884,7 +826,7 @@ export function toggleScoringDeadGroup(
       else deadSet.add(k);
     }
 
-    const scoring = computeScoringStateForGame(
+    const scoring = scoringState(
       game,
       Array.from(deadSet),
       game.scoring.useEstimate,
@@ -919,7 +861,7 @@ export function applyScoringPrecisionEstimate(
       return {};
     }
 
-    const scoring = computeScoringStateForGame(
+    const scoring = scoringState(
       game,
       deadStones,
       game.scoring.useEstimate,
@@ -944,7 +886,7 @@ export function setScoringEstimateMode(
     }
     if (!access.teacher) requireParticipant(game, actorUid);
 
-    const scoring = computeScoringStateForGame(
+    const scoring = scoringState(
       game,
       game.scoring.deadStones,
       useEstimate,
@@ -973,25 +915,35 @@ export function requestScoringDispute(gameId: string, actorUid: string) {
   });
 }
 
-export function agreeToScoring(gameId: string, actorUid: string) {
+/** `shown` is the score the player saw; a count that changed meanwhile has to be looked at again. */
+export function agreeToScoring(
+  gameId: string,
+  actorUid: string,
+  shown: GameDoc['scoring']
+) {
   return changeGame(gameId, actorUid, (game) => {
     if (game.status !== 'scoring' || !game.scoring) {
       throw new Error('Game is not in scoring phase.');
     }
     requireParticipant(game, actorUid);
+    if (
+      game.scoring.resultPreview !== shown?.resultPreview ||
+      [...game.scoring.deadStones].sort().join() !== [...(shown?.deadStones ?? [])].sort().join()
+    ) {
+      throw new Error('The score has just changed. Please check it again.');
+    }
 
     const blackAgreed =
       actorUid === game.blackUid ? true : game.scoring.blackAgreed;
     const whiteAgreed =
       actorUid === game.whiteUid ? true : game.scoring.whiteAgreed;
 
-    const scoring = computeScoringStateForGame(
-      game,
-      game.scoring.deadStones,
-      game.scoring.useEstimate,
+    const scoring = {
+      ...game.scoring,
       blackAgreed,
-      whiteAgreed
-    );
+      whiteAgreed,
+      disputeRequested: false,
+    };
 
     if (blackAgreed && whiteAgreed) {
       const result = scoring.resultPreview;
@@ -1011,6 +963,9 @@ export function resumeGameFromScoring(gameId: string, actorUid: string) {
   return changeGame(gameId, actorUid, (game, access) => {
     if (game.status !== 'scoring') {
       throw new Error('Game is not in scoring phase.');
+    }
+    if (!canResumePlay(game)) {
+      throw new Error('This game has already ended; it can only be scored.');
     }
     if (!access.teacher) requireParticipant(game, actorUid);
     return {
@@ -1040,36 +995,10 @@ export function teacherEnterScoring(gameId: string, actorUid: string) {
     if (!access.teacher) {
       throw new Error('Only the class teacher or admin can start scoring.');
     }
-    const replayed = replayPositionWithCaptures(
-      game.boardSize,
-      game.moves,
-      game.handicap
-    );
-    const est = estimateUnfinishedBoard(replayed.board, replayed.toPlay);
-    const score = scoreGoPosition({
-      board: replayed.board,
-      toPlay: replayed.toPlay,
-      ruleset: game.ruleset ?? 'chinese',
-      komi: game.komi,
-      deadStones: est.suggestedDeadStones,
-      capturedByBlack: replayed.blackCaptures,
-      capturedByWhite: replayed.whiteCaptures,
-      useEstimate: true,
-      precomputedEstimate: est,
-    });
     return {
       status: 'scoring',
       ...(game.endRequestedBy ? { endRequestedBy: null } : {}),
-      scoring: {
-        deadStones: score.deadStones,
-        blackAgreed: false,
-        whiteAgreed: false,
-        useEstimate: true,
-        disputeRequested: false,
-        blackTotal: score.blackTotal,
-        whiteTotal: score.whiteTotal,
-        resultPreview: score.resultText,
-      },
+      scoring: openScoring(game),
       ...(game.clock ? { clock: { ...game.clock, lastMoveAtMs: null } } : {}),
     };
   });
@@ -1083,14 +1012,12 @@ export function teacherAdjudicateScore(gameId: string, actorUid: string) {
     if (!access.teacher) {
       throw new Error('Only the class teacher or admin can adjudicate.');
     }
-    const scoring = computeScoringStateForGame(
-      game,
-      game.scoring.deadStones,
-      game.scoring.useEstimate,
-      true,
-      true,
-      false
-    );
+    const scoring = {
+      ...game.scoring,
+      blackAgreed: true,
+      whiteAgreed: true,
+      disputeRequested: false,
+    };
     const result = scoring.resultPreview;
     return {
       status: 'finished',
@@ -1289,16 +1216,13 @@ export function setGameReviewRequested(gameId: string, requested: boolean) {
 
 export function markGameReviewed(gameId: string) {
   const actorUid = requireActor();
-  const ref = gameRef(gameId);
-  return runTransaction(requireDb(), async (transaction) => {
-    const snapshot = await transaction.get(ref);
-    if (!snapshot.exists()) throw new Error('Game does not exist.');
-    const game = { ...snapshot.data(), id: snapshot.id } as GameDoc;
+  return gameTransaction(gameId, async (transaction, stored) => {
+    const game = { ...stored, id: gameId } as GameDoc;
     const access = await classAccess(transaction, game.classId, actorUid);
     if (!access.teacher || game.status !== 'finished') {
       throw new Error('Class teacher/admin and finished game required.');
     }
-    transaction.update(ref, {
+    transaction.update(gameRef(gameId), {
       reviewRequested: false,
       reviewedAt: serverTimestamp(),
       version: game.version + 1,
