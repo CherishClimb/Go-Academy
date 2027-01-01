@@ -912,7 +912,7 @@ export function HomePage() {
                 ) : !isStaff ? (
                   <div className="flex flex-wrap items-center gap-2">
                     <Link
-                      to={`/academy/class/${cls.id}?tab=workbook`}
+                      to={`/academy/class/${cls.id}?tab=homework`}
                       className="rounded-xl bg-stone-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-stone-800"
                     >
                       {t.home.quickNotesBtn}
@@ -924,7 +924,7 @@ export function HomePage() {
                       {t.home.quickPlayBtn}
                     </Link>
                     <Link
-                      to={`/academy/class/${cls.id}?tab=fourth`}
+                      to={`/academy/class/${cls.id}?tab=footprint`}
                       className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-950 hover:bg-amber-100"
                     >
                       {t.home.quickGrowthBtn}

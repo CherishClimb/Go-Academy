@@ -134,6 +134,24 @@ service cloud.firestore {
     // classes/{classId}
     // Single source of truth for student enrollment (studentIds[]).
     // ---------------------------------------------------------
+    function validClassHomeworkFields(data) {
+      return (!('weeklyPlayTarget' in data)
+          || data.weeklyPlayTarget == null
+          || (data.weeklyPlayTarget is int
+            && data.weeklyPlayTarget >= 1
+            && data.weeklyPlayTarget <= 14))
+        && (!('captureGoTarget' in data)
+          || data.captureGoTarget == null
+          || (data.captureGoTarget is int
+            && data.captureGoTarget >= 1
+            && data.captureGoTarget <= 20))
+        && (!('igsUrl' in data)
+          || data.igsUrl == null
+          || (data.igsUrl is string
+            && data.igsUrl.size() <= 500
+            && (data.igsUrl == '' || data.igsUrl.matches('^https?://.*'))));
+    }
+
     match /classes/{classId} {
       allow read: if isAdmin()
         || (isTeacher() && resource.data.teacherId == request.auth.uid)
@@ -147,7 +165,8 @@ service cloud.firestore {
       && request.resource.data.name.size() > 0
       && request.resource.data.tier is string
       && request.resource.data.studentIds is list
-      && request.resource.data.archived is bool;
+      && request.resource.data.archived is bool
+      && validClassHomeworkFields(request.resource.data);
 
       // Teachers can manage their own classes (including atomic writeBatch transfers
       // between two classes they own). Cross-teacher transfers require an admin.
@@ -160,7 +179,8 @@ service cloud.firestore {
         )
       )
       && request.resource.data.studentIds is list
-      && request.resource.data.archived is bool;
+      && request.resource.data.archived is bool
+      && validClassHomeworkFields(request.resource.data);
 
       allow delete: if isAdmin();
     }
@@ -305,6 +325,49 @@ service cloud.firestore {
           && request.resource.data.y is int;
         allow delete: if phase3Teacher(classId);
       }
+    }
+
+    // Permanent per-session Class Summaries for Student Learning Footprint
+    function validLessonSummaryPayload(data, classId, summaryId) {
+      return data.keys().hasOnly([
+          'id', 'classId', 'sessionKey', 'sessionDate', 'title', 'teacherNotes',
+          'sourceLectureId', 'moduleName', 'igsHomeworkUrl', 'igsHomeworkNote',
+          'puzzleSnapshots', 'reviewedGames', 'publishedBy', 'publishedAt', 'updatedAt'
+        ])
+        && data.id == summaryId
+        && data.classId == classId
+        && data.sessionKey is string
+        && data.sessionKey.size() > 0
+        && data.sessionKey.size() <= 120
+        && data.sessionDate is string
+        && data.sessionDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.title is string
+        && data.title.size() > 0
+        && data.title.size() <= 200
+        && data.teacherNotes is string
+        && data.teacherNotes.size() <= 10000
+        && (!('sourceLectureId' in data) || data.sourceLectureId == null || (data.sourceLectureId is string && data.sourceLectureId.size() <= 160))
+        && (!('moduleName' in data) || data.moduleName == null || (data.moduleName is string && data.moduleName.size() <= 120))
+        && (!('igsHomeworkUrl' in data) || data.igsHomeworkUrl == null || (data.igsHomeworkUrl is string && data.igsHomeworkUrl.size() <= 500 && (data.igsHomeworkUrl == '' || data.igsHomeworkUrl.matches('^https?://.*'))))
+        && (!('igsHomeworkNote' in data) || data.igsHomeworkNote == null || (data.igsHomeworkNote is string && data.igsHomeworkNote.size() <= 500))
+        && data.puzzleSnapshots is list
+        && data.puzzleSnapshots.size() <= 50
+        && data.reviewedGames is list
+        && data.reviewedGames.size() <= 20
+        && data.publishedBy == request.auth.uid
+        && data.publishedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    match /classes/{classId}/lessonSummaries/{summaryId} {
+      allow read: if phase3Member(classId);
+      allow create: if phase3Teacher(classId)
+        && validLessonSummaryPayload(request.resource.data, classId, summaryId)
+        && request.resource.data.publishedAt == request.time;
+      allow update: if phase3Teacher(classId)
+        && validLessonSummaryPayload(request.resource.data, classId, summaryId)
+        && request.resource.data.publishedAt == resource.data.publishedAt;
+      allow delete: if phase3Teacher(classId);
     }
 
     function validHandicap(size, handicap) {

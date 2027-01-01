@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../config/firebase';
@@ -9,12 +9,17 @@ import {
   type OriginalGameCategory,
 } from '../services/originalGameService';
 import { ClassGamesPanel } from '../components/ClassGamesPanel';
-import { CleanClassWorkbook } from '../components/CleanClassWorkbook';
+import { ClassHomeworkPanel } from '../components/ClassHomeworkPanel';
 import { LiveClassroomStage } from '../components/LiveClassroomStage';
-import { StudentClassCurriculum } from '../components/StudentClassCurriculum';
-import { StudentGrowthCard } from '../components/StudentGrowthCard';
+import { StudentFootprintPanel } from '../components/StudentFootprintPanel';
 import { useAuth } from '../context/AuthContext';
 import { fmt, useI18n } from '../context/LanguageContext';
+import {
+  resolveClassTab,
+  STUDENT_CLASS_TABS,
+  TEACHER_CLASS_TABS,
+  type ClassTab,
+} from '../lib/studentClassState';
 import {
   fetchActiveStudents,
   fetchUsersByIds,
@@ -33,12 +38,16 @@ import {
 import { revokeStudentTrial } from '../services/classroomService';
 import { subscribeToClassGames } from '../services/gameService';
 import { listLectures, type LectureDoc } from '../services/lectureService';
+import { subscribeToLessonSummaries } from '../services/lessonSummaryService';
 import { closeLivePoll } from '../services/livePollService';
 import { stopClassWarmup } from '../services/warmupService';
-import type { ClassDoc, CurriculumTier, UserProfile } from '../types/models';
+import type {
+  ClassDoc,
+  CurriculumTier,
+  LessonSummaryDoc,
+  UserProfile,
+} from '../types/models';
 import type { GameDoc } from '../types/phase3';
-
-type ClassTab = 'live' | 'workbook' | 'games' | 'fourth';
 
 const TIER_OPTIONS: CurriculumTier[] = [
   'beginner',
@@ -59,24 +68,8 @@ export function ClassPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [subRetry, setSubRetry] = useState(0);
 
-  const initialTabParam = searchParams.get('tab');
-  const [activeTab, setActiveTab] = useState<ClassTab>(() => {
-    if (
-      initialTabParam === 'live' ||
-      initialTabParam === 'workbook' ||
-      initialTabParam === 'games' ||
-      initialTabParam === 'fourth'
-    ) {
-      return initialTabParam;
-    }
-    return 'live';
-  });
-  const [didAutoSelectTab, setDidAutoSelectTab] = useState(
-    Boolean(initialTabParam)
-  );
-  const [workbookFocusLectureId, setWorkbookFocusLectureId] = useState<
-    string | null
-  >(null);
+  const [activeTab, setActiveTab] = useState<ClassTab>('homework');
+  const didAutoSelectTabRef = useRef(false);
   const [incomingSgf, setIncomingSgf] = useState<{
     id: string;
     title: string;
@@ -91,6 +84,7 @@ export function ClassPage() {
   const [students, setStudents] = useState<UserProfile[]>([]);
   const [manageableClasses, setManageableClasses] = useState<ClassDoc[]>([]);
   const [lectures, setLectures] = useState<LectureDoc[]>([]);
+  const [lessonSummaries, setLessonSummaries] = useState<LessonSummaryDoc[]>([]);
   const [lecturesReloadKey, setLecturesReloadKey] = useState(0);
   const [classGames, setClassGames] = useState<GameDoc[]>([]);
 
@@ -99,11 +93,14 @@ export function ClassPage() {
     Record<string, string>
   >({});
 
-  // Class settings fields (inside Tab 4 for teachers)
+  // Class settings fields (inside Teacher Admin tab)
   const [name, setName] = useState('');
   const [tier, setTier] = useState<CurriculumTier>('beginner');
   const [zoomLink, setZoomLink] = useState('');
   const [igsHomeworkNote, setIgsHomeworkNote] = useState('');
+  const [igsUrl, setIgsUrl] = useState('');
+  const [weeklyPlayTarget, setWeeklyPlayTarget] = useState(1);
+  const [captureGoTarget, setCaptureGoTarget] = useState<string>('');
   const [joinCode, setJoinCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -114,6 +111,13 @@ export function ClassPage() {
     classDoc !== null &&
     (profile.role === 'admin' ||
       (profile.role === 'teacher' && classDoc.teacherId === profile.uid));
+
+  useEffect(() => {
+    didAutoSelectTabRef.current = false;
+    setSubRetry(0);
+    setLessonSummaries([]);
+    setClassGames([]);
+  }, [classId, profile?.uid]);
 
   useEffect(() => {
     if (!classId || !profile?.uid) return;
@@ -129,7 +133,25 @@ export function ClassPage() {
           setTier(docData.tier);
           setZoomLink(docData.zoomLink);
           setIgsHomeworkNote(docData.igsHomeworkNote);
+          setIgsUrl(docData.igsUrl ?? '');
+          setWeeklyPlayTarget(docData.weeklyPlayTarget ?? 1);
+          setCaptureGoTarget(
+            docData.captureGoTarget ? String(docData.captureGoTarget) : ''
+          );
           setJoinCode(docData.joinCode ?? '');
+          if (!didAutoSelectTabRef.current) {
+            didAutoSelectTabRef.current = true;
+            const isStaffForDoc =
+              profile.role === 'admin' ||
+              (profile.role === 'teacher' && docData.teacherId === profile.uid);
+            setActiveTab(
+              resolveClassTab({
+                rawTab: searchParams.get('tab'),
+                isTeacher: isStaffForDoc,
+                isLive: docData.isLive,
+              })
+            );
+          }
         }
         setLoading(false);
       },
@@ -146,7 +168,7 @@ export function ClassPage() {
       unsub();
       if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [classId, profile?.uid, subRetry]);
+  }, [classId, profile?.uid, profile?.role, subRetry]);
 
   const enrolledIdsKey = useMemo(
     () => (classDoc ? [...classDoc.studentIds].sort().join(',') : ''),
@@ -163,7 +185,7 @@ export function ClassPage() {
     const enrolledIds = enrolledIdsKey ? enrolledIdsKey.split(',') : [];
     const loadRoster = async () => {
       try {
-        if (activeTab === 'fourth') {
+        if (activeTab === 'admin') {
           const [enrolled, activeAll] = await Promise.all([
             fetchUsersByIds(enrolledIds),
             fetchActiveStudents(),
@@ -194,16 +216,28 @@ export function ClassPage() {
     };
   }, [profile, enrolledIdsKey, activeTab]);
 
-  // Only subscribe to class games when viewing Games tab or Student Growth tab (saves Firestore reads!)
+  // Subscribe to class games when viewing Games or Footprint tabs (saves Firestore reads!)
   useEffect(() => {
     if (!classId) return;
-    if (activeTab !== 'games' && (canManage || activeTab !== 'fourth')) return;
+    if (activeTab !== 'games' && activeTab !== 'footprint') return;
     return subscribeToClassGames(
       classId,
       (list) => setClassGames(list),
       () => {}
     );
-  }, [classId, activeTab, canManage]);
+  }, [classId, activeTab]);
+
+  // Subscribe to permanent per-session Class Summaries when viewing Footprint
+  const hasClassDoc = classDoc !== null;
+  useEffect(() => {
+    if (!classId || !hasClassDoc) return;
+    if (activeTab !== 'footprint' && !canManage) return;
+    return subscribeToLessonSummaries(
+      classId,
+      (list) => setLessonSummaries(list),
+      () => {}
+    );
+  }, [classId, hasClassDoc, activeTab, canManage]);
 
   const assignedLecturesKey = classDoc?.assignedLectureIds.join(',') ?? '';
 
@@ -221,28 +255,20 @@ export function ClassPage() {
     };
   }, [profile, assignedLecturesKey, lecturesReloadKey]);
 
-  // Smart default tab for students: if class is offline and no ?tab= was specified, open Lesson Recaps & Homework directly!
-  useEffect(() => {
-    if (!classDoc || canManage || didAutoSelectTab) return;
-    setDidAutoSelectTab(true);
-    if (!classDoc.isLive) {
-      setActiveTab('workbook');
-    }
-  }, [classDoc, canManage, didAutoSelectTab]);
-
-  // Keep ?tab=... deep links in sync when navigating from HomePage or GameRoomPage
+  // Keep ?tab=... deep links in sync (including legacy ?tab=workbook & role-aware ?tab=fourth).
+  // Never auto-switch activeTab when classDoc.isLive toggles later — only show the live banner!
   const tabQueryParam = searchParams.get('tab');
   useEffect(() => {
-    if (
-      tabQueryParam === 'live' ||
-      tabQueryParam === 'workbook' ||
-      tabQueryParam === 'games' ||
-      tabQueryParam === 'fourth'
-    ) {
-      setActiveTab(tabQueryParam);
-      setDidAutoSelectTab(true);
-    }
-  }, [tabQueryParam]);
+    if (!tabQueryParam || !classDoc) return;
+    setActiveTab(
+      resolveClassTab({
+        rawTab: tabQueryParam,
+        isTeacher: canManage,
+        isLive: classDoc.isLive,
+      })
+    );
+    didAutoSelectTabRef.current = true;
+  }, [tabQueryParam, canManage, classDoc?.id]);
 
   // Deep-link from Student SGF Library (`?reviewGameId=<gameId>`) -> auto-open on Live Big Board
   const reviewGameIdParam = searchParams.get('reviewGameId');
@@ -501,11 +527,17 @@ export function ClassPage() {
     setBusy(true);
     setFeedback(null);
     try {
+      const cap = captureGoTarget.trim()
+        ? Math.max(1, Math.min(20, Number(captureGoTarget)))
+        : null;
       await updateClass(classDoc.id, {
         name,
         tier,
         zoomLink,
         igsHomeworkNote,
+        igsUrl,
+        weeklyPlayTarget: Math.max(1, Math.min(14, Math.floor(weeklyPlayTarget || 1))),
+        captureGoTarget: Number.isFinite(cap ?? NaN) ? cap : null,
         joinCode,
       });
       notify(t.classPage.savedFeedback);
@@ -604,16 +636,15 @@ export function ClassPage() {
     }
   }
 
-  const tabs: Array<{ id: ClassTab; icon: string; label: string }> = [
-    { id: 'live', icon: '📺', label: t.classPage.tabs.live },
-    { id: 'workbook', icon: '📘', label: t.classPage.tabs.workbook },
-    { id: 'games', icon: '⚔️', label: t.classPage.tabs.games },
-    {
-      id: 'fourth',
-      icon: canManage ? '⚙️' : '🌟',
-      label: canManage ? t.classPage.tabs.admin : t.classPage.tabs.growth,
-    },
-  ];
+  const tabMeta: Record<ClassTab, { icon: string; label: string }> = {
+    homework: { icon: '📝', label: t.classPage.tabs.workbook },
+    games: { icon: '⚔️', label: t.classPage.tabs.games },
+    footprint: { icon: '👣', label: t.classPage.tabs.growth },
+    live: { icon: '📺', label: t.classPage.tabs.live },
+    admin: { icon: '⚙️', label: t.classPage.tabs.admin },
+  };
+  const orderedTabIds = canManage ? TEACHER_CLASS_TABS : STUDENT_CLASS_TABS;
+  const tabs = orderedTabIds.map((id) => ({ id, ...tabMeta[id] }));
 
   const compactLiveMode = classDoc.isLive && activeTab === 'live';
 
@@ -623,17 +654,20 @@ export function ClassPage() {
         compactLiveMode ? 'space-y-2.5 py-2.5' : 'space-y-5 py-6'
       }`}
     >
-      {/* Prominent Live-Class Jump Banner when class is live and student/teacher is on another tab (Claude P1-7) */}
+      {/* Prominent Live-Class Jump Banner (NEVER auto-switches tab — user clicks to enter!) */}
       {classDoc.isLive && activeTab !== 'live' && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border-2 border-emerald-400 bg-gradient-to-r from-emerald-600 to-teal-600 px-4 py-2.5 text-white shadow-sm">
+        <div
+          data-testid="live-class-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border-2 border-emerald-400 bg-gradient-to-r from-emerald-600 to-teal-600 px-4 py-2.5 text-white shadow-sm"
+        >
           <div className="flex items-center gap-2 text-xs font-extrabold sm:text-sm">
-            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" />
+            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-400 ring-2 ring-white/70" />
             <span>
               {locale === 'zh'
-                ? '在线课堂正在进行中！点击回到大棋盘同步参与'
+                ? '🔴 老师已开课 · 进入课堂'
                 : locale === 'de'
-                  ? 'Der Live-Unterricht läuft gerade! Komm ans Brett!'
-                  : 'Live class is running right now! Jump back to the board!'}
+                  ? '🔴 Live-Unterricht gestartet'
+                  : '🔴 Class is live now'}
             </span>
           </div>
           <button
@@ -645,7 +679,7 @@ export function ClassPage() {
             {locale === 'zh'
               ? '进入课堂 →'
               : locale === 'de'
-                ? 'Zum Unterricht →'
+                ? 'Beitreten →'
                 : 'Join Live →'}
           </button>
         </div>
@@ -742,10 +776,12 @@ export function ClassPage() {
           </div>
         </div>
 
-        {/* Clean 4-Tab Navigation */}
+        {/* Clean Tab Navigation (4 tabs for students, 5 for teachers) */}
         <nav
           aria-label="Class sections"
-          className="grid grid-cols-4 border-t border-stone-200 bg-stone-50/70"
+          className={`grid border-t border-stone-200 bg-stone-50/70 ${
+            canManage ? 'grid-cols-5' : 'grid-cols-4'
+          }`}
         >
           {tabs.map((item) => {
             const active = activeTab === item.id;
@@ -753,8 +789,10 @@ export function ClassPage() {
               <button
                 key={item.id}
                 type="button"
+                data-testid={`class-tab-${item.id}`}
+                aria-selected={active}
                 onClick={() => setActiveTab(item.id)}
-                className={`flex cursor-pointer items-center justify-center gap-1.5 border-b-2 px-3 font-bold transition ${
+                className={`flex cursor-pointer items-center justify-center gap-1.5 border-b-2 px-2 font-bold transition ${
                   compactLiveMode ? 'py-2 text-xs' : 'py-3 text-xs sm:text-sm'
                 } ${
                   active
@@ -764,6 +802,9 @@ export function ClassPage() {
               >
                 <span>{item.icon}</span>
                 <span className="truncate">{item.label}</span>
+                {item.id === 'live' && classDoc.isLive && !active && (
+                  <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
+                )}
               </button>
             );
           })}
@@ -904,53 +945,28 @@ export function ClassPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('workbook')}
+                    onClick={() => setActiveTab('homework')}
                     className="cursor-pointer rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
                   >
-                    📘 {t.classPage.tabs.workbook}
+                    📝 {t.classPage.tabs.workbook}
                   </button>
                 </div>
               </div>
-            ) : (
-              <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('workbook')}
-                  className="cursor-pointer rounded-xl bg-stone-900 px-4 py-2.5 text-xs font-bold text-white hover:bg-stone-800"
-                >
-                  📘 {t.classPage.session.goWorkbookBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('games')}
-                  className="cursor-pointer rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-bold text-stone-800 hover:bg-stone-50"
-                >
-                  ⚔️ {t.classPage.session.goGamesBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('fourth')}
-                  className="cursor-pointer rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-bold text-stone-800 hover:bg-stone-50"
-                >
-                  🌟 {t.classPage.session.goGrowthBtn}
-                </button>
-              </div>
-            )}
+            ) : null}
           </section>
         ))}
 
-      {/* TAB 2: PRACTICE WORKBOOK (SRS + Clean Solutions + IGS) */}
-      {activeTab === 'workbook' && (
-        <CleanClassWorkbook
+      {/* TAB: PURE HOMEWORK (ONLY ① After-School Play + ② IGS) */}
+      {activeTab === 'homework' && (
+        <ClassHomeworkPanel
           classDoc={classDoc}
           profile={profile}
           isTeacherView={canManage}
-          allLectures={lectures}
-          initialLectureId={workbookFocusLectureId}
+          onGoToGames={() => setActiveTab('games')}
         />
       )}
 
-      {/* TAB 3: CLASS MATCH SCHEDULE & PLAY ROOM */}
+      {/* TAB: CLASS MATCH SCHEDULE & PLAY ROOM */}
       {activeTab === 'games' && (
         <ClassGamesPanel
           classDoc={classDoc}
@@ -990,28 +1006,22 @@ export function ClassPage() {
         />
       )}
 
-      {/* TAB 4: STUDENT GROWTH + RELEASED CLASS CURRICULUM | TEACHER ADMIN & ROSTER */}
-      {activeTab === 'fourth' && !canManage && (
-        <div className="space-y-5">
-          <StudentGrowthCard
-            uid={profile.uid}
-            gamesPlayed={studentGameStats.played}
-            gamesWon={studentGameStats.won}
-            lessonsCount={classDoc.assignedLectureIds.length}
-          />
-          <StudentClassCurriculum
-            classDoc={classDoc}
-            uid={profile.uid}
-            lectures={lectures}
-            onReviewLesson={(lectureId) => {
-              setWorkbookFocusLectureId(lectureId);
-              setActiveTab('workbook');
-            }}
-          />
-        </div>
+      {/* TAB: PERMANENT LEARNING FOOTPRINT & GROWTH */}
+      {activeTab === 'footprint' && (
+        <StudentFootprintPanel
+          classDoc={classDoc}
+          profile={profile}
+          isTeacherView={canManage}
+          summaries={lessonSummaries}
+          allLectures={lectures}
+          classGames={classGames}
+          gamesPlayed={studentGameStats.played}
+          gamesWon={studentGameStats.won}
+        />
       )}
 
-      {activeTab === 'fourth' && canManage && (
+      {/* TAB: TEACHER ADMIN & ROSTER */}
+      {activeTab === 'admin' && canManage && (
         <div className="space-y-5">
           {/* Quick Extra Teacher Links (Grand Challenge & Dedicated SGF Review) */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white px-5 py-4 shadow-xs">
@@ -1214,6 +1224,65 @@ export function ClassPage() {
                   value={joinCode}
                   onChange={(e) => setJoinCode(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm uppercase"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-stone-700">
+                  {locale === 'zh'
+                    ? '每周对弈目标（盘）'
+                    : locale === 'de'
+                      ? 'Wochenziel (Partien)'
+                      : 'Weekly Play Target'}
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={14}
+                  value={weeklyPlayTarget}
+                  onChange={(e) => setWeeklyPlayTarget(Number(e.target.value))}
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-stone-700">
+                  {locale === 'zh'
+                    ? '9×9 吃子棋默认目标（选填）'
+                    : locale === 'de'
+                      ? '9×9 Fang-Go Ziel (optional)'
+                      : '9×9 Capture Go Default'}
+                </label>
+                <select
+                  value={captureGoTarget}
+                  onChange={(e) => setCaptureGoTarget(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                >
+                  <option value="">
+                    {locale === 'zh' ? '关闭（常规围棋）' : 'Off'}
+                  </option>
+                  {[1, 3, 5, 10].map((n) => (
+                    <option key={n} value={String(n)}>
+                      {locale === 'zh' ? `先吃 ${n} 子` : `${n} stones`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-stone-700">
+                  {locale === 'zh'
+                    ? 'IGS 作业链接（选填）'
+                    : locale === 'de'
+                      ? 'IGS-Link (optional)'
+                      : 'IGS URL (optional)'}
+                </label>
+                <input
+                  type="url"
+                  value={igsUrl}
+                  onChange={(e) => setIgsUrl(e.target.value)}
+                  placeholder="https://internetgoschool.com/..."
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
                 />
               </div>
 

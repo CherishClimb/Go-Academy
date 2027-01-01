@@ -77,10 +77,12 @@ export function ClassGamesPanel({
 
   // Shared game settings (Beginner classes default to 9×9, Intermediate 13×13, Advanced+ 19×19)
   const [boardSize, setBoardSize] = useState<BoardSize>(() =>
-    defaultBoardSizeForTier(classDoc.tier)
+    classDoc.captureGoTarget ? 9 : defaultBoardSizeForTier(classDoc.tier)
   );
   const [ruleset, setRuleset] = useState<GoRuleset>('chinese');
-  const [captureTarget, setCaptureTarget] = useState<number | null>(null);
+  const [captureTarget, setCaptureTarget] = useState<number | null>(
+    () => classDoc.captureGoTarget ?? null
+  );
   const [handicap, setHandicap] = useState<number>(0);
   const [clockPreset, setClockPreset] = useState<ClockPreset>('standard');
 
@@ -97,6 +99,15 @@ export function ClassGamesPanel({
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (classDoc.captureGoTarget) {
+      setBoardSize(9);
+      setCaptureTarget(classDoc.captureGoTarget);
+    } else {
+      setCaptureTarget(null);
+    }
+  }, [classDoc.captureGoTarget]);
 
   useEffect(() => {
     return subscribeToHomeHubConfig((cfg) => {

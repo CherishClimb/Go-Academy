@@ -16,6 +16,7 @@ import {
 import { db } from '../config/firebase';
 import { SCALE_CONFIG } from '../config/scaleConfig';
 import { normalizeTaughtLevel } from '../lib/puzzleTags';
+import { sanitizeHttpUrl } from '../lib/studentClassState';
 import type {
   ClassDoc,
   ClassPreparedGameRef,
@@ -72,8 +73,27 @@ function parsePreparedGames(raw: unknown): ClassPreparedGameRef[] {
   return out;
 }
 
+function parseOptionalIntRange(
+  raw: unknown,
+  min: number,
+  max: number
+): number | undefined {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) return undefined;
+  if (raw < min || raw > max) return undefined;
+  return raw;
+}
+
 function mapClassDoc(id: string, data: Record<string, unknown>): ClassDoc {
   const tier: CurriculumTier = normalizeTaughtLevel(data.tier) ?? 'beginner';
+  const weeklyPlayTarget = parseOptionalIntRange(data.weeklyPlayTarget, 1, 14);
+  const captureGoTarget =
+    data.captureGoTarget === null
+      ? null
+      : parseOptionalIntRange(data.captureGoTarget, 1, 20);
+  const igsUrl =
+    typeof data.igsUrl === 'string' && sanitizeHttpUrl(data.igsUrl)
+      ? sanitizeHttpUrl(data.igsUrl)
+      : undefined;
 
   return {
     id,
@@ -90,6 +110,9 @@ function mapClassDoc(id: string, data: Record<string, unknown>): ClassDoc {
     zoomLink: typeof data.zoomLink === 'string' ? data.zoomLink : '',
     igsHomeworkNote:
       typeof data.igsHomeworkNote === 'string' ? data.igsHomeworkNote : '',
+    ...(igsUrl !== undefined ? { igsUrl } : {}),
+    ...(weeklyPlayTarget !== undefined ? { weeklyPlayTarget } : {}),
+    ...(captureGoTarget !== undefined ? { captureGoTarget } : {}),
     joinCode: typeof data.joinCode === 'string' && data.joinCode.trim()
       ? data.joinCode.trim()
       : undefined,
@@ -170,6 +193,22 @@ export async function createClass(input: CreateClassInput): Promise<string> {
     preparedGames: [],
     zoomLink: input.zoomLink?.trim() ?? '',
     igsHomeworkNote: input.igsHomeworkNote?.trim() ?? '',
+    ...(sanitizeHttpUrl(input.igsUrl)
+      ? { igsUrl: sanitizeHttpUrl(input.igsUrl) }
+      : {}),
+    ...(typeof input.weeklyPlayTarget === 'number' &&
+    Number.isInteger(input.weeklyPlayTarget) &&
+    input.weeklyPlayTarget >= 1 &&
+    input.weeklyPlayTarget <= 14
+      ? { weeklyPlayTarget: input.weeklyPlayTarget }
+      : {}),
+    ...(input.captureGoTarget === null ||
+    (typeof input.captureGoTarget === 'number' &&
+      Number.isInteger(input.captureGoTarget) &&
+      input.captureGoTarget >= 1 &&
+      input.captureGoTarget <= 20)
+      ? { captureGoTarget: input.captureGoTarget }
+      : {}),
     isLive: false,
     archived: false,
     createdAt: serverTimestamp(),
@@ -200,6 +239,19 @@ export async function updateClass(
   if (input.zoomLink !== undefined) payload.zoomLink = input.zoomLink.trim();
   if (input.igsHomeworkNote !== undefined) {
     payload.igsHomeworkNote = input.igsHomeworkNote.trim();
+  }
+  if (input.igsUrl !== undefined) {
+    payload.igsUrl = sanitizeHttpUrl(input.igsUrl);
+  }
+  if (input.weeklyPlayTarget !== undefined && Number.isFinite(input.weeklyPlayTarget)) {
+    const cleanTarget = Math.max(1, Math.min(14, Math.floor(input.weeklyPlayTarget)));
+    payload.weeklyPlayTarget = cleanTarget;
+  }
+  if (input.captureGoTarget !== undefined) {
+    payload.captureGoTarget =
+      input.captureGoTarget === null || !Number.isFinite(input.captureGoTarget)
+        ? null
+        : Math.max(1, Math.min(20, Math.floor(input.captureGoTarget)));
   }
   if (input.joinCode !== undefined) {
     payload.joinCode = input.joinCode.trim().toUpperCase();

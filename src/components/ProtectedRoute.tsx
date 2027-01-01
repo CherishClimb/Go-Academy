@@ -96,5 +96,9 @@ export function ProtectedRoute({ allowedRoles, children }: ProtectedRouteProps) 
     );
   }
 
-  return children ? <>{children}</> : <Outlet />;
+  return (
+    <div key={profile.uid}>
+      {children ? children : <Outlet />}
+    </div>
+  );
 }

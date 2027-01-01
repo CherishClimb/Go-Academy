@@ -65,3 +65,13 @@
   5. The tree decides over older answer lists, as it does for the teacher.
 - **Comparison with the book:** only 2 of the 1475 answers in the Guanzipu files are stated; the others are simply the first line. The comparison stays (ADR-006, point 5), but such an answer is marked `assumed` and the screen says so.
 - **Reason:** Unconfirmed moves were shown as solved, exported as the answer, or graded as right or wrong for students.
+
+---
+
+### ADR-013 · Pure Homework vs Permanent Idempotent Learning Footprint & Non-Auto-Switching Live Banner
+- **Decision:** Student class navigation is strictly 4 single-purpose tabs (`📝 作业 | ⚔️ 对弈 | 👣 学习足迹 | 📺 实时课堂`, with legacy `?tab=workbook` → `homework` and role-aware `?tab=fourth` → `footprint`/`admin`; teachers have a 5th `⚙️ 学员与设置` tab). Offline students default to `📝 作业` (ONLY weekly play progress + IGS homework). When `isLive` flips `false → true`, show a real-time jump banner without ever auto-switching the active tab. Permanent per-session summaries archive idempotently to `classes/{classId}/lessonSummaries/{summaryId}` (`publishedAt` immutable on update in `firestore.rules`) with self-contained puzzle snapshots (`movesJson` for > 6 plies to stay within Firestore's 20-level cap, preserving `resolveOutcomes` & `otherMoves`) and reviewed game SGFs so editing or deleting source templates never breaks history.
+- **Reason:** Overloading homework with lesson notes caused confusion and fragile template coupling; forced tab jumps disrupted active student tasks.
+
+### ADR-014 · SGF Auto-Solve Human Verification (`humanVerified`) & Batch AI Skip Protection
+- **Decision:** In the SGF Auto-Solve Studio (`SgfAutoSolveView` / `src/lib/autoSolveReview.ts`), problems with at least one confirmed non-pass right move (ADR-012) may be marked `humanVerified: true`. Batch KataGo runs automatically skip all `humanVerified` items (single-item re-run requires confirmation and clears the badge on success), and losing the last confirmed right move clears `humanVerified` automatically. `humanVerified` round-trips across checkpoints, `_progress.json`, `_tsumego.json` (`academy.humanVerified`), and Pool imports.
+- **Reason:** Prevents wasting GPU/CPU compute or overwriting teacher-reviewed answers during subsequent batch passes.

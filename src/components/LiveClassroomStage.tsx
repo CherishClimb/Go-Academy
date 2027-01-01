@@ -110,6 +110,7 @@ import {
   updateLecture,
   type LectureDoc,
 } from '../services/lectureService';
+import { publishLessonSummary } from '../services/lessonSummaryService';
 import {
   aggregatePicksByPoint,
   closeLivePoll,
@@ -442,14 +443,23 @@ export function LiveClassroomStage({
   const [playBlackUid, setPlayBlackUid] = useState('');
   const [playWhiteUid, setPlayWhiteUid] = useState('');
   const [playBoardSize, setPlayBoardSize] = useState<BoardSize>(() =>
-    defaultBoardSizeForTier(classDoc.tier)
+    classDoc.captureGoTarget ? 9 : defaultBoardSizeForTier(classDoc.tier)
   );
   const [playRuleset, setPlayRuleset] = useState<GoRuleset>('chinese');
-  const [playCaptureTarget, setPlayCaptureTarget] = useState<number | null>(null);
+  const [playCaptureTarget, setPlayCaptureTarget] = useState<number | null>(
+    () => classDoc.captureGoTarget ?? null
+  );
   const [playHandicap, setPlayHandicap] = useState<number>(0);
   const [playClock, setPlayClock] = useState<'none' | 'fast' | 'standard'>(
     'fast'
   );
+
+  useEffect(() => {
+    if (classDoc.captureGoTarget) {
+      setPlayBoardSize(9);
+      setPlayCaptureTarget(classDoc.captureGoTarget);
+    }
+  }, [classDoc.captureGoTarget]);
 
   // Student local controls (override is null by default so color strictly derives from accepted trialMoves)
   const [studentColorOverride, setStudentColorOverride] =
@@ -1401,19 +1411,69 @@ export function LiveClassroomStage({
     }
   };
 
-  // Add current lecture to Class Workbook (1-click)
+  // Idempotently archive current lesson / reviewed SGF into permanent Learning Footprint (`lessonSummaries`)
   const isLectureAssigned = Boolean(
     selectedLectureId && classDoc.assignedLectureIds.includes(selectedLectureId)
   );
   const handleAssignLectureToWorkbook = async () => {
-    if (!selectedLectureId || isLectureAssigned) return;
     setBusy(true);
     setError(null);
     try {
-      if (selectedLecture && !selectedLecture.published) {
-        await updateLecture(selectedLectureId, { published: true });
+      const today = new Date().toISOString().slice(0, 10);
+      if (selectedLectureId && selectedLecture) {
+        if (!selectedLecture.published) {
+          await updateLecture(selectedLectureId, { published: true });
+        }
+        if (!isLectureAssigned) {
+          await assignLectureToClass(classDoc.id, selectedLectureId);
+        }
       }
-      await assignLectureToClass(classDoc.id, selectedLectureId);
+      const summaryTitle =
+        selectedLecture?.title ||
+        loadedSgf?.title ||
+        classroom?.title ||
+        (locale === 'zh'
+          ? `课堂总结 ${today}`
+          : locale === 'de'
+            ? `Unterricht ${today}`
+            : `Lesson ${today}`);
+      const reviewedGames = loadedSgf
+        ? [
+            {
+              gameId:
+                loadedSgf.gameId ??
+                `sgf-${loadedSgf.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'board'}`,
+              title: loadedSgf.title,
+              boardSize: loadedSgf.boardSize,
+              blackName: 'Black',
+              whiteName: 'White',
+              sgf: exportGameToSgf({
+                boardSize: (loadedSgf.boardSize === 9 || loadedSgf.boardSize === 13 || loadedSgf.boardSize === 19
+                  ? loadedSgf.boardSize
+                  : 19) as BoardSize,
+                handicap: loadedSgf.handicap,
+                komi: loadedSgf.handicap >= 2 ? 0.5 : 6.5,
+                moves: loadedSgf.moves,
+                blackName: 'Black',
+                whiteName: 'White',
+                result: null,
+              }),
+            },
+          ]
+        : [];
+      await publishLessonSummary({
+        classId: classDoc.id,
+        actorUid: profile.uid,
+        sessionDate: today,
+        title: summaryTitle,
+        teacherNotes: selectedLecture?.teacherNotes ?? classroom?.objective ?? '',
+        sourceLectureId: selectedLecture?.id ?? null,
+        moduleName: selectedLecture?.moduleName,
+        igsHomeworkUrl: selectedLecture?.igsHomeworkUrl,
+        igsHomeworkNote: selectedLecture?.igsHomeworkNote,
+        puzzles: lecturePuzzles,
+        reviewedGames,
+      });
       setNotice(ls.addedToWorkbookNotice);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -2778,14 +2838,15 @@ export function LiveClassroomStage({
             </div>
           )}
 
-          {selectedLectureId && !isLectureAssigned && (
+          {(selectedLectureId || loadedSgf || classroom) && (
             <button
               type="button"
+              data-testid="archive-lesson-summary-btn"
               disabled={busy}
               onClick={() => void handleAssignLectureToWorkbook()}
-              className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100"
+              className="cursor-pointer rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
             >
-              + {ls.addToWorkbookBtn}
+              📌 {ls.addToWorkbookBtn}
             </button>
           )}
         </div>

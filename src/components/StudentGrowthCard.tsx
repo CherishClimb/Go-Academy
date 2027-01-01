@@ -83,11 +83,13 @@ export function computeGrowthLadder(input: {
 
 export function StudentGrowthCard({
   uid,
+  rank,
   gamesPlayed = 0,
   gamesWon = 0,
   lessonsCount,
 }: {
   uid: string;
+  rank?: string;
   gamesPlayed?: number;
   gamesWon?: number;
   lessonsCount?: number;
@@ -125,20 +127,20 @@ export function StudentGrowthCard({
   const vaultMistakesCount = progress.vaultPuzzleIds.length;
 
   return (
-    <section className="rounded-2xl border border-amber-200/80 bg-gradient-to-br from-amber-50/70 via-white to-emerald-50/40 p-6 shadow-xs">
+    <section className="rounded-2xl border border-amber-200/80 bg-gradient-to-br from-amber-50/70 via-white to-emerald-50/40 p-5 shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-base font-extrabold text-stone-900">
-            🏅 {t.growth.cardTitle}
-          </h2>
-          <p className="mt-0.5 text-xs text-stone-500">
-            {t.growth.encouragingFooter}
-          </p>
-        </div>
+        <h2 className="text-base font-extrabold text-stone-900">
+          🏅 {t.growth.cardTitle}
+        </h2>
+        {rank && (
+          <span className="inline-flex items-center gap-1 rounded-full bg-stone-900 px-3 py-1 text-xs font-extrabold text-amber-200">
+            🎯 {t.home.myRankLabel}: {rank}
+          </span>
+        )}
       </div>
 
-      {/* Two Honest, Encouraging Tracks: Effort + Mastered Count (no dropping %, no duplicate pills — Claude Section 3b & 4) */}
-      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+      {/* Two Clean Tracks: Effort + Mastered */}
+      <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
         <div className="rounded-xl border border-amber-200/70 bg-white/90 px-4 py-3">
           <div className="flex items-center justify-between text-xs font-bold text-amber-950">
             <span>
@@ -151,13 +153,12 @@ export function StudentGrowthCard({
             </span>
             <span className="font-mono text-sm">{effortScore}</span>
           </div>
-          <p className="mt-1 text-[11px] text-stone-500">
-            {locale === 'zh'
-              ? '来自课堂星星、对局和课后复盘'
-              : locale === 'de'
-                ? 'Durch Sterne, Partien und Rückblicke'
-                : 'From class stars, games, and recaps'}
-          </p>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-amber-100">
+            <div
+              className="h-full rounded-full bg-amber-500 transition-all"
+              style={{ width: `${Math.min(100, Math.max(6, Math.round((effortScore % 100) || (effortScore > 0 ? 100 : 6))))}%` }}
+            />
+          </div>
         </div>
 
         <div className="rounded-xl border border-emerald-200/70 bg-white/90 px-4 py-3">
@@ -165,35 +166,39 @@ export function StudentGrowthCard({
             <span>
               ✅{' '}
               {locale === 'zh'
-                ? '已掌握题目'
+                ? '已掌握'
                 : locale === 'de'
-                  ? 'Gemeisterte Aufgaben'
-                  : 'Mastered Puzzles'}
+                  ? 'Gemeistert'
+                  : 'Mastered'}
             </span>
             <span className="font-mono text-sm">
               {locale === 'zh'
                 ? `${masteredCount} 题`
                 : locale === 'de'
-                  ? `${masteredCount} gemeistert`
-                  : `${masteredCount} mastered`}
+                  ? `${masteredCount}`
+                  : `${masteredCount}`}
             </span>
           </div>
-          {vaultMistakesCount > 0 ? (
-            <p className="mt-1 text-[11px] text-rose-700">
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-emerald-100">
+            <div
+              className="h-full rounded-full bg-emerald-600 transition-all"
+              style={{
+                width: `${
+                  masteredCount + vaultMistakesCount > 0
+                    ? Math.round((masteredCount / (masteredCount + vaultMistakesCount)) * 100)
+                    : 8
+                }%`,
+              }}
+            />
+          </div>
+          {vaultMistakesCount > 0 && (
+            <p className="mt-1 text-[11px] font-semibold text-rose-700">
               🔁{' '}
               {locale === 'zh'
-                ? `${vaultMistakesCount} 道课堂错题待复习`
+                ? `${vaultMistakesCount} 题待复习`
                 : locale === 'de'
-                  ? `${vaultMistakesCount} Aufgaben zum Wiederholen`
-                  : `${vaultMistakesCount} class mistakes to review`}
-            </p>
-          ) : (
-            <p className="mt-1 text-[11px] text-stone-500">
-              {locale === 'zh'
-                ? '每攻克一道题都会稳步累积'
-                : locale === 'de'
-                  ? 'Jede gelöste Aufgabe bleibt dir erhalten'
-                  : 'Every solved puzzle adds up over time'}
+                  ? `${vaultMistakesCount} offen`
+                  : `${vaultMistakesCount} to review`}
             </p>
           )}
         </div>

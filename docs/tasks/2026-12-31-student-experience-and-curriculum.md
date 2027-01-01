@@ -51,7 +51,10 @@ Transform the student & class experience (`/academy/class/:classId`, `/academy`,
 
 ---
 
-## 5. Recommended Execution Order (Next Fresh Session)
-1. **Step 1 (Design Lock — 10 min):** Run `/grill-me` or `/plan` to finalize exact copy/layout for the 4 tabs + `lessonSummaries` schema + mobile/iPad ergonomics.
-2. **Step 2 (Implementation):** Clean refactor of `ClassPage.tsx`, `HomePage.tsx`, `LiveClassroomStage.tsx`, `GameRoomPage.tsx`, `ClassReviewPage.tsx`, and `en.ts`/`de.ts`/`zh.ts`.
-3. **Step 3 (Real E2E & Cross-Model QA):** Run automated unit/integration tests + real 2-browser Teacher/Student verification + 1 round of independent cross-model read-only audit before production Hosting deploy.
+## 5. Verification Evidence & Status (2027-01-01)
+- **Status:** Implemented & E2E-verified locally (deployment pending explicit user confirmation).
+- **Unit & Adversarial Tests:** `node --experimental-strip-types --test tests/*.test.ts` → **150 / 150 passed** (including `tests/studentExperience.test.ts` & `tests/autoSolveReview.test.ts`).
+- **Production Build:** `npm run build` (`tsc -b && vite build`) → **0 errors**.
+- **Independent Read-Only Audit (Workflow Rule 4):** Audited `firestore.rules`, `lessonSummaryService.ts`, `studentClassState.ts`, `ClassPage.tsx`, `ClassHomeworkPanel.tsx`, `StudentFootprintPanel.tsx`, `FootprintPuzzleReviewer.tsx`, `ProtectedRoute.tsx`, `AuthContext.tsx`, and `autoSolveReview.ts`. 0 P0 issues; all 6 P1 & 6 P2 findings consolidated in one pass with regression tests.
+- **5-Scenario Real-Browser E2E (`Playwright` + local Firebase Auth & Firestore Emulators via `firebase emulators:exec --only auth,firestore --project demo-fwga "node e2e/run-e2e.mjs"`):** **4 / 4 test suites (all 5 acceptance scenarios) passed in 1.2m**, zero `pageerror`s.
+- **Deploy Status:** Not yet deployed (`firestore.rules` + Firebase Hosting awaiting explicit confirmation).

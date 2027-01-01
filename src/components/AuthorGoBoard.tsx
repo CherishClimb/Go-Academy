@@ -494,6 +494,7 @@ export const AuthorGoBoard = memo(function AuthorGoBoard({
           return (
             <g
               key={key}
+              data-point={key}
               onClick={interactive && onPointAction ? handleLeftClick : undefined}
               onContextMenu={(e) => handleContextMenu(e, x, y)}
               onMouseEnter={

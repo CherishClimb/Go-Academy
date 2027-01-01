@@ -51,10 +51,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       clearOriginalGameCache();
       setFirebaseUser(user);
+      setProfile(null);
       setError(null);
 
       if (!user) {
-        setProfile(null);
         setLoading(false);
         return;
       }

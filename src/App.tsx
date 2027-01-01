@@ -116,7 +116,7 @@ function PracticeRedirect() {
   const { classId } = useParams<{ classId: string }>();
   return (
     <Navigate
-      to={classId ? `/academy/class/${classId}?tab=workbook` : '/academy'}
+      to={classId ? `/academy/class/${classId}?tab=homework` : '/academy'}
       replace
     />
   );
