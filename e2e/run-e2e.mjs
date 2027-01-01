@@ -2,7 +2,7 @@
  * Orchestrates Vite dev server (pointed at local Firebase Emulators) + Playwright E2E tests.
  * Designed to run inside `firebase emulators:exec --only auth,firestore --project demo-fwga "node e2e/run-e2e.mjs"`.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const PORT = process.env.E2E_PORT || '4173';
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -65,7 +65,8 @@ try {
   });
 } finally {
   if (isWin && vite.pid) {
-    spawn('taskkill', ['/pid', String(vite.pid), '/f', '/t'], { stdio: 'ignore' });
+    // Wait for it: otherwise this process ends first and the web server stays.
+    spawnSync('taskkill', ['/pid', String(vite.pid), '/f', '/t'], { stdio: 'ignore' });
   } else {
     vite.kill('SIGTERM');
   }
