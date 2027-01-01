@@ -53,7 +53,42 @@ The new defaults beat the old settings on raw network output. The search sample 
 ### Open
 
 - The plan's 100-problem, 1000-visit ablation has not been run; it needs a GPU. Until then the defaults rest on the numbers above.
-- Not tested: live Firestore, the built Docker images, and Cloud Run.
-- `AI_ENGINEERING_WORKFLOW.md` asks for one independent review by another model before production; still to be done.
+- Not tested: the live Firestore project, the built Docker images, and Cloud Run.
+- The independent review by another model is done (Codex, see below); a short re-check of the fixes is still to be done.
 - The pool list loads at most 3,000 documents (unchanged), so a larger pool is cut off without a notice. Whole-book actions are not affected.
 - `guanzipu_kata1000v.json` names the wrong book in `source` and in its ID prefix. The import warns; correct the name and collection ID in the Studio first.
+
+## Independent Review by Codex and Fixes (2027-01-01)
+
+Codex reviewed commit `6f6f248`: 7 P0, 7 P1, 1 P2. All 15 were confirmed in the code and fixed.
+
+| Finding | Fix |
+|---|---|
+| P0 Moves without visits were judged | They are `unknown` |
+| P0 SGF round trip promoted unconfirmed lines and dropped passes | `UNKNOWN` mark, no assumed answer in our own files, a line ends at a pass, rules and komi are exported |
+| P0 `uncovered` never reached students | One grading rule on all student pages |
+| P0 Side to move missing from the position; parallel imports | Included in the identity; every batch is re-checked in a transaction |
+| P0 Preview saves overwrote other teachers' work | ADR-011 |
+| P0 Old answers came back | Cleared means cleared; two contradicting trees are offered to the teacher |
+| P0 An engine that stops reading blocked the service | Sending has a deadline; the process is killed and restarted |
+| P1 Unfinished checks counted; verified moves were cut off | Stage 2 needs half of its visits and must agree; only thin moves are trimmed |
+| P1 "Solved" without a right answer; comparison without a stated answer | ADR-012 |
+| P1 A `warning` line was taken for the result | Skipped, the query stays open |
+| P1 Number of a removed last problem was reused | The highest number is stored (`lastIndex`) |
+| P1 Removing the last problem, or a failed save, lost or revived data | The copy is cleared; a failed save stays queued |
+| P1 Played moves were dropped without asking | Confirmation first |
+| P1 Interrupted leveling gave no usable message | Saved and missing counts, "run it again", list refreshed |
+| P2 Missing German and English-only import errors | Added (`src/lib/importIssue.ts`) |
+
+Found while checking: the class workbook and the home page graded `unknown` moves as correct. Fixed with the same rule.
+
+| Check | Result |
+|---|---|
+| TypeScript tests | 124/124 |
+| Python tests | 65/65 |
+| `npm run build` | 0 errors |
+| Real `poolService` and `firestore.rules` on the local Firestore emulator | 16/16, including 4 parallel saves and 2 parallel imports |
+| Edge: pool, Studio (fake services), warm-up | 42/42, 21/21, 3/3 |
+| Guanzipu SGF, before and after | same result for all 1476 files |
+
+The class workbook was checked through the shared rule's unit tests and the build, not in a browser.

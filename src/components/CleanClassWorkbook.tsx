@@ -22,6 +22,7 @@ import {
 import { buildUnifiedMoveTree, resolveTreePath } from '../lib/variationTree';
 import {
   fromAcademyPuzzle,
+  judgeStudentMove,
   type WarmupMoveNode,
 } from '../lib/warmupAdapter';
 import {
@@ -329,15 +330,18 @@ export function CleanClassWorkbook({
     if (showSolutionTree || playState !== 'playing') return;
     if (boardRender.stones.some((s) => s.x === x && s.y === y)) return;
 
+    const verdict = judgeStudentMove(currentWarmupPuzzle.unlistedPolicy, branchCursor, x, y);
+    if (verdict.kind === 'unconfirmed') {
+      setFeedback(t.classPage.warmup.runner.statusUncovered);
+      return;
+    }
+
     playStoneClick();
     const move: GameMove = { type: 'play', color: boardRender.toPlay, x, y };
     const nextMoves = [...playedMoves, move];
 
-    const matched = branchCursor.find(
-      (n) => !n.pass && n.x === x && n.y === y
-    );
-
-    if (!matched || matched.outcome === 'wrong') {
+    const matched = verdict.node;
+    if (!matched || verdict.kind === 'wrong') {
       taintedPuzzleIdsRef.current.add(currentPoolPuzzle.id);
       setPlayedMoves(nextMoves);
       setHadMistake(true);

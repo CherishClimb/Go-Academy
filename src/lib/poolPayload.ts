@@ -52,7 +52,8 @@ function stripUndefined<T>(value: T): T {
 /**
  * Validates a puzzle and turns it into document fields.
  * - `moves` missing: the caller knows nothing about the tree, the stored one is left alone.
- * - `moves: []`: the tree was cleared on purpose, so nothing of it may survive.
+ * - `moves: []`: the tree was cleared on purpose, so no answer may survive, whatever
+ *   `rightMoves` / `wrongMoves` the caller still holds.
  */
 export function buildPoolFields(puzzle: AuthorDraftPuzzle): { docId: string; fields: PoolFields } {
   const normalized = normalizeDraftPuzzle({
@@ -67,7 +68,7 @@ export function buildPoolFields(puzzle: AuthorDraftPuzzle): { docId: string; fie
       ...rest,
       ...(moves === undefined ? {} : treeFields(moves)),
       ...(moves?.length === 0
-        ? { rightMoves: rest.rightMoves ?? [], wrongMoves: rest.wrongMoves ?? [] }
+        ? { rightMoves: [], wrongMoves: [] }
         : {}),
       commercialUse: true,
     },
@@ -78,6 +79,18 @@ export function buildPoolFields(puzzle: AuthorDraftPuzzle): { docId: string; fie
 export function answerFields(fields: PoolFields): PoolFields {
   const names = ['moves', 'movesJson', 'rightMoves', 'wrongMoves'];
   return Object.fromEntries(Object.entries(fields).filter(([name]) => names.includes(name)));
+}
+
+/**
+ * What an update of `stored` may write. A caller that brings answers but no tree (a position
+ * saved again from a game) must not change the answers beside a tree that stays as it is.
+ */
+export function mergeFields(fields: PoolFields, stored: PoolFields): PoolFields {
+  const hasTree = (Array.isArray(stored.moves) && stored.moves.length > 0) || Boolean(stored.movesJson);
+  if (!hasTree || 'moves' in fields) return fields;
+  return Object.fromEntries(
+    Object.entries(fields).filter(([name]) => name !== 'rightMoves' && name !== 'wrongMoves')
+  );
 }
 
 /** Fields as a newly created document needs them: nothing to remove yet. */
@@ -92,11 +105,22 @@ const firstMoveKeys = (list: unknown, outcome?: string): string =>
     .sort()
     .join(' ');
 
+/** Same content gives the same text, whatever the order of the keys. */
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : v
+  );
+}
+
 /**
  * Reads the stored tree. Documents written before this was fixed can hold both fields; the
  * answers were always written together with the current tree, so they tell which one is current.
+ * When they fit both trees (or neither), nobody can know: `other` then holds the second one,
+ * and a teacher has to choose.
  */
-export function readStoredTree(data: Record<string, unknown>): unknown {
+export function readStoredTrees(data: Record<string, unknown>): { tree: unknown; other?: unknown[] } {
   let fromJson: unknown;
   if (typeof data.movesJson === 'string') {
     try {
@@ -105,28 +129,78 @@ export function readStoredTree(data: Record<string, unknown>): unknown {
       fromJson = undefined;
     }
   }
-  if (!Array.isArray(fromJson)) return data.moves;
-  if (!Array.isArray(data.moves) || data.moves.length === 0) return fromJson;
-  const matches = (tree: unknown) =>
+  if (!Array.isArray(fromJson)) return { tree: data.moves };
+  if (!Array.isArray(data.moves) || data.moves.length === 0) return { tree: fromJson };
+  const fits = (tree: unknown) =>
     firstMoveKeys(tree, 'right') === firstMoveKeys(data.rightMoves) &&
     firstMoveKeys(tree, 'wrong') === firstMoveKeys(data.wrongMoves);
-  return matches(data.moves) && !matches(fromJson) ? data.moves : fromJson;
+  const plainFits = fits(data.moves);
+  if (plainFits !== fits(fromJson)) return { tree: plainFits ? data.moves : fromJson };
+  return canonical(data.moves) === canonical(fromJson)
+    ? { tree: fromJson }
+    : { tree: fromJson, other: data.moves };
+}
+
+type Answers = Pick<AuthorDraftPuzzle, 'moves' | 'rightMoves' | 'wrongMoves'>;
+
+/** Whether two versions of a puzzle hold the same answers. */
+export function sameAnswers(a: Answers, b: Answers): boolean {
+  const key = (p: Answers) => canonical([p.moves ?? [], p.rightMoves ?? [], p.wrongMoves ?? []]);
+  return key(a) === key(b);
+}
+
+/** Raised instead of overwriting what somebody else did in the meantime. Nothing was written. */
+export class PoolConflictError extends Error {
+  readonly reason: 'changed' | 'deleted';
+  constructor(reason: 'changed' | 'deleted') {
+    super(reason === 'changed' ? 'The answers were changed in the meantime.' : 'The problem was deleted.');
+    this.name = 'PoolConflictError';
+    this.reason = reason;
+  }
+}
+
+/**
+ * The update that replaces only the answers of a stored puzzle. `basedOn` is the version the
+ * teacher was looking at, `stored` the one in the database right now (null: deleted).
+ */
+export function answerUpdate(
+  basedOn: AuthorDraftPuzzle,
+  next: AuthorDraftPuzzle,
+  stored: (Answers & StoredPosition) | null
+): PoolFields {
+  if (!stored) throw new PoolConflictError('deleted');
+  if (positionKey(basedOn) !== positionKey(stored) || !sameAnswers(basedOn, stored)) throw new PoolConflictError('changed');
+  return answerFields(buildPoolFields({ ...next, moves: next.moves ?? [] }).fields);
+}
+
+/** The update for the tags a teacher changed: nothing else, and cleared ones are removed. */
+export function tagUpdate(before: AuthorDraftPuzzle, after: AuthorDraftPuzzle): PoolFields {
+  const answers = ['moves', 'movesJson', 'rightMoves', 'wrongMoves', 'id'];
+  const from = buildPoolFields(before).fields;
+  const to = buildPoolFields(after).fields;
+  const changed = Object.keys({ ...from, ...to }).filter(
+    (name) => !answers.includes(name) && canonical(from[name]) !== canonical(to[name])
+  );
+  return Object.fromEntries(changed.map((name) => [name, to[name] ?? REMOVE_FIELD]));
 }
 
 export const byteLength = (value: unknown): number =>
   new TextEncoder().encode(JSON.stringify(value)).length;
 
-/** Identifies the starting position; the order of the stones does not matter. */
-export function positionKey(puzzle: { boardSize?: unknown; stones?: unknown }): string {
+type StoredPosition = { boardSize?: unknown; stones?: unknown; toPlay?: unknown };
+
+/** Identifies the problem's position with the side to move; the order of the stones does not matter. */
+export function positionKey(puzzle: StoredPosition): string {
   const stones = Array.isArray(puzzle.stones)
     ? (puzzle.stones as Array<Record<string, unknown>>)
     : [];
-  return `${puzzle.boardSize}|${stones.map((s) => `${s.color}${s.x},${s.y}`).sort().join(' ')}`;
+  return `${puzzle.boardSize}|${puzzle.toPlay}|${stones.map((s) => `${s.color}${s.x},${s.y}`).sort().join(' ')}`;
 }
 
 export interface PlannedWrite {
   docId: string;
   title: string;
+  position: string;
   fields: PoolFields;
   /** False when a document with this ID is already stored. */
   isNew: boolean;
@@ -142,6 +216,8 @@ export type BatchProblem = {
 
 /** Raised before anything was written, or with the exact range that was not. */
 export class PoolSaveError extends Error {
+  /** What was being saved; decides how to go on. */
+  action: 'import' | 'level' = 'import';
   readonly problems: BatchProblem[];
   readonly savedCount: number;
   readonly unsavedIds: string[];
@@ -161,7 +237,7 @@ export class PoolSaveError extends Error {
  */
 export function planPoolWrites(
   puzzles: readonly AuthorDraftPuzzle[],
-  existing: ReadonlyMap<string, { boardSize?: unknown; stones?: unknown }>
+  existing: ReadonlyMap<string, StoredPosition>
 ): PlannedWrite[] {
   const problems: BatchProblem[] = [];
   const planned = new Map<string, PlannedWrite>();
@@ -183,7 +259,7 @@ export function planPoolWrites(
     else if (stored && positionKey(stored) !== positionKey(puzzle)) {
       problems.push({ docId, title, reason: 'different_position' });
     }
-    planned.set(docId, { docId, title, fields, isNew: !stored, bytes });
+    planned.set(docId, { docId, title, position: positionKey(puzzle), fields, isNew: !stored, bytes });
   }
   if (problems.length > 0) {
     throw new PoolSaveError(`${problems.length} problem(s) cannot be saved; nothing was written.`, {
@@ -193,10 +269,27 @@ export function planPoolWrites(
   return [...planned.values()];
 }
 
+/**
+ * Looks at the stored documents again, inside the transaction that writes them: somebody else
+ * may have created or replaced one of them since the plan was made.
+ */
+export function recheckWrites(
+  writes: readonly PlannedWrite[],
+  existing: ReadonlyMap<string, StoredPosition>
+): PlannedWrite[] {
+  const problems = writes
+    .filter((w) => existing.has(w.docId) && positionKey(existing.get(w.docId)!) !== w.position)
+    .map(({ docId, title }) => ({ docId, title, reason: 'different_position' as const }));
+  if (problems.length > 0) {
+    throw new PoolSaveError(`${problems.length} problem(s) were taken by another position.`, { problems });
+  }
+  return writes.map((w) => ({ ...w, isNew: !existing.has(w.docId) }));
+}
+
 /** Groups writes so that no request exceeds Firestore's limits. */
 export function splitIntoBatches(
   writes: readonly PlannedWrite[],
-  maxDocs = 250,
+  maxDocs = 100,
   maxBytes = 4 * 1024 * 1024
 ): PlannedWrite[][] {
   const batches: PlannedWrite[][] = [];
@@ -216,10 +309,11 @@ export function splitIntoBatches(
 }
 
 /** Commits batch after batch and says exactly what is missing when one of them fails. */
-export async function commitBatches(
-  batches: readonly PlannedWrite[][],
-  commit: (batch: readonly PlannedWrite[]) => Promise<void>,
-  onProgress?: (saved: number, total: number) => void
+export async function commitBatches<T extends { docId: string }>(
+  batches: readonly T[][],
+  commit: (batch: readonly T[]) => Promise<void>,
+  onProgress?: (saved: number, total: number) => void,
+  action: PoolSaveError['action'] = 'import'
 ): Promise<number> {
   const all = batches.flat();
   let saved = 0;
@@ -227,10 +321,13 @@ export async function commitBatches(
     try {
       await commit(batch);
     } catch (err: unknown) {
-      throw new PoolSaveError(err instanceof Error ? err.message : 'Saving failed.', {
+      const failure = new PoolSaveError(err instanceof Error ? err.message : 'Saving failed.', {
+        problems: err instanceof PoolSaveError ? err.problems : [],
         savedCount: saved,
         unsavedIds: all.slice(saved).map((w) => w.docId),
       });
+      failure.action = action;
+      throw failure;
     }
     saved += batch.length;
     onProgress?.(saved, all.length);
@@ -240,10 +337,30 @@ export async function commitBatches(
 
 /** Message for the person who pressed the button. */
 export function describePoolSaveError(err: unknown, locale: 'zh' | 'en' | 'de'): string {
-  if (!(err instanceof PoolSaveError)) return err instanceof Error ? err.message : String(err);
   const pick = (zh: string, en: string, de: string) => ({ zh, en, de })[locale];
+  if (err instanceof PoolConflictError) {
+    return err.reason === 'deleted'
+      ? pick(
+          '没有保存：这道题已被删除。',
+          'Not saved: this problem has been deleted.',
+          'Nicht gespeichert: Diese Aufgabe wurde inzwischen gelöscht.'
+        )
+      : pick(
+          '没有保存：这道题的答案刚被别人改过。',
+          'Not saved: somebody else has just changed the answers of this problem.',
+          'Nicht gespeichert: Die Antworten dieser Aufgabe wurden gerade von jemand anderem geändert.'
+        );
+  }
+  if (!(err instanceof PoolSaveError)) return err instanceof Error ? err.message : String(err);
   if (err.problems.length === 0) {
     const total = err.savedCount + err.unsavedIds.length;
+    if (err.action === 'level') {
+      return pick(
+        `定级中断：共 ${total} 题，已更新 ${err.savedCount} 题，还有 ${err.unsavedIds.length} 题未更新。再点一次同样的定级即可补齐。原因：${err.message}`,
+        `Levelling stopped: ${err.savedCount} of ${total} updated, ${err.unsavedIds.length} still missing. Run the same action again to complete it. Reason: ${err.message}`,
+        `Einstufung abgebrochen: ${err.savedCount} von ${total} aktualisiert, ${err.unsavedIds.length} fehlen noch. Dieselbe Aktion einfach erneut ausführen. Grund: ${err.message}`
+      );
+    }
     const range = `${err.unsavedIds[0]} … ${err.unsavedIds[err.unsavedIds.length - 1]}`;
     return pick(
       `保存中断：共 ${total} 题，已存 ${err.savedCount} 题，未存 ${err.unsavedIds.length} 题（${range}）。再导入一次即可补齐，不会产生重复。原因：${err.message}`,
@@ -273,6 +390,13 @@ export function describePoolSaveError(err: unknown, locale: 'zh' | 'en' | 'de'):
         'Für ein anderes Buch bitte eine andere Sammlungs-ID vergeben; zum Korrigieren der Stellung zuerst die alte Aufgabe löschen.'
       )
     : '';
+  if (err.savedCount > 0) {
+    return pick(
+      `保存中断：已存 ${err.savedCount} 题，还有 ${err.unsavedIds.length} 题未存。其中 ${err.problems.length} 题不能保存：${list}${more}。${hint}`,
+      `Saving stopped: ${err.savedCount} saved, ${err.unsavedIds.length} not saved. ${err.problems.length} of them cannot be stored: ${list}${more}. ${hint}`,
+      `Speichern abgebrochen: ${err.savedCount} gespeichert, ${err.unsavedIds.length} nicht. Davon nicht speicherbar: ${err.problems.length}: ${list}${more}. ${hint}`
+    ).trim();
+  }
   return pick(
     `没有写入任何题目。有 ${err.problems.length} 题不能保存：${list}${more}。${hint}`,
     `Nothing was saved. ${err.problems.length} problem(s) cannot be stored: ${list}${more}. ${hint}`,

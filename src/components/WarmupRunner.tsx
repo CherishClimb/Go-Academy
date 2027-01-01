@@ -15,6 +15,7 @@ import {
   playStoneClick,
   playWrongTone,
 } from '../lib/stoneSound';
+import { judgeStudentMove } from '../lib/warmupAdapter';
 import type {
   WarmupDurationSec,
   WarmupMode,
@@ -595,19 +596,9 @@ export function WarmupRunner({
       return;
     }
 
-    const matched = branchCursor.find(
-      (n) => !n.pass && n.x === x && n.y === y
-    );
-
-    if (!matched) {
-      if (currentPuzzle.unlistedPolicy === 'uncovered') {
-        setNotice(t.classPage.warmup.runner.statusUncovered);
-        return;
-      }
-      if (isSoundEnabled()) playStoneClick();
-      recordAttemptOnce();
-      setPlayedMoves(nextMoves);
-      markWrong(currentPuzzle.id);
+    const verdict = judgeStudentMove(currentPuzzle.unlistedPolicy, branchCursor, x, y);
+    if (verdict.kind === 'unconfirmed') {
+      setNotice(t.classPage.warmup.runner.statusUncovered);
       return;
     }
 
@@ -615,8 +606,9 @@ export function WarmupRunner({
     recordAttemptOnce();
     setPlayedMoves(nextMoves);
 
-    if (matched.outcome === 'unknown') {
-      setNotice(t.classPage.warmup.runner.statusUncovered);
+    const matched = verdict.node;
+    if (!matched) {
+      markWrong(currentPuzzle.id);
       return;
     }
 
@@ -665,10 +657,9 @@ export function WarmupRunner({
       if (isSoundEnabled()) playStoneClick();
       setPlayedMoves((prev) => [...prev, replyMove]);
 
-      if (reply.outcome === 'right' && reply.children.length === 0) {
-        markSolved(currentPuzzle.id, hadMistakeOnCurrent);
-      } else if (reply.outcome === 'wrong' && reply.children.length === 0) {
-        markWrong(currentPuzzle.id, reply.comment ?? matched.comment);
+      if (reply.children.length === 0) {
+        if (replyKind === 'right') markSolved(currentPuzzle.id, hadMistakeOnCurrent);
+        else markWrong(currentPuzzle.id, reply.comment ?? matched.comment);
       } else {
         setBranchCursor(reply.children);
         setPuzzleState('playing');

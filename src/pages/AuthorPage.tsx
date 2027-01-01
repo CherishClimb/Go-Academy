@@ -1892,6 +1892,10 @@ export function AuthorPage({
       ...(syncedWrong ? { wrongMoves: syncedWrong } : {}),
       status: 'ready',
     };
+    // Answers that were only marked as points become the tree, so that an older tree of this
+    // problem in the pool cannot go on hiding them.
+    const pointsAsTree = readyPuzzle.moves?.length ? [] : buildUnifiedMoveTree(readyPuzzle);
+    if (pointsAsTree.length > 0) readyPuzzle.moves = pointsAsTree;
     const updated = drafts.map((item, idx) =>
       idx === editingIndex ? readyPuzzle : item
     );

@@ -48,3 +48,11 @@
 ### ADR-010 · Actions on a Whole Book Read the Whole Book
 - **Decision:** Whole-book actions in the pool query by `collectionId` (`fetchBookPuzzles`) and show the real count before writing. They never use the list on screen, which may be filtered or cut off. Problems whose title names no volume keep their level when leveling by volume. Pool loads carry a request token, so an older response never replaces a newer one.
 - **Reason:** With a level filter active, "level the whole book" ranked only the visible part, and by the wrong positions.
+
+### ADR-011 · Saving One Pool Problem Is a Checked, Partial Update
+- **Decision:** In the pool preview, saving answers writes only the answer fields and saving tags writes only the changed tags (`answerUpdate` / `tagUpdate` in `src/lib/poolPayload.ts`). Both run in a transaction. If the stored answers differ from the version the teacher opened, nothing is written; the teacher loads the newest version and keeps the moves just played. Batch imports read every document again inside the transaction that writes it. The side to move is part of a position's identity (extends ADR-009). Answers without a tree never change a problem that already has one, except in an explicit pack import or approval, where they become the tree. If an old document holds two different trees that both fit its answers, a teacher chooses.
+- **Reason:** Whole-document saves silently undid another teacher's work, and two imports running at the same time could mix two problems under one ID.
+
+### ADR-012 · "Solved" Means a Confirmed Right Answer, Everywhere
+- **Decision:** A problem counts as solved only if one first move is `right`. Engine moves are judged only with the service's `verified` flag or enough visits; missing figures mean `unknown`. Students meet one rule on every page (`judgeStudentMove` in `src/lib/warmupAdapter.ts`): an `unknown` move, or an unlisted move when `unlistedMoves` is `uncovered`, shows a notice, places no stone and records nothing. The original book is compared only when it states an answer. SGF is an export for other programs; JSON is the format to import again.
+- **Reason:** Unconfirmed moves were shown as solved, exported as the answer, or graded as right or wrong for students.

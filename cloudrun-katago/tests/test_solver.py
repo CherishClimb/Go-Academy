@@ -10,6 +10,7 @@ import ast
 import inspect
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,7 +22,8 @@ sys.path[:0] = [str(GPU_DIR), str(CPU_DIR)]
 
 import analyzer  # noqa: E402
 import scorer  # noqa: E402
-from solver_core import CPU_LIMITS, GPU_LIMITS, LineReader, solve_position  # noqa: E402
+import solver_core  # noqa: E402
+from solver_core import CPU_LIMITS, GPU_LIMITS, LineReader, exchange, solve_position  # noqa: E402
 from tsumego_frame import build_tsumego_frame_stones, open_perimeter  # noqa: E402
 
 N = 19
@@ -49,7 +51,8 @@ TWO_COLOR = stones(
 class FakeEngine:
     """Answers queries from a script. moves: (gtp, visits, lead, winrate, prior[, pv]) from Black's view."""
 
-    def __init__(self, moves, subs=None, policy=None, silent=(), probe_lead=0.0):
+    def __init__(self, moves, subs=None, policy=None, silent=(), probe_lead=0.0, sub_visits=None):
+        self.sub_visits = sub_visits or {}  # gtp -> visits actually done instead of those asked for
         self.moves, self.subs, self.policy = moves, subs or {}, policy
         self.silent, self.probe_lead = set(silent), probe_lead
         self.queries: list[dict] = []
@@ -79,7 +82,8 @@ class FakeEngine:
                     continue
                 lead, wr, replies = self.subs[gtp]
                 out[q["id"]] = {
-                    "rootInfo": {"winrate": wr, "scoreLead": lead, "visits": q["maxVisits"]},
+                    "rootInfo": {"winrate": wr, "scoreLead": lead,
+                                 "visits": self.sub_visits.get(gtp, q["maxVisits"])},
                     "moveInfos": [
                         {"move": pv[0], "visits": v, "scoreLead": lead, "pv": pv} for v, pv in replies
                     ],
@@ -189,6 +193,100 @@ def test_hung_engine_is_restarted(monkeypatch, tmp_path):
         engine.close()
 
 
+# Answers the given number of queries, then never reads again although its input stays open.
+DEAF = """
+import json, sys, time
+for _ in range(int(sys.argv[1])):
+    q = json.loads(sys.stdin.readline())
+    print(json.dumps({"id": q["id"], "turnNumber": 0, "rootInfo": {"visits": 1}}), flush=True)
+time.sleep(60)
+"""
+HUGE = "x" * 3_000_000  # far more than any pipe buffer
+
+
+def spawn_deaf(monkeypatch, module, tmp_path, answers: int):
+    """The first process goes deaf, every later one works normally."""
+    (tmp_path / "deaf.py").write_text(DEAF, encoding="utf-8")
+    (tmp_path / "good.py").write_text(BURST, encoding="utf-8")
+    real, started = module.subprocess.Popen, []
+
+    def popen(_cmd, **kw):
+        script, arg = ("good.py", 1) if started else ("deaf.py", answers)
+        started.append(real([sys.executable, str(tmp_path / script), str(arg)], **kw))
+        return started[-1]
+
+    monkeypatch.setattr(module.subprocess, "Popen", popen)
+    return started
+
+
+@pytest.mark.parametrize("service", ["gpu", "cpu"])
+def test_engine_that_stops_reading_cannot_block_the_service(monkeypatch, tmp_path, service):
+    gpu = service == "gpu"
+    started = spawn_deaf(monkeypatch, analyzer if gpu else scorer, tmp_path, answers=0)
+    engine = analyzer.KataGoGpuEngine(Path("k"), Path("m"), Path("c")) if gpu else scorer.PersistentKataGoScorer()
+    try:
+        t0 = time.monotonic()
+        assert engine._ask([{"id": "a", "pad": HUGE}], 1.0) == {}
+        assert time.monotonic() - t0 < 8
+        assert started[0].poll() is not None and not engine._lock.locked()
+        assert set(engine._ask([{"id": "b"}], 15.0)) == {"b"}
+    finally:
+        engine.close() if gpu else engine.shutdown()
+
+
+def test_full_game_analysis_gives_up_on_an_engine_that_stops_reading(monkeypatch, tmp_path):
+    started = spawn_deaf(monkeypatch, analyzer, tmp_path, answers=0)
+    engine = analyzer.KataGoGpuEngine(Path("k"), Path("m"), Path("c"))
+    game = {"boardSize": 19, "rules": HUGE, "komi": 7.5, "initialStones": [], "moves": []}
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError):
+            engine.query_turns(game=game, analyze_turns=[0], max_visits=5, timeout_sec=1.0)
+        assert time.monotonic() - t0 < 8
+        assert started[0].poll() is not None and not engine._lock.locked()
+        game["rules"] = "chinese"
+        assert set(engine.query_turns(game=game, analyze_turns=[0], max_visits=5, timeout_sec=15.0)) == {0}
+    finally:
+        engine.close()
+
+
+def test_answers_survive_when_the_cancel_message_cannot_be_sent(monkeypatch):
+    monkeypatch.setattr(solver_core, "CANCEL_TIMEOUT_SEC", 0.2)
+    never = threading.Event()
+
+    class BlocksOnCancel:
+        def write(self, text):
+            if "terminate" in text:
+                never.wait(30)
+
+        def flush(self): ...
+
+    def output():
+        yield json.dumps({"id": "p:a", "rootInfo": {}}) + "\n"
+        never.wait(30)
+
+    t0 = time.monotonic()
+    with pytest.raises(solver_core.EngineStalled) as stalled:
+        exchange(BlocksOnCancel(), LineReader(output()), "p", [{"id": "a"}, {"id": "b"}], 0.3)
+    never.set()
+    assert set(stalled.value.answers) == {"a"} and time.monotonic() - t0 < 5
+
+
+def test_a_warning_is_not_taken_for_the_answer():
+    class Sink:
+        def write(self, _text): ...
+        def flush(self): ...
+
+    lines = [
+        {"id": "p:a", "warning": "unused field", "field": "x"},
+        {"id": "p:a", "rootInfo": {"visits": 7}},
+        {"id": "p:b", "error": "bad", "warning": "x"},
+    ]
+    reader = LineReader(iter([json.dumps(line) + "\n" for line in lines]))
+    got = exchange(Sink(), reader, "p", [{"id": "a"}, {"id": "b"}], 5.0)
+    assert got["a"]["rootInfo"]["visits"] == 7 and got["b"]["error"] == "bad"
+
+
 # --------------------------------------------------------------------- candidates
 
 def test_pass_and_invalid_moves_do_not_use_up_candidate_slots():
@@ -210,6 +308,20 @@ def test_verified_low_prior_move_is_never_dropped():
     assert set(got) == {m[0] for m in moves}
     assert "deepRefuted" not in got["S18"]
     assert all(got[g].get("deepRefuted") for g in ("R14", "O17", "N17"))
+
+
+def test_a_plain_whole_board_check_keeps_every_verified_move_too():
+    moves = [(g, 100, 3 - i / 10, 0.6, 0.1) for i, g in enumerate(["P18", "Q18", "S18", "R14", "O17"])]
+    result = solve(FakeEngine([*moves, ("N17", 2, 9.0, 0.9, 0.1)]), expand_tree=False, focus_box=None)
+    assert [c["gtp"] for c in result["bestMoves"]] == ["P18", "Q18", "S18", "R14", "O17"]
+
+
+@pytest.mark.parametrize("lead,visits,refuted", [(-5.0, 333, True), (-5.0, 20, False), (2.9, 333, False)])
+def test_refuted_needs_a_finished_closer_look_that_agrees(lead, visits, refuted):
+    # R14 already has 400 visits, so a shallower Stage 2 does not replace its numbers.
+    moves = [("S18", 480, 3.0, 0.6, 0.3), ("R14", 400, -4.0, 0.3, 0.2)]
+    engine = FakeEngine(moves, {"S18": (3, 0.6, REPLY), "R14": (lead, 0.5, REPLY)}, sub_visits={"R14": visits})
+    assert ("deepRefuted" in by_gtp(solve(engine))["R14"]) is refuted
 
 
 def test_shallow_stage2_never_overwrites_a_deeper_root_line():
@@ -309,6 +421,13 @@ def test_requested_book_move_is_searched_as_deeply_as_the_first_choice():
 
 def test_unanswered_book_move_is_reported_not_guessed():
     engine = FakeEngine([("S18", 480, 3.0, 0.6, 0.3)], {"S18": (3, 0.6, REPLY)}, silent=("T14",))
+    result = solve(engine, expand_tree=False, extra_verify_moves=["T14"])
+    assert "T14" not in by_gtp(result) and result["failedVerifyMoves"] == ["T14"]
+
+
+def test_book_move_with_an_unfinished_search_counts_as_unchecked():
+    engine = FakeEngine([("S18", 480, 3.0, 0.6, 0.3)], {"S18": (3, 0.6, REPLY), "T14": (2.8, 0.6, REPLY)},
+                        sub_visits={"T14": 60})
     result = solve(engine, expand_tree=False, extra_verify_moves=["T14"])
     assert "T14" not in by_gtp(result) and result["failedVerifyMoves"] == ["T14"]
 

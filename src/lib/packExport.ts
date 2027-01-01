@@ -8,6 +8,7 @@ import type {
 } from '../types/puzzle.ts';
 import { MOVE_ANNOTATIONS } from './moveAnnotations.ts';
 import { normalizePuzzleTags } from './puzzleTags.ts';
+import { buildUnifiedMoveTree } from './variationTree.ts';
 
 const VALID_ANNOTATIONS = new Set<string>(MOVE_ANNOTATIONS.map((m) => m.id));
 
@@ -486,6 +487,11 @@ export function readPuzzleList(rawText: string): {
   entries.forEach((entry: unknown, index) => {
     try {
       const puzzle = normalizeDraftPuzzle(entry, `puzzles[${index}]`);
+      // A pack may list answers without a tree. They are its current answers, so they become the
+      // tree; otherwise an older tree in the pool would go on hiding them.
+      if (!puzzle.moves?.length && (puzzle.rightMoves?.length || puzzle.wrongMoves?.length)) {
+        puzzle.moves = buildUnifiedMoveTree(puzzle);
+      }
       if (ids.has(puzzle.id)) throw new Error(`puzzles[${index}].id: duplicate ID "${puzzle.id}"`);
       ids.add(puzzle.id);
       puzzles.push(puzzle);

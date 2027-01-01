@@ -29,10 +29,56 @@ MIN_VERIFIED_VISITS = 12
 MIN_VERIFIED_SHARE = 0.08
 # A move may overtake KataGo's own #1 only with at least this share of its visits.
 PROMOTE_VISIT_SHARE = 0.25
+# A Stage-2 search counts only if it did at least this share of the visits it was asked for.
+MIN_STAGE2_SHARE = 0.5
+CANCEL_TIMEOUT_SEC = 2.0
 KOMI_LIMIT = 150.0
 
 # ask(queries, timeout_sec) -> {query id: final response}. Unanswered queries are simply missing.
 AskFn = Callable[[list[dict[str, Any]], float], dict[str, dict[str, Any]]]
+
+
+class EngineStalled(Exception):
+    """KataGo stopped reading its input. The process must be closed; `answers` came in before."""
+
+    def __init__(self, answers: dict[str, dict[str, Any]] | None = None) -> None:
+        super().__init__("KataGo stopped accepting input.")
+        self.answers = answers or {}
+
+
+def send(stdin: Any, messages: list[dict[str, Any]], deadline: float) -> None:
+    """Writes to the engine, but never longer than `deadline` (time.monotonic).
+
+    A process that has stopped reading leaves the pipe full, and a plain write would then block
+    forever while holding the engine lock. Raises EngineStalled, or OSError if the pipe is closed.
+    """
+    text = "".join(json.dumps(m) + "\n" for m in messages)
+    done: queue.Queue[Exception | None] = queue.Queue()
+
+    def write() -> None:
+        try:
+            stdin.write(text)
+            stdin.flush()
+            done.put(None)
+        except (OSError, ValueError) as exc:
+            done.put(exc)
+
+    threading.Thread(target=write, daemon=True).start()
+    try:
+        error = done.get(timeout=max(0.0, deadline - time.monotonic()))
+    except queue.Empty as exc:
+        raise EngineStalled() from exc
+    if error is not None:
+        raise OSError(str(error)) from error
+
+
+def stop_process(proc: Any) -> None:
+    """Ends the engine at once. Killing comes first: a blocked writer holds stdin until then."""
+    for step in (proc.kill, lambda: proc.wait(timeout=3), proc.stdin.close):
+        try:
+            step()
+        except Exception:  # noqa: BLE001 - whatever is wrong, the process is given up anyway
+            pass
 
 
 class LineReader:
@@ -80,22 +126,22 @@ def exchange(
     """Sends all queries at once and collects their final responses, in whatever order they finish.
 
     Queries still unanswered at the deadline are cancelled and left out of the result.
-    Raises EOFError when KataGo exits.
+    `timeout_sec` covers sending as well. Raises EOFError when KataGo exits and EngineStalled
+    when it no longer reads.
     """
-    pending = {f"{prefix}:{q['id']}": q["id"] for q in queries}
-    for q in queries:
-        stdin.write(json.dumps({**q, "id": f"{prefix}:{q['id']}"}) + "\n")
-    stdin.flush()
     deadline = time.monotonic() + timeout_sec
+    pending = {f"{prefix}:{q['id']}": q["id"] for q in queries}
+    send(stdin, [{**q, "id": f"{prefix}:{q['id']}"} for q in queries], deadline)
     out: dict[str, dict[str, Any]] = {}
     while pending:
         try:
             line = reader.readline(deadline)
         except TimeoutError:
-            for full_id in pending:
-                stop = {"id": f"stop:{full_id}", "action": "terminate", "terminateId": full_id}
-                stdin.write(json.dumps(stop) + "\n")
-            stdin.flush()
+            stops = [{"id": f"stop:{i}", "action": "terminate", "terminateId": i} for i in pending]
+            try:
+                send(stdin, stops, time.monotonic() + CANCEL_TIMEOUT_SEC)
+            except EngineStalled as exc:
+                raise EngineStalled(out) from exc
             break
         if not line:
             raise EOFError("KataGo terminated unexpectedly.")
@@ -105,6 +151,8 @@ def exchange(
             continue
         if parsed.get("isDuringSearch"):
             continue
+        if "warning" in parsed and not parsed.keys() & {"rootInfo", "error", "noResults"}:
+            continue  # only a remark about the query; its result still follows
         original_id = pending.pop(parsed.get("id"), None)
         if original_id is not None:
             out[original_id] = parsed
@@ -374,11 +422,8 @@ def solve_position(
     floor = _verified_floor(max((c["visits"] for c in stage1), default=0))
     verified = [c for c in stage1 if c["visits"] >= floor]
     thin = [c for c in stage1 if c["visits"] < floor]
-    if expand_tree or restricted:
-        # Every verified move survives; thinly searched ones only fill up a readable list.
-        cands = verified + thin[: max(0, (10 if expand_tree else 4) - len(verified))]
-    else:
-        cands = (verified + thin)[:4]
+    # Every verified move survives; thinly searched ones only fill up a readable list.
+    cands = verified + thin[: max(0, (10 if expand_tree else 4) - len(verified))]
 
     # ---------------------------------------------------------------- Stage 2
     requested: list[str] = []
@@ -424,7 +469,7 @@ def solve_position(
             plan[gtp] = wrong_visits
     priors = resp.get("policy") if isinstance(resp.get("policy"), list) else None
 
-    stage2_done: set[str] = set()
+    stage2_lead: dict[str, float] = {}  # moves with an adequate Stage-2 search -> its result
     if plan:
         subs = {f"sub-{g}": g for g in plan}
         answers = ask(
@@ -435,7 +480,7 @@ def solve_position(
             sub = answers.get(qid)
             sub_root = (sub or {}).get("rootInfo") or {}
             sub_visits = int(sub_root.get("visits", 0))
-            if not sub or sub_visits <= 0:
+            if not sub or sub_visits < max(1, MIN_STAGE2_SHARE * plan[gtp]):
                 if gtp in requested:
                     failed_verify.append(gtp)
                 continue
@@ -453,7 +498,7 @@ def solve_position(
                 by_gtp[gtp] = cand
             if cand not in cands:
                 cands.append(cand)
-            stage2_done.add(gtp)
+            stage2_lead[gtp] = mover_eval(sub_root)[1]
             # Atomic: evaluation and line are replaced together, and only by a deeper search.
             if sub_visits >= cand["visits"]:
                 cand["winrate"], cand["scoreLead"] = mover_eval(sub_root)
@@ -471,7 +516,7 @@ def solve_position(
                     if len(pv2) >= 2:
                         cand["extraPvs"] = [pv2]
     for gtp in requested:
-        if gtp in stage2_done:
+        if gtp in stage2_lead:
             by_gtp[gtp]["requested"] = True
 
     best_moves = rank_candidates(cands)
@@ -479,10 +524,11 @@ def solve_position(
         top = best_moves[0]
         for c in best_moves[1:]:
             if (
-                c["gtp"] in stage2_done
-                and c["verified"]
+                c["verified"]
                 and top["verified"]
                 and top["scoreLead"] - c["scoreLead"] > MISTAKE_MARGIN
+                # The closer look itself must agree, not only the first search.
+                and top["scoreLead"] - stage2_lead.get(c["gtp"], top["scoreLead"]) > MISTAKE_MARGIN
             ):
                 c["deepRefuted"] = True
 
@@ -499,7 +545,7 @@ def solve_position(
         "effectiveKomi": effective_komi,
         "probeScoreLead": probe_lead,
         "localRestricted": restricted,
-        "treeExpanded": expand_tree and bool(stage2_done),
+        "treeExpanded": expand_tree and bool(stage2_lead),
         "tsumegoFrameApplied": frame_applied,
         "wallColor": detected_wall,
         "frameSkippedReason": skipped_reason,

@@ -15,7 +15,7 @@ import {
   type BoardPoint,
   type BoardStone,
 } from '../components/AuthorGoBoard';
-import { PoolAnswerEditor } from '../components/PoolAnswerEditor';
+import { PoolAnswerEditor, type AnswerSaveResult } from '../components/PoolAnswerEditor';
 import { VariationReviewModal } from '../components/VariationReviewModal';
 import { VariationTreeGraph } from '../components/VariationTreeGraph';
 import { useAuth } from '../context/AuthContext';
@@ -46,7 +46,8 @@ import {
 } from '../lib/puzzleTags';
 import { parseSgf, type ParsedSgf } from '../lib/sgf';
 import { parseSolvedJsonForPoolImport } from '../lib/sgfAutoSolve';
-import { describePoolSaveError } from '../lib/poolPayload';
+import { importIssueText, knownIssueText } from '../lib/importIssue';
+import { describePoolSaveError, PoolConflictError } from '../lib/poolPayload';
 import {
   bookVolumes,
   CLASSICAL_DAN,
@@ -109,7 +110,8 @@ import {
   fetchPuzzlesByIds,
   queryProblemPool,
   saveBatchToPool,
-  savePuzzleToPool,
+  updatePoolAnswers,
+  updatePoolTags,
   syncVariationsToPool,
   type PoolPuzzleDoc,
 } from '../services/poolService';
@@ -188,7 +190,7 @@ function invalidNote(
   locale: 'zh' | 'en' | 'de'
 ): string {
   if (invalid.length === 0) return '';
-  const first = `#${invalid[0].index}: ${invalid[0].reason}`;
+  const first = `#${invalid[0].index}: ${importIssueText(invalid[0].reason, locale)}`;
   if (locale === 'zh') return ` ⚠️ 有 ${invalid.length} 题数据有误，已跳过（${first}）。`;
   if (locale === 'de') return ` ⚠️ ${invalid.length} fehlerhafte Aufgabe(n) ausgelassen (${first}).`;
   return ` ⚠️ ${invalid.length} invalid problem(s) skipped (${first}).`;
@@ -2706,6 +2708,7 @@ export function ProblemPoolView({
     if (!previewPuzzle || !uid) return;
     setSavingTags(true);
     setFeedback(null);
+    setError(null);
     try {
       const players = tagPlayersText
         .split(/[,，]+/)
@@ -2727,39 +2730,62 @@ export function ProblemPoolView({
         objective: tagObjective.trim(),
         explanation: tagExplanation.trim() || undefined,
       };
-      await savePuzzleToPool(updated, uid);
-      setPool((prev) =>
-        prev.map((item) => (item.id === updated.id ? updated : item))
-      );
-      setPreviewPuzzle(updated);
-      loadTagFields(updated);
+      const saved = await updatePoolTags(previewPuzzle, updated, uid);
+      setPool((prev) => prev.map((item) => (item.id === saved.id ? saved : item)));
+      // The open editor keeps the answers it shows: if they were changed elsewhere, saving them
+      // must notice that instead of taking the new ones for its own starting point.
+      const { moves, rightMoves, wrongMoves, otherMoves } = previewPuzzle;
+      setPreviewPuzzle({ ...saved, moves, rightMoves, wrongMoves, otherMoves });
+      loadTagFields(saved);
       setFeedback(
         fmt(t.curriculum.pool.tagsSavedMsg, { puzzle: updated.title })
       );
     } catch (err: unknown) {
-      setFeedback(
-        `Error: ${err instanceof Error ? err.message : 'Failed to save tags.'}`
-      );
+      setError(describePoolSaveError(err, locale));
     } finally {
       setSavingTags(false);
     }
   }
 
   /** Writes the edited answers to the pool; the list and the open preview follow at once. */
-  async function handleSavePreviewAnswers(roots: VariationMoveNode[]): Promise<boolean> {
-    if (!previewPuzzle || !uid) return false;
-    const updated: PoolPuzzleDoc = withEditedTree(previewPuzzle, roots);
+  async function handleSavePreviewAnswers(roots: VariationMoveNode[]): Promise<AnswerSaveResult> {
+    if (!previewPuzzle || !uid) return 'failed';
     setSavingTags(true);
     setFeedback(null);
     setError(null);
     try {
-      await savePuzzleToPool(updated, uid);
-      setPool((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-      setPreviewPuzzle((cur) => (cur?.id === updated.id ? updated : cur));
-      return true;
+      const saved = await updatePoolAnswers(previewPuzzle, withEditedTree(previewPuzzle, roots), uid);
+      const { id, moves, rightMoves, wrongMoves, otherMoves } = saved;
+      setPool((prev) => prev.map((item) => (item.id === id ? saved : item)));
+      // Likewise the tags stay as shown, so that later only really edited ones are written.
+      setPreviewPuzzle((cur) =>
+        cur?.id === id ? { ...cur, moves, rightMoves, wrongMoves, otherMoves } : cur
+      );
+      return 'saved';
+    } catch (err: unknown) {
+      if (err instanceof PoolConflictError && err.reason === 'changed') return 'conflict';
+      setError(describePoolSaveError(err, locale));
+      return 'failed';
+    } finally {
+      setSavingTags(false);
+    }
+  }
+
+  async function handleReloadPreview(): Promise<PoolPuzzleDoc | null> {
+    if (!previewPuzzle) return null;
+    setSavingTags(true);
+    try {
+      const [newest] = await fetchPuzzlesByIds([previewPuzzle.id]);
+      if (!newest) throw new PoolConflictError('deleted');
+      const { id, moves, rightMoves, wrongMoves, otherMoves } = newest;
+      setPool((prev) => prev.map((item) => (item.id === id ? newest : item)));
+      setPreviewPuzzle((cur) =>
+        cur?.id === id ? { ...cur, moves, rightMoves, wrongMoves, otherMoves } : cur
+      );
+      return newest;
     } catch (err: unknown) {
       setError(describePoolSaveError(err, locale));
-      return false;
+      return null;
     } finally {
       setSavingTags(false);
     }
@@ -2812,7 +2838,7 @@ export function ProblemPoolView({
       setFeedback(fmt(t.curriculum.studies.importedMsg, { count: saved }) + invalidNote(invalid, locale));
       await fetchPool();
     } catch (err: unknown) {
-      setError(describePoolSaveError(err, locale));
+      setError(knownIssueText(err, locale) ?? describePoolSaveError(err, locale));
     } finally {
       setImporting(false);
     }
@@ -2917,7 +2943,7 @@ export function ProblemPoolView({
       setReviewingVariations(puzzles);
     } catch (err: unknown) {
       setFeedback(null);
-      setError(describePoolSaveError(err, locale));
+      setError(knownIssueText(err, locale) ?? describePoolSaveError(err, locale));
     }
   }
 
@@ -3265,10 +3291,12 @@ export function ProblemPoolView({
     setBatchLevelingBook(true);
     setFeedback(null);
     setError(null);
+    let writing = false;
     try {
       const book = onlySelected ?? (await fetchBookPuzzles(activeClassicalBook.id));
       const updates = plan([...book]);
       if (updates.length === 0 || !window.confirm(describe(updates.length))) return;
+      writing = true;
       const count = await batchUpdatePoolLevels(updates, uid);
       setVolumePlan(null);
       await fetchPool();
@@ -3280,7 +3308,9 @@ export function ProblemPoolView({
             : `✅ Updated the level of ${count} puzzle(s) in "${activeClassicalBook.title}".`
       );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Batch level update failed.');
+      // Part of the book may already have its new level.
+      if (writing) await fetchPool();
+      setError(describePoolSaveError(err, locale));
     } finally {
       setBatchLevelingBook(false);
     }
@@ -4742,10 +4772,14 @@ export function ProblemPoolView({
               </div>
             </div>
 
+            {error && (
+              <p className="mb-2 rounded-lg border border-red-200 bg-red-50 p-2 text-xs text-red-900">{error}</p>
+            )}
             <PoolAnswerEditor
               key={previewPuzzle.id}
               puzzle={previewPuzzle}
               onSave={uid ? handleSavePreviewAnswers : undefined}
+              onReload={handleReloadPreview}
               saving={savingTags}
               onUnsavedChange={setUnsavedLine}
             >

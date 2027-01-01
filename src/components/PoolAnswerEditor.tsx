@@ -18,10 +18,15 @@ import type { VariationMoveNode, VariationOutcome } from '../types/puzzle';
 
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
+/** 'conflict': somebody else changed the answers since they were loaded; nothing was saved. */
+export type AnswerSaveResult = 'saved' | 'failed' | 'conflict';
+
 interface PoolAnswerEditorProps {
-  puzzle: AuthorDraftPuzzle;
-  /** Without it the tree can only be browsed. Resolves to false when saving failed. */
-  onSave?: (roots: VariationMoveNode[]) => Promise<boolean>;
+  puzzle: AuthorDraftPuzzle & { otherMoves?: VariationMoveNode[] };
+  /** Without it the tree can only be browsed. */
+  onSave?: (roots: VariationMoveNode[]) => Promise<AnswerSaveResult>;
+  /** Loads the stored version into `puzzle`. Resolves to null when that failed. */
+  onReload?: () => Promise<AuthorDraftPuzzle | null>;
   saving: boolean;
   /** Told whether moves were played that are not saved yet. */
   onUnsavedChange: (unsaved: boolean) => void;
@@ -32,6 +37,7 @@ interface PoolAnswerEditorProps {
 export function PoolAnswerEditor({
   puzzle,
   onSave,
+  onReload,
   saving,
   onUnsavedChange,
   children,
@@ -44,7 +50,9 @@ export function PoolAnswerEditor({
   /** Moves played beyond the selected node; not part of the tree yet. */
   const [played, setPlayedState] = useState<GameMove[]>([]);
   const [undoRoots, setUndoRoots] = useState<VariationMoveNode[] | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [problem, setProblem] = useState<'failed' | 'conflict' | null>(null);
+  /** Shows the second tree of a puzzle that holds two different ones. */
+  const [showOther, setShowOther] = useState(false);
 
   function setPlayed(next: GameMove[]) {
     setPlayedState(next);
@@ -52,11 +60,24 @@ export function PoolAnswerEditor({
   }
   function goTo(next: number[]) {
     if (saving) return;
+    if (
+      played.length > 0 &&
+      !window.confirm(
+        say(
+          `刚才摆的 ${played.length} 手还没保存，要放弃吗？`,
+          `The ${played.length} move(s) you just played are not saved. Discard them?`,
+          `Die ${played.length} gerade gespielten Züge sind nicht gespeichert. Verwerfen?`
+        )
+      )
+    ) {
+      return;
+    }
     setPlayed([]);
     setPath(next);
   }
 
-  const tree = buildUnifiedMoveTree(puzzle);
+  const otherTree = puzzle.otherMoves ?? [];
+  const tree = showOther && otherTree.length > 0 ? otherTree : buildUnifiedMoveTree(puzzle);
   const selected = resolveTreePath(tree, path);
   const line = [...selected.moves, ...played];
   const board = replayVariationToStep(
@@ -115,14 +136,32 @@ export function PoolAnswerEditor({
     ) {
       return;
     }
-    setFailed(false);
-    if (!(await onSave(roots))) {
-      setFailed(true);
+    setProblem(null);
+    const result = await onSave(roots);
+    if (result !== 'saved') {
+      setProblem(result);
       return;
     }
+    setShowOther(false);
     setUndoRoots(undoing ? null : tree);
     setPlayed([]);
     setPath((nextLine.length > 0 && findPathForSequence(roots, nextLine)) || []);
+  }
+
+  /** Continues on the newest stored version. Moves just played stay on the board to be saved again. */
+  async function reload() {
+    const newest = onReload && !saving ? await onReload() : null;
+    if (!newest) return;
+    setProblem(null);
+    setShowOther(false);
+    // The last change was made to a version that no longer exists.
+    setUndoRoots(null);
+    if (played.length > 0) {
+      setPlayed(line);
+      setPath([]);
+    } else {
+      setPath(findPathForSequence(buildUnifiedMoveTree(newest), line) ?? []);
+    }
   }
 
   function handleDelete() {
@@ -229,6 +268,38 @@ export function PoolAnswerEditor({
                 </button>
               )}
             </div>
+            {otherTree.length > 0 && (
+              <div className="space-y-1.5 rounded-lg border border-red-300 bg-red-50 p-2">
+                <p className="font-semibold text-red-700">
+                  {say(
+                    `⚠️ 题库里这道题存有两份不同的变化图（旧版本遗留），无法自动判断哪份是最新的。现在显示第 ${showOther ? 2 : 1} 份。`,
+                    `⚠️ This puzzle holds two different variation trees from an older version, and it is unclear which one is current. You are looking at no. ${showOther ? 2 : 1}.`,
+                    `⚠️ Zu dieser Aufgabe sind aus einer älteren Version zwei verschiedene Variantenbäume gespeichert; welcher aktuell ist, lässt sich nicht erkennen. Angezeigt wird Nr. ${showOther ? 2 : 1}.`
+                  )}
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    disabled={saving || played.length > 0}
+                    onClick={() => {
+                      setPath([]);
+                      setShowOther(!showOther);
+                    }}
+                    className={plainBtn}
+                  >
+                    {say('看另一份', 'Show the other one', 'Den anderen anzeigen')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving || played.length > 0}
+                    onClick={() => void save(tree, line)}
+                    className={greenBtn}
+                  >
+                    {say('保留这一份', 'Keep this one', 'Diesen behalten')}
+                  </button>
+                </div>
+              </div>
+            )}
             {!hasRightAnswer(tree) && (
               <p className="font-semibold text-red-700">
                 {say(
@@ -283,7 +354,23 @@ export function PoolAnswerEditor({
               </>
             )}
             {saving && <p className="text-stone-500">{say('保存中…', 'Saving…', 'Wird gespeichert…')}</p>}
-            {failed && !saving && (
+            {problem === 'conflict' && !saving && (
+              <div className="space-y-1.5">
+                <p className="font-semibold text-red-700">
+                  {say(
+                    '没有保存：打开之后，这道题的答案被别人改过。载入最新版本后可以继续；刚才摆的棋会保留在棋盘上。',
+                    'Not saved: somebody else changed the answers after you opened this puzzle. Load the newest version to go on; the moves you just played stay on the board.',
+                    'Nicht gespeichert: Die Lösungen wurden inzwischen von jemand anderem geändert. Nach dem Laden der neuesten Version geht es weiter; gerade gespielte Züge bleiben auf dem Brett.'
+                  )}
+                </p>
+                {onReload && (
+                  <button type="button" onClick={() => void reload()} className={plainBtn}>
+                    {say('载入最新版本', 'Load newest version', 'Neueste Version laden')}
+                  </button>
+                )}
+              </div>
+            )}
+            {problem === 'failed' && !saving && (
               <p className="font-semibold text-red-700">
                 {say(
                   '没有保存成功，题库里的答案没有变。请重试。',

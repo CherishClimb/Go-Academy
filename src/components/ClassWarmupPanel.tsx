@@ -27,6 +27,7 @@ import { resolveTreePath } from '../lib/variationTree';
 import {
   aggregateTopMissed,
   fromAcademyPuzzle,
+  isPlayable,
   parseUploadedWarmupJson,
   rankWarmupResults,
   type WarmupDurationSec,
@@ -220,9 +221,7 @@ export function ClassWarmupPanel({
         }
         const docs = await fetchPuzzlesByIds(allIds);
         if (cancelled) return;
-        const playable = docs.filter(
-          (p) => (p.rightMoves?.length ?? 0) > 0 || (p.moves?.length ?? 0) > 0
-        );
+        const playable = docs.filter(isPlayable);
         // Sort with highest historically-missed problems at the top for easy curation
         const sorted = [...playable].sort(
           (a, b) => (vCounts.get(b.id) ?? 0) - (vCounts.get(a.id) ?? 0)
@@ -298,9 +297,7 @@ export function ClassWarmupPanel({
           stage: poolStage === 'all' ? undefined : poolStage,
           maxResults: 60,
         });
-        const playable = poolDocs.filter(
-          (p) => (p.rightMoves?.length ?? 0) > 0 || (p.moves?.length ?? 0) > 0
-        );
+        const playable = poolDocs.filter(isPlayable);
         if (playable.length === 0) {
           throw new Error(
             'No playable puzzles found in Problem Pool for those filters.'

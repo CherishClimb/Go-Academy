@@ -24,6 +24,8 @@ import {
 } from '../lib/variationTree';
 import {
   fromAcademyPuzzle,
+  isPlayable,
+  judgeStudentMove,
   type WarmupDurationSec,
   type WarmupMoveDepth,
   type WarmupMoveNode,
@@ -195,9 +197,7 @@ export function StudentWorkbookPage() {
   }, [assignedPuzzles, lectures, lectureFilter]);
 
   const rushWarmupPuzzles = useMemo<WarmupPuzzle[]>(() => {
-    const playable = assignedPuzzles.filter(
-      (p) => (p.rightMoves?.length ?? 0) > 0 || (p.moves?.length ?? 0) > 0
-    );
+    const playable = assignedPuzzles.filter(isPlayable);
     return shuffleArray(playable).map(fromAcademyPuzzle);
     // Re-shuffle when rushRunKey increments
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -802,17 +802,17 @@ function InteractiveWorkbookPlayer({
       return;
     }
 
-    const matched = branchCursor.find((n) => !n.pass && n.x === x && n.y === y);
+    const verdict = judgeStudentMove(currentPuzzle.unlistedMoves ?? 'wrong', branchCursor, x, y);
+    if (verdict.kind === 'unconfirmed') {
+      setFeedback(t.classPage.warmup.runner.statusUncovered);
+      return;
+    }
     playStoneClick();
     setPlayedMoves(nextMoves);
 
+    const matched = verdict.node;
     if (!matched) {
       markMiss(currentPuzzle.id);
-      return;
-    }
-
-    if (matched.outcome === 'unknown') {
-      setFeedback(t.classPage.warmup.runner.statusUncovered);
       return;
     }
 
@@ -845,10 +845,9 @@ function InteractiveWorkbookPlayer({
         : { type: 'play', color: reply.color, x: reply.x!, y: reply.y! };
       playStoneClick();
       setPlayedMoves((prev) => [...prev, replyMove]);
-      if (reply.outcome === 'right' && reply.children.length === 0) {
-        finishCleanSolve(currentPuzzle.id, hadMistake);
-      } else if (reply.outcome === 'wrong' && reply.children.length === 0) {
-        markMiss(currentPuzzle.id, reply.comment ?? matched.comment);
+      if (reply.children.length === 0) {
+        if (replyKind === 'right') finishCleanSolve(currentPuzzle.id, hadMistake);
+        else markMiss(currentPuzzle.id, reply.comment ?? matched.comment);
       } else {
         setBranchCursor(reply.children);
         setPlayState('playing');

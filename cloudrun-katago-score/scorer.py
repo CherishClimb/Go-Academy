@@ -15,7 +15,7 @@ import time
 import uuid
 from typing import Any, Literal
 
-from solver_core import CPU_LIMITS, LineReader, exchange, solve_position
+from solver_core import CPU_LIMITS, EngineStalled, LineReader, exchange, solve_position, stop_process
 
 GTP_COLS = "ABCDEFGHJKLMNOPQRST"
 StoneColor = Literal["B", "W"]
@@ -185,18 +185,8 @@ class PersistentKataGoScorer:
 
     def _close_unlocked(self) -> None:
         if self._proc is not None:
-            try:
-                if self._proc.stdin:
-                    self._proc.stdin.close()
-                self._proc.terminate()
-                self._proc.wait(timeout=3)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-            finally:
-                self._proc = None
+            stop_process(self._proc)
+            self._proc = None
 
     def ensure_started(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -239,6 +229,9 @@ class PersistentKataGoScorer:
                 answers = exchange(
                     self._proc.stdin, self._reader, uuid.uuid4().hex[:10], queries, timeout_sec
                 )
+            except EngineStalled as exc:
+                self._close_unlocked()
+                return exc.answers
             except (EOFError, OSError) as exc:
                 stderr_tail = " | ".join(list(self._stderr_lines)[-8:])
                 self._close_unlocked()

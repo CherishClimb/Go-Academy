@@ -4,14 +4,19 @@ import { createCheckpointStore, type CheckpointBackend } from '../src/lib/checkp
 import { normalizeDraftPuzzle, readPuzzleList } from '../src/lib/packExport.ts';
 import {
   answerFields,
+  answerUpdate,
   buildPoolFields,
   commitBatches,
   describePoolSaveError,
+  mergeFields,
   planPoolWrites,
+  PoolConflictError,
   PoolSaveError,
-  readStoredTree,
+  readStoredTrees,
+  recheckWrites,
   REMOVE_FIELD,
   splitIntoBatches,
+  tagUpdate,
   treeDepth,
   withoutRemovals,
   type PoolFields,
@@ -48,7 +53,7 @@ function merge(doc: Record<string, unknown>, fields: PoolFields): Record<string,
   return JSON.parse(JSON.stringify(next));
 }
 const read = (doc: Record<string, unknown>) =>
-  normalizeDraftPuzzle({ ...doc, moves: readStoredTree(doc) });
+  normalizeDraftPuzzle({ ...doc, moves: readStoredTrees(doc).tree });
 
 test('counterexample 2: 2 plies -> 10 plies -> 2 plies -> cleared always reads the latest tree', () => {
   let doc: Record<string, unknown> = { createdBy: 'someone' };
@@ -86,10 +91,118 @@ test('documents that already hold two trees show the one their answers belong to
   const shallow = line(2, 1);
   const deep = line(10, 2);
   const both = { moves: shallow, movesJson: JSON.stringify(deep) };
-  const y = (doc: Record<string, unknown>) => (readStoredTree(doc) as VariationMoveNode[])[0].y;
+  const y = (doc: Record<string, unknown>) => (readStoredTrees(doc).tree as VariationMoveNode[])[0].y;
   assert.equal(y({ ...both, ...answersFromTree(19, deep) }), 2);
   assert.equal(y({ ...both, ...answersFromTree(19, shallow) }), 1);
   assert.equal(y({ moves: shallow, movesJson: 'broken' }), 1);
+  assert.equal(readStoredTrees({ ...both, ...answersFromTree(19, deep) }).other, undefined);
+});
+
+test('two stored trees with the same first moves are both offered, never silently chosen', () => {
+  const old = line(10, 2);
+  const current = structuredClone(line(3, 2));
+  current[0].children[0].y = 7;
+  const doc = { ...merge({}, buildPoolFields(puzzle(current)).fields), movesJson: JSON.stringify(old) };
+  const { tree, other } = readStoredTrees(doc);
+  assert.deepEqual([tree, other], [old, current]);
+  // Keys in another order are no difference.
+  const same = { ...doc, movesJson: JSON.stringify(current, ['y', 'x', 'outcome', 'color', 'children']) };
+  assert.equal(readStoredTrees(same).other, undefined);
+  // Saving either one leaves exactly one behind.
+  const stored = read(doc);
+  const after = merge(doc, answerUpdate(stored, { ...stored, moves: current }, stored));
+  assert.deepEqual([readStoredTrees(after).other, treeDepth(read(after).moves ?? [])], [undefined, 3]);
+});
+
+test('clearing the tree clears the answers even if the caller still holds the old ones', () => {
+  const stored = merge({}, buildPoolFields(puzzle(line(10, 1))).fields);
+  const cleared = buildPoolFields({ ...puzzle(line(10, 1)), moves: [] }).fields;
+  const back = read(merge(stored, cleared));
+  assert.deepEqual([back.moves, back.rightMoves, back.wrongMoves], [undefined, [], []]);
+});
+
+test('answers without a tree neither hide behind an old tree nor contradict it', () => {
+  const stored = merge({}, buildPoolFields(puzzle(line(10, 1))).fields);
+  const pointsOnly = puzzle(undefined, { title: 'New', rightMoves: [{ x: 5, y: 5 }] });
+  // Saved again from a game: the reviewed answers in the pool stay, all of them.
+  const resaved = read(merge(stored, mergeFields(buildPoolFields(pointsOnly).fields, stored)));
+  assert.deepEqual([resaved.title, resaved.rightMoves], ['New', stored.rightMoves]);
+  // Imported as a pack: these are the answers now, so they become the tree.
+  for (const moves of [undefined, []]) {
+    const [imported] = readPuzzleList(JSON.stringify([{ ...pointsOnly, moves }])).puzzles;
+    const back = read(merge(stored, mergeFields(buildPoolFields(imported).fields, stored)));
+    assert.deepEqual(back.moves?.map((n) => [n.x, n.y, n.outcome]), [[5, 5, 'right']]);
+  }
+});
+
+test('saving answers writes nothing else and refuses to overwrite newer ones', () => {
+  const opened = read(merge({}, buildPoolFields(puzzle(line(2, 1))).fields));
+  const edited = { ...opened, title: 'not meant to be saved', ...puzzle(line(12, 2)) };
+  const patch = answerUpdate(opened, edited, opened);
+  assert.deepEqual(Object.keys(patch).sort(), ['moves', 'movesJson', 'rightMoves', 'wrongMoves']);
+  const conflict = (stored: AuthorDraftPuzzle | null, reason: string) =>
+    assert.throws(
+      () => answerUpdate(opened, edited, stored),
+      (err: unknown) => err instanceof PoolConflictError && err.reason === reason
+    );
+  // Only a deep comment differs, and only the first moves are equal.
+  const other = structuredClone(opened);
+  other.moves![0].children[0].comment = 'by somebody else';
+  conflict(other, 'changed');
+  conflict({ ...opened, toPlay: 'W' }, 'changed');
+  conflict(null, 'deleted');
+  // Another teacher's new tags are no conflict.
+  assert.doesNotThrow(() => answerUpdate(opened, edited, { ...opened, stage: '布局', title: 'Renamed' }));
+});
+
+test('saving tags writes only the changed ones and really removes cleared ones', () => {
+  const before = read(merge({}, buildPoolFields(
+    puzzle(line(2, 1), { stage: '中盘', topic: ['死活'], explanation: 'old', levels: ['1d-3d'] })
+  ).fields));
+  const patch = tagUpdate(before, { ...before, stage: undefined, explanation: undefined, objective: 'new', moves: [] });
+  assert.deepEqual(patch, { stage: REMOVE_FIELD, explanation: REMOVE_FIELD, objective: 'new' });
+  assert.deepEqual(tagUpdate(before, { ...before }), {});
+});
+
+test('the side to move belongs to the identity of a position', () => {
+  const white = { ...puzzle(line(1, 1)), toPlay: 'W' as const, moves: [], rightMoves: [], wrongMoves: [] };
+  assert.throws(
+    () => planPoolWrites([white], new Map([['book-x-0001', puzzle(line(1, 1))]])),
+    (err: unknown) => err instanceof PoolSaveError && err.problems[0].reason === 'different_position'
+  );
+});
+
+test('a document created by somebody else during the import is noticed before writing', async () => {
+  const plan = planPoolWrites(['a', 'b', 'c'].map((id) => puzzle(line(1, 1), { id })), new Map());
+  const same = puzzle(line(3, 1), { id: 'b' });
+  assert.deepEqual(recheckWrites(plan, new Map([['b', same]])).map((w) => w.isNew), [true, false, true]);
+  const taken = new Map([['b', { ...same, toPlay: 'W' }]]);
+  let error: unknown;
+  try {
+    await commitBatches(splitIntoBatches(plan, 1), async (batch) => void recheckWrites(batch, taken));
+  } catch (err: unknown) {
+    error = err;
+  }
+  assert.ok(error instanceof PoolSaveError);
+  assert.deepEqual([error.savedCount, error.unsavedIds, error.problems.map((p) => p.docId)], [1, ['b', 'c'], ['b']]);
+  // One document IS stored, so no language may claim that nothing was.
+  assert.doesNotMatch(describePoolSaveError(error, 'zh'), /没有写入/);
+  assert.doesNotMatch(describePoolSaveError(error, 'en'), /Nothing/);
+  assert.doesNotMatch(describePoolSaveError(error, 'de'), /Nichts/);
+});
+
+test('an interrupted levelling says what to do, not "import again"', async () => {
+  const ids = Array.from({ length: 5 }, (_, i) => ({ docId: `p${i}` }));
+  let error: unknown;
+  try {
+    await commitBatches([ids.slice(0, 3), ids.slice(3)], async (b) => { if (b[0].docId === 'p3') throw new Error('offline'); }, undefined, 'level');
+  } catch (err: unknown) {
+    error = err;
+  }
+  assert.ok(error instanceof PoolSaveError && error.savedCount === 3 && error.unsavedIds.length === 2);
+  assert.match(describePoolSaveError(error, 'zh'), /定级中断.*已更新 3 题.*2 题未更新/);
+  assert.doesNotMatch(describePoolSaveError(error, 'en'), /[Ii]mport/);
+  assert.doesNotMatch(describePoolSaveError(error, 'de'), /importieren/);
 });
 
 test('an import is checked completely before anything is written', () => {
@@ -98,9 +211,9 @@ test('an import is checked completely before anything is written', () => {
   }));
   const other = puzzle(line(2, 1), { id: 'taken' });
   const existing = new Map([
-    ['taken', { boardSize: 19, stones: [{ x: 0, y: 0, color: 'B' }] }],
+    ['taken', { boardSize: 19, toPlay: 'B', stones: [{ x: 0, y: 0, color: 'B' }] }],
     // Same position, stones listed in another order: a normal update.
-    ['known', { boardSize: 19, stones: [{ color: 'B', y: 2, x: 1 }, { color: 'W', y: 18, x: 18 }] }],
+    ['known', { boardSize: 19, toPlay: 'B', stones: [{ color: 'B', y: 2, x: 1 }, { color: 'W', y: 18, x: 18 }] }],
   ]);
   const known = puzzle(line(2, 1), { id: 'known', stones: [{ x: 18, y: 18, color: 'W' }, { x: 1, y: 2, color: 'B' }] });
   let error: unknown;

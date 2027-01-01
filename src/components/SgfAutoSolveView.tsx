@@ -55,6 +55,7 @@ import {
   indexedDbBackend,
   localStorageBackend,
 } from '../lib/checkpointStore';
+import { importIssueText } from '../lib/importIssue';
 import { describePoolSaveError } from '../lib/poolPayload';
 import { playStoneClick } from '../lib/stoneSound';
 import { saveBatchToPool } from '../services/poolService';
@@ -72,7 +73,11 @@ import type {
   VariationMoveNode,
 } from '../types/puzzle';
 
-type SolveStatus = 'pending' | 'solving' | 'solved' | 'error';
+/** 'review': there are answers, but none is confirmed as right yet. */
+type SolveStatus = 'pending' | 'solving' | 'solved' | 'review' | 'error';
+
+const statusOf = (moves: readonly VariationMoveNode[]): SolveStatus =>
+  hasRightAnswer(moves) ? 'solved' : moves.length > 0 ? 'review' : 'pending';
 
 interface AutoSolveQueueItem {
   parsed: ParsedSgfSolveItem;
@@ -104,7 +109,7 @@ function withAnswers(item: AutoSolveQueueItem, moves: VariationMoveNode[]): Auto
     ...item,
     moves,
     candidates: candidatesFromTree(item.parsed.boardSize, moves, item.candidates),
-    status: moves.length > 0 ? 'solved' : 'pending',
+    status: statusOf(moves),
     errorMsg: null,
   };
 }
@@ -119,14 +124,14 @@ function bookAnswerMoves(parsed: ParsedSgfSolveItem): string[] {
 }
 
 function importRemarks(
-  locale: string,
+  locale: 'zh' | 'en' | 'de',
   invalid: readonly { index: number; reason: string }[],
   suspectedTitle: string | undefined,
   statedTitle: string
 ): string {
   const parts: string[] = [];
   if (invalid.length > 0) {
-    const first = `#${invalid[0].index}: ${invalid[0].reason}`;
+    const first = `#${invalid[0].index}: ${importIssueText(invalid[0].reason, locale)}`;
     parts.push(
       locale === 'zh'
         ? `⚠️ 有 ${invalid.length} 题损坏或编号重复，未载入（${first}）。`
@@ -188,11 +193,7 @@ function upgradeSavedItem(item: AutoSolveQueueItem, position: number): AutoSolve
     ...answers,
     collectionIndex: item.collectionIndex ?? position + 1,
     status:
-      item.status === 'solving' || item.status === 'solved'
-        ? answers.moves.length > 0
-          ? 'solved'
-          : 'pending'
-        : item.status,
+      item.status === 'solving' || item.status === 'solved' ? statusOf(answers.moves) : item.status,
   };
 }
 
@@ -209,6 +210,8 @@ interface CheckpointPayload {
   collectionDesc?: string;
   licenseScope?: CollectionLicenseScope;
   items?: AutoSolveQueueItem[];
+  /** Highest number ever given out in this book, even if that problem was removed. */
+  lastIndex?: number;
 }
 
 const checkpointStore = createCheckpointStore<CheckpointPayload>(
@@ -369,6 +372,8 @@ export function SgfAutoSolveView() {
   const [pickingBox, setPickingBox] = useState(false);
   const [boxAnchor, setBoxAnchor] = useState<{ x: number; y: number } | null>(null);
   const [backendMissingLocalLock, setBackendMissingLocalLock] = useState(false);
+  /** Numbers up to this one were given out already; they are never used for another problem. */
+  const [lastIndex, setLastIndex] = useState(0);
   const [saveState, setSaveState] = useState<'none' | 'pending' | 'saved' | 'failed'>('none');
   // Until the last checkpoint is back, nothing may be loaded on top of it.
   const [restoring, setRestoring] = useState(true);
@@ -496,12 +501,15 @@ export function SgfAutoSolveView() {
           setLicenseScope(saved.licenseScope);
         }
         setItems(restored);
+        setLastIndex(Math.max(saved.lastIndex ?? 0, lastCollectionIndex(restored)));
         setSelectedId(restored[0]?.parsed.id ?? null);
         const solvedCnt = restored.filter((x) => x.status === 'solved').length;
         setFeedback(
           locale === 'zh'
             ? `已自动恢复上次暂存的题集「${saved.collectionTitle || '未命名题集'}」（已标注 ${solvedCnt}/${restored.length} 题）。`
-            : `Restored auto-saved collection "${saved.collectionTitle || 'Untitled'}" (${solvedCnt}/${restored.length} solved).`
+            : locale === 'de'
+              ? `Zwischengespeicherte Sammlung „${saved.collectionTitle || 'Ohne Titel'}“ wiederhergestellt (${solvedCnt}/${restored.length} mit richtiger Antwort).`
+              : `Restored auto-saved collection "${saved.collectionTitle || 'Untitled'}" (${solvedCnt}/${restored.length} solved).`
         );
       } catch {
         checkpointRestoredRef.current = true;
@@ -516,6 +524,16 @@ export function SgfAutoSolveView() {
   // The work still to be saved. Kept in a ref so that leaving the page can save it at once.
   const pendingSaveRef = useRef<CheckpointPayload | null>(null);
   const solvedSinceSaveRef = useRef(0);
+  /** Whether the browser holds (or is about to hold) a copy of a collection. */
+  const hasCopyRef = useRef(false);
+
+  /** Forgets the saved copy, also one that is still waiting to be written. */
+  const discardCopy = useCallback(() => {
+    pendingSaveRef.current = null;
+    hasCopyRef.current = false;
+    setSaveState('none');
+    void checkpointStore.clear();
+  }, []);
 
   const savePending = useCallback(async () => {
     const payload = pendingSaveRef.current;
@@ -523,18 +541,28 @@ export function SgfAutoSolveView() {
     pendingSaveRef.current = null;
     solvedSinceSaveRef.current = 0;
     const savedAt = await checkpointStore.save(payload);
-    // Newer changes may have arrived meanwhile; then the state is still "pending".
-    if (!pendingSaveRef.current) setSaveState(savedAt === null ? 'failed' : 'saved');
+    // Newer changes may have arrived meanwhile, or the collection was cleared.
+    if (pendingSaveRef.current || !hasCopyRef.current) return;
+    // Nothing was stored: keep the work, so that leaving the page tries once more.
+    if (savedAt === null) pendingSaveRef.current = payload;
+    setSaveState(savedAt === null ? 'failed' : 'saved');
   }, []);
 
   useEffect(() => {
-    if (!checkpointRestoredRef.current || items.length === 0) return;
+    if (!checkpointRestoredRef.current) return;
+    if (items.length === 0) {
+      // The last problem was removed. Keeping the old copy would bring it back later.
+      if (hasCopyRef.current) discardCopy();
+      return;
+    }
+    hasCopyRef.current = true;
     pendingSaveRef.current = {
       collectionTitle,
       collectionId,
       collectionAuthor,
       collectionDesc,
       licenseScope,
+      lastIndex,
       items: items.map((it) => ({
         ...it,
         parsed: { ...it.parsed, rawSgf: '' },
@@ -559,7 +587,9 @@ export function SgfAutoSolveView() {
     collectionAuthor,
     collectionDesc,
     licenseScope,
+    lastIndex,
     savePending,
+    discardCopy,
   ]);
 
   // Leaving the tab, the page or this view must not lose the last changes.
@@ -661,6 +691,7 @@ export function SgfAutoSolveView() {
         statusPending: 'Offen',
         statusSolving: 'Läuft…',
         statusSolved: 'Gelöst ✓',
+        statusReview: 'Berechnet, aber noch keine richtige Antwort bestätigt',
         statusError: 'Fehler',
         solveOneBtn: 'Diese Aufgabe mit KataGo lösen',
         reSolveOneBtn: 'Neu berechnen',
@@ -723,6 +754,7 @@ export function SgfAutoSolveView() {
         statusPending: 'Pending',
         statusSolving: 'Solving…',
         statusSolved: 'Solved ✓',
+        statusReview: 'Analysed, but no correct answer confirmed yet',
         statusError: 'Error',
         solveOneBtn: 'Solve This Problem with KataGo',
         reSolveOneBtn: 'Re-run KataGo',
@@ -784,6 +816,7 @@ export function SgfAutoSolveView() {
       statusPending: '待标注',
       statusSolving: '计算中…',
       statusSolved: '已标注 ✓',
+      statusReview: '有分析，还没有确认正解',
       statusError: '失败',
       solveOneBtn: '⚡ 用 KataGo 跑这一题答案',
       reSolveOneBtn: '🔄 重跑这一题',
@@ -879,7 +912,9 @@ export function SgfAutoSolveView() {
       setFeedback(
         locale === 'zh'
           ? '所选文件中未找到 .sgf 文件。'
-          : 'No .sgf files found in selection.'
+          : locale === 'de'
+            ? 'In der Auswahl sind keine .sgf-Dateien.'
+            : 'No .sgf files found in selection.'
       );
       return;
     }
@@ -896,11 +931,11 @@ export function SgfAutoSolveView() {
       try {
         const result = parseSgfCollectionText(relName, await readSgfFileWithEncoding(file));
         for (const failed of result.failedChildren) {
-          errors.push(`${file.name} #${failed.index}: ${failed.reason}`);
+          errors.push(`${file.name} #${failed.index}: ${importIssueText(failed.reason, locale)}`);
         }
         parsedFiles.push({ relName, result });
       } catch (err: unknown) {
-        errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Invalid SGF'}`);
+        errors.push(`${file.name}: ${importIssueText(err, locale)}`);
         parsedFiles.push({ relName, result: null });
       }
     }
@@ -946,7 +981,7 @@ export function SgfAutoSolveView() {
     const added: AutoSolveQueueItem[] = [];
     const baseCount = startingFresh ? 0 : items.length;
     // Unreadable problems keep their number too, so repairing one later shifts nothing.
-    let nextIndex = startingFresh ? 0 : lastCollectionIndex(items);
+    let nextIndex = startingFresh ? 0 : lastIndex;
 
     for (const { result: collectionResult } of parsedFiles) {
       if (!collectionResult) {
@@ -971,6 +1006,7 @@ export function SgfAutoSolveView() {
       });
       nextIndex += collectionResult.problemCount;
     }
+    setLastIndex(nextIndex);
 
     // Fallback: infer book title from first problem's classical title (e.g. "官子谱上卷第1题" -> "官子谱")
     if (!effectiveTitle && added.length > 0) {
@@ -1019,7 +1055,9 @@ export function SgfAutoSolveView() {
       setFeedback(
         locale === 'zh'
           ? `已按编号顺序载入 ${added.length} 题到当前题集（共 ${baseCount + added.length} 题）。`
-          : `Loaded ${added.length} SGF problem(s) in numeric order.`
+          : locale === 'de'
+            ? `${added.length} Aufgabe(n) in Nummernfolge geladen (insgesamt ${baseCount + added.length}).`
+            : `Loaded ${added.length} SGF problem(s) in numeric order.`
       );
     }
   }
@@ -1036,7 +1074,8 @@ export function SgfAutoSolveView() {
     if (!file) return;
     try {
       const text = await file.text();
-      const { meta, problems, invalid, suspectedTitle } = parseCollectionExportJson(text);
+      const { meta, problems, invalid, suspectedTitle, lastIndex: highest } =
+        parseCollectionExportJson(text);
       if (items.length > 0 && (await askReplace(problems.length, false)) !== 'replace') return;
       setVolumeLevelMap({});
       setCheckedIds(new Set());
@@ -1072,7 +1111,7 @@ export function SgfAutoSolveView() {
           stage: p.stage,
           topics: p.topics,
           customFocusBox: p.focusBox ?? null,
-          status: p.moves.length > 0 ? 'solved' : 'pending',
+          status: statusOf(p.moves),
           errorMsg: null,
           kataResult: p.engine
             ? {
@@ -1098,19 +1137,20 @@ export function SgfAutoSolveView() {
       });
 
       setItems(restored);
+      setLastIndex(highest);
       const firstPending = restored.find((x) => x.status === 'pending');
       setSelectedId((firstPending ?? restored[0])?.parsed.id ?? null);
       const solvedCnt = restored.filter((x) => x.status === 'solved').length;
       setFeedback(
         (locale === 'zh'
-          ? `已恢复题集「${meta.title}」：共 ${restored.length} 题（已标注 ${solvedCnt} 题，待跑 ${restored.length - solvedCnt} 题）。`
-          : `Resumed collection "${meta.title}": ${solvedCnt}/${restored.length} already solved.`)
+          ? `已恢复题集「${meta.title}」：共 ${restored.length} 题（已标注 ${solvedCnt} 题，其余 ${restored.length - solvedCnt} 题还没有正解）。`
+          : locale === 'de'
+            ? `Sammlung „${meta.title}“ geladen: ${solvedCnt} von ${restored.length} mit richtiger Antwort.`
+            : `Resumed collection "${meta.title}": ${solvedCnt}/${restored.length} already solved.`)
           + importRemarks(locale, invalid, suspectedTitle, meta.title)
       );
     } catch (err: unknown) {
-      setFeedback(
-        err instanceof Error ? err.message : 'Failed to parse collection JSON.'
-      );
+      setFeedback(importIssueText(err, locale));
     }
   }
 
@@ -1133,9 +1173,10 @@ export function SgfAutoSolveView() {
         createQueueItem(
           parsed,
           collectionTitle.trim(),
-          lastCollectionIndex(items) + collectionResult.ordinals[idx]
+          lastIndex + collectionResult.ordinals[idx]
         )
       );
+      setLastIndex(lastIndex + collectionResult.problemCount);
       if (nextItems.length > 0) {
         setItems((prev) => [...prev, ...nextItems]);
         setSelectedId(nextItems[0].parsed.id);
@@ -1146,13 +1187,13 @@ export function SgfAutoSolveView() {
         nextItems.length > 1
           ? locale === 'zh'
             ? `已从粘贴内容中拆出 ${nextItems.length} 道题目加入当前题集！`
-            : `Loaded ${nextItems.length} problems from pasted SGF!`
+            : locale === 'de'
+              ? `${nextItems.length} Aufgaben aus dem eingefügten SGF geladen.`
+              : `Loaded ${nextItems.length} problems from pasted SGF!`
           : null
       );
     } catch (err: unknown) {
-      setFeedback(
-        err instanceof Error ? err.message : 'Could not parse SGF text.'
-      );
+      setFeedback(importIssueText(err, locale));
     }
   }
 
@@ -1260,7 +1301,7 @@ export function SgfAutoSolveView() {
       if (err instanceof DOMException && err.name === 'AbortError') {
         updateItem(itemId, (cur) => ({
           ...cur,
-          status: cur.moves.length > 0 ? 'solved' : 'pending',
+          status: statusOf(cur.moves),
         }));
         return false;
       }
@@ -1314,7 +1355,9 @@ export function SgfAutoSolveView() {
     setFeedback(
       locale === 'zh'
         ? `批量解答完成：成功 ${okCount} / ${selectedTargets.length} 题。可点击右上角「导出」生成 Fun with Tsumego JSON 或 SGF。`
-        : `Batch complete: solved ${okCount} / ${selectedTargets.length} problems.`
+        : locale === 'de'
+          ? `Fertig: ${okCount} von ${selectedTargets.length} Aufgaben berechnet.`
+          : `Batch complete: solved ${okCount} / ${selectedTargets.length} problems.`
     );
   }
 
@@ -1412,7 +1455,9 @@ export function SgfAutoSolveView() {
     const confirmMsg =
       locale === 'zh'
         ? `确定将 ${poolCandidates.length} 道已标注题目作为独立题包「${cleanTitle}」收录到「1. 题库池 → 📚 经典死活名谱」吗？（不会与实战精选或学院原创混淆）`
-        : `Import ${poolCandidates.length} solved problem(s) as independent pack "${cleanTitle}" into Classical Books?`;
+        : locale === 'de'
+          ? `${poolCandidates.length} Aufgabe(n) als eigenes Buchpaket „${cleanTitle}“ in den Aufgabenpool übernehmen?`
+          : `Import ${poolCandidates.length} solved problem(s) as independent pack "${cleanTitle}" into Classical Books?`;
     if (!window.confirm(confirmMsg)) return;
 
     setImportingToPool(true);
@@ -1490,7 +1535,9 @@ export function SgfAutoSolveView() {
         setFeedback(
           locale === 'zh'
             ? '还没有可导出的有效已标注题目（需至少含 1 条正解），请先运行 KataGo 标注答案。'
-            : 'No valid solved problems available to export yet.'
+            : locale === 'de'
+              ? 'Noch keine Aufgabe mit richtiger Antwort zum Exportieren.'
+              : 'No valid solved problems available to export yet.'
         );
         return;
       }
@@ -1500,7 +1547,9 @@ export function SgfAutoSolveView() {
       setFeedback(
         locale === 'zh'
           ? `已导出 Fun with Tsumego 原生 JSON 题包「${fileName}」（${kb} KB，共 ${puzzles.length} 题${skipped > 0 ? `，跳过 ${skipped} 道无有效正解题` : ''}，可直接拖入 Fun with Tsumego 导入）。`
-          : `Exported Fun with Tsumego pack "${fileName}" (${kb} KB · ${puzzles.length} puzzles${skipped > 0 ? `, ${skipped} skipped` : ''}).`
+          : locale === 'de'
+            ? `Aufgabenpaket „${fileName}“ exportiert (${kb} KB, ${puzzles.length} Aufgaben${skipped > 0 ? `, ${skipped} ohne richtige Antwort ausgelassen` : ''}).`
+            : `Exported Fun with Tsumego pack "${fileName}" (${kb} KB · ${puzzles.length} puzzles${skipped > 0 ? `, ${skipped} skipped` : ''}).`
       );
       return;
     }
@@ -1509,13 +1558,16 @@ export function SgfAutoSolveView() {
       meta,
       items,
       onlySolved: false,
+      lastIndex,
       locale,
     });
     if (payload.problems.length === 0) {
       setFeedback(
         locale === 'zh'
           ? '还没有可导出的题目。'
-          : 'No problems available to export yet.'
+          : locale === 'de'
+            ? 'Noch keine Aufgaben zum Exportieren.'
+            : 'No problems available to export yet.'
       );
       return;
     }
@@ -1525,7 +1577,9 @@ export function SgfAutoSolveView() {
     setFeedback(
       locale === 'zh'
         ? `已导出进度存档「${fileName}」（${kb} KB，共 ${payload.problems.length} 题，已标注 ${payload.collection.solvedCount} 题，可随时导入续跑）。`
-        : `Exported progress "${fileName}" (${kb} KB · ${payload.problems.length} problems, ${payload.collection.solvedCount} solved).`
+        : locale === 'de'
+          ? `Fortschritt „${fileName}“ exportiert (${kb} KB, ${payload.problems.length} Aufgaben, ${payload.collection.solvedCount} mit richtiger Antwort).`
+          : `Exported progress "${fileName}" (${kb} KB · ${payload.problems.length} problems, ${payload.collection.solvedCount} solved).`
     );
   }
 
@@ -1547,7 +1601,9 @@ export function SgfAutoSolveView() {
       setFeedback(
         locale === 'zh'
           ? '还没有已标注的题目可导出 SGF。'
-          : 'No solved problems to export as SGF yet.'
+          : locale === 'de'
+            ? 'Noch keine Aufgabe mit richtiger Antwort für den SGF-Export.'
+            : 'No solved problems to export as SGF yet.'
       );
       return;
     }
@@ -1556,8 +1612,10 @@ export function SgfAutoSolveView() {
     const kb = (bytes / 1024).toFixed(1);
     setFeedback(
       locale === 'zh'
-        ? `已导出标准 SGF 题集「${fileName}」（${kb} KB，共 ${count} 题，含 RIGHT/WRONG 完整变化树）。`
-        : `Exported standard SGF collection "${fileName}" (${kb} KB · ${count} problems).`
+        ? `已导出标准 SGF 题集「${fileName}」（${kb} KB，共 ${count} 题）。要再导入，请用 JSON：SGF 不含编号、级别和标签。`
+        : locale === 'de'
+          ? `SGF-Sammlung „${fileName}“ exportiert (${kb} KB, ${count} Aufgaben). Zum Wiedereinlesen bitte JSON verwenden: SGF enthält keine IDs, Stufen und Tags.`
+          : `Exported SGF collection "${fileName}" (${kb} KB · ${count} problems). To import again use JSON: SGF carries no IDs, levels or tags.`
     );
   }
 
@@ -1997,7 +2055,7 @@ export function SgfAutoSolveView() {
         x: orig.firstX,
         y: orig.firstY,
         label: locale === 'zh' ? '原' : 'O',
-        outcome: orig.hintOutcome === 'wrong' ? 'wrong' : 'right',
+        outcome: orig.hintOutcome,
       });
     }
     return markers;
@@ -2032,11 +2090,9 @@ export function SgfAutoSolveView() {
   }, [activeItem, showFullBoard, activeFocusBox]);
 
   const pendingCount = items.filter(
-    (it) => it.status === 'pending' || it.status === 'error'
+    (it) => it.status !== 'solved' && it.status !== 'solving'
   ).length;
-  const solvedCount = items.filter(
-    (it) => it.status === 'solved' && it.moves.length > 0
-  ).length;
+  const solvedCount = items.filter((it) => it.status === 'solved').length;
 
   const comparisonStats = useMemo(() => {
     let withOriginal = 0;
@@ -2400,8 +2456,9 @@ export function SgfAutoSolveView() {
                                 : `Clear the collection "${name}"?\n\n${items.length} problems, ${solvedCount} of them with answers. This cannot be undone.\nIf you have no backup, cancel and export the progress JSON first.`
                           );
                           if (!sure) return;
-                          pendingSaveRef.current = null;
+                          discardCopy();
                           setItems([]);
+                          setLastIndex(0);
                           setSelectedId(null);
                           setCheckedIds(new Set());
                           setCollectionTitle('');
@@ -2411,8 +2468,6 @@ export function SgfAutoSolveView() {
                           setVolumeLevelMap({});
                           setLevelAppliedNotice(null);
                           setFeedback(null);
-                          setSaveState('none');
-                          void checkpointStore.clear();
                         }}
                         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-red-600 hover:bg-red-50"
                       >
@@ -2529,10 +2584,10 @@ export function SgfAutoSolveView() {
                       </p>
                       <p className="text-[10px] text-stone-500">
                         {locale === 'zh'
-                          ? '用于 MultiGo / Sabaki；Fun with Tsumego 仅读首题'
+                          ? '用于 MultiGo / Sabaki；不含编号、级别和标签，再导入请用 JSON'
                           : locale === 'de'
-                            ? 'Für MultiGo / Sabaki; Fun with Tsumego liest nur die erste Aufgabe'
-                            : 'For MultiGo / Sabaki; Fun with Tsumego reads only the first problem'}
+                            ? 'Für MultiGo / Sabaki; ohne IDs, Stufen und Tags, zum Wiedereinlesen JSON nehmen'
+                            : 'For MultiGo / Sabaki; no IDs, levels or tags, use JSON to import again'}
                       </p>
                     </div>
                   </button>
@@ -2549,12 +2604,16 @@ export function SgfAutoSolveView() {
                       <p className="text-xs font-semibold text-stone-900">
                         {locale === 'zh'
                           ? `保存进度存档 JSON (${items.length})`
-                          : `Save Progress JSON (${items.length})`}
+                          : locale === 'de'
+                            ? `Fortschritt als JSON sichern (${items.length})`
+                            : `Save Progress JSON (${items.length})`}
                       </p>
                       <p className="text-[10px] text-stone-500">
                         {locale === 'zh'
                           ? '含未标注题目，下次可断点续跑'
-                          : 'Full state to resume solving later'}
+                          : locale === 'de'
+                            ? 'Mit allen offenen Aufgaben, zum späteren Weiterarbeiten'
+                            : 'Full state to resume solving later'}
                       </p>
                     </div>
                   </button>
@@ -3373,6 +3432,8 @@ export function SgfAutoSolveView() {
                 const statusDot =
                   it.status === 'solved'
                     ? 'bg-emerald-500'
+                    : it.status === 'review'
+                      ? 'bg-sky-500'
                     : it.status === 'solving'
                       ? 'bg-amber-500 animate-pulse'
                       : it.status === 'error'
@@ -3409,6 +3470,8 @@ export function SgfAutoSolveView() {
                       title={
                         it.status === 'solved'
                           ? L.statusSolved
+                          : it.status === 'review'
+                            ? L.statusReview
                           : it.status === 'solving'
                             ? L.statusSolving
                             : it.status === 'error'

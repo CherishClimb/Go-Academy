@@ -64,9 +64,9 @@ test('extractCandidatesFromKataGo classifies #1 and close #2 as right, large dro
     { x: 3, y: 2, color: 'W' as const },
   ];
   const cands = extractCandidatesFromKataGo(9, stones, 'B', [
-    { gtp: 'D6', x: 3, y: 3, winrate: 95.0, scoreLead: 12.0, pv: ['D6', 'E7', 'D8'] },
-    { gtp: 'E7', x: 4, y: 2, winrate: 93.2, scoreLead: 11.1, pv: ['E7', 'D6'] },
-    { gtp: 'C6', x: 2, y: 3, winrate: 42.0, scoreLead: -4.5, pv: ['C6', 'D6'] },
+    { gtp: 'D6', x: 3, y: 3, winrate: 95.0, scoreLead: 12.0, verified: true, pv: ['D6', 'E7', 'D8'] },
+    { gtp: 'E7', x: 4, y: 2, winrate: 93.2, scoreLead: 11.1, verified: true, pv: ['E7', 'D6'] },
+    { gtp: 'C6', x: 2, y: 3, winrate: 42.0, scoreLead: -4.5, verified: true, pv: ['C6', 'D6'] },
   ]);
   assert.equal(cands.length, 3);
   assert.equal(cands[0].outcome, 'right');
@@ -86,8 +86,8 @@ test('buildDraftFromSolvedCandidates builds moves tree + rightMoves/wrongMoves +
     blackScoreLead: 9.2,
     toPlay: 'B',
     bestMoves: [
-      { gtp: 'S17', x: 17, y: 2, winrate: 92.4, scoreLead: 11.5, pv: ['S17', 'S18', 'R18'] },
-      { gtp: 'O17', x: 13, y: 2, winrate: 55.0, scoreLead: 1.0, pv: ['O17', 'S17'] },
+      { gtp: 'S17', x: 17, y: 2, winrate: 92.4, scoreLead: 11.5, verified: true, pv: ['S17', 'S18', 'R18'] },
+      { gtp: 'O17', x: 13, y: 2, winrate: 55.0, scoreLead: 1.0, verified: true, pv: ['O17', 'S17'] },
     ],
     ownershipMap: null,
     visits: 60,
@@ -133,8 +133,8 @@ test('buildCollectionExport and parseCollectionExportJson round-trip non-origina
     blackScoreLead: 9.2,
     toPlay: 'B',
     bestMoves: [
-      { gtp: 'S17', x: 17, y: 2, winrate: 92.4, scoreLead: 11.5, pv: ['S17', 'S18', 'R18'] },
-      { gtp: 'O17', x: 13, y: 2, winrate: 55.0, scoreLead: 1.0, pv: ['O17', 'S17'] },
+      { gtp: 'S17', x: 17, y: 2, winrate: 92.4, scoreLead: 11.5, verified: true, pv: ['S17', 'S18', 'R18'] },
+      { gtp: 'O17', x: 13, y: 2, winrate: 55.0, scoreLead: 1.0, verified: true, pv: ['O17', 'S17'] },
     ],
     ownershipMap: null,
     visits: 220,
@@ -235,6 +235,7 @@ test('extractCandidatesFromKataGo & buildCollectionExport preserve dual-defense 
         y: 2,
         winrate: 94.0,
         scoreLead: 12.0,
+        verified: true,
         pv: ['S17', 'S18', 'R18'],
         extraPvs: [['S17', 'R18', 'S18']],
       },
@@ -244,6 +245,7 @@ test('extractCandidatesFromKataGo & buildCollectionExport preserve dual-defense 
         y: 2,
         winrate: 36.0,
         scoreLead: -5.5,
+        verified: true,
         pv: ['O17', 'S17', 'S18', 'R18'],
         deepRefuted: true,
       },
@@ -334,8 +336,8 @@ test('extractOriginalSgfBranches and compareOriginalWithKataGo detect matches an
   assert.equal(item.originalBranches?.[1].hintOutcome, 'wrong');
 
   const matchingCands = extractCandidatesFromKataGo(19, item.stones, 'B', [
-    { gtp: 'S17', x: 17, y: 2, winrate: 94, scoreLead: 12, pv: ['S17', 'S18'] },
-    { gtp: 'O17', x: 13, y: 2, winrate: 40, scoreLead: -5, pv: ['O17', 'S17'] },
+    { gtp: 'S17', x: 17, y: 2, winrate: 94, scoreLead: 12, verified: true, pv: ['S17', 'S18'] },
+    { gtp: 'O17', x: 13, y: 2, winrate: 40, scoreLead: -5, verified: true, pv: ['O17', 'S17'] },
   ]);
   assert.equal(
     compareOriginalWithKataGo(item.originalBranches, matchingCands).verdict,
@@ -343,8 +345,8 @@ test('extractOriginalSgfBranches and compareOriginalWithKataGo detect matches an
   );
 
   const differingCands = extractCandidatesFromKataGo(19, item.stones, 'B', [
-    { gtp: 'O17', x: 13, y: 2, winrate: 95, scoreLead: 14, pv: ['O17', 'S17'] },
-    { gtp: 'S17', x: 17, y: 2, winrate: 60, scoreLead: 2, pv: ['S17', 'O17'] },
+    { gtp: 'O17', x: 13, y: 2, winrate: 95, scoreLead: 14, verified: true, pv: ['O17', 'S17'] },
+    { gtp: 'S17', x: 17, y: 2, winrate: 60, scoreLead: 2, verified: true, pv: ['S17', 'O17'] },
   ]);
   const cmp = compareOriginalWithKataGo(item.originalBranches, differingCands);
   assert.equal(cmp.verdict, 'diff');
@@ -448,8 +450,8 @@ test('buildSolvedCollectionSgf emits standard FF[4] SGF with RIGHT and WRONG lea
   const sgf = '(;FF[4]GM[1]CA[UTF-8]SZ[19]PL[B]AB[qd][pe][qe]AW[pd][pc][qc])';
   const item = parseUnansweredSgfItem('001.sgf', sgf);
   const cands = extractCandidatesFromKataGo(19, item.stones, 'B', [
-    { gtp: 'S17', x: 17, y: 2, winrate: 94, scoreLead: 12, pv: ['S17', 'S18'] },
-    { gtp: 'O17', x: 13, y: 2, winrate: 40, scoreLead: -5, pv: ['O17', 'S17'] },
+    { gtp: 'S17', x: 17, y: 2, winrate: 94, scoreLead: 12, verified: true, pv: ['S17', 'S18'] },
+    { gtp: 'O17', x: 13, y: 2, winrate: 40, scoreLead: -5, verified: true, pv: ['O17', 'S17'] },
   ]);
   const res = buildSolvedCollectionSgf({
     meta: {
@@ -482,8 +484,8 @@ test('buildFunWithTsumegoExport emits canonical Fun with Tsumego JSON array with
   const sgf = '(;FF[4]GM[1]CA[UTF-8]SZ[19]PL[B]AB[qd][pe][qe]AW[pd][pc][qc])';
   const item = parseUnansweredSgfItem('001.sgf', sgf);
   const cands = extractCandidatesFromKataGo(19, item.stones, 'B', [
-    { gtp: 'S17', x: 17, y: 2, winrate: 94, scoreLead: 12, pv: ['S17', 'S18', 'R18'] },
-    { gtp: 'O17', x: 13, y: 2, winrate: 40, scoreLead: -5, pv: ['O17', 'S17'] },
+    { gtp: 'S17', x: 17, y: 2, winrate: 94, scoreLead: 12, verified: true, pv: ['S17', 'S18', 'R18'] },
+    { gtp: 'O17', x: 13, y: 2, winrate: 40, scoreLead: -5, verified: true, pv: ['O17', 'S17'] },
   ]);
 
   const { puzzles, skipped } = buildFunWithTsumegoExport({
@@ -648,7 +650,7 @@ test('buildDraftFromSolvedCandidates uses deterministic book IDs and preserves c
     '(;FF[4]GM[1]SZ[19]PL[W]AB[qd][pe]AW[pd][pc])'
   );
   const cands = extractCandidatesFromKataGo(19, item.stones, 'W', [
-    { gtp: 'S17', x: 17, y: 2, winrate: 60.0, scoreLead: 2.0, pv: ['S17'] },
+    { gtp: 'S17', x: 17, y: 2, winrate: 60.0, scoreLead: 2.0, verified: true, pv: ['S17'] },
   ]);
   const customBox = { minX: 12, maxX: 18, minY: 0, maxY: 6 };
   const draft = buildDraftFromSolvedCandidates({
@@ -670,8 +672,8 @@ test('parseSolvedJsonForPoolImport converts both Fun with Tsumego JSON array and
     '(;FF[4]GM[1]SZ[19]PL[B]AB[qd][pe][qe]AW[pd][pc][qc])'
   );
   const cands = extractCandidatesFromKataGo(19, item.stones, 'B', [
-    { gtp: 'S17', x: 17, y: 2, winrate: 95.0, scoreLead: 8.0, pv: ['S17', 'S18', 'R18'] },
-    { gtp: 'P17', x: 14, y: 2, winrate: 12.0, scoreLead: -10.0, pv: ['P17', 'S17'] },
+    { gtp: 'S17', x: 17, y: 2, winrate: 95.0, scoreLead: 8.0, verified: true, pv: ['S17', 'S18', 'R18'] },
+    { gtp: 'P17', x: 14, y: 2, winrate: 12.0, scoreLead: -10.0, verified: true, pv: ['P17', 'S17'] },
   ]);
   const meta = {
     id: 'guanzipu',
@@ -763,6 +765,12 @@ test('extractCandidatesFromKataGo leaves barely searched moves unknown instead o
   ]);
   assert.deepEqual(byVisits.map((c) => c.outcome), ['unknown', 'right', 'right']);
   assert.equal(byVisits[0].annotation, undefined);
+  // Without visits and without the flag nothing is confirmed, whatever the other figures say.
+  const bare = extractCandidatesFromKataGo(19, stones, 'W', [
+    { gtp: 'T17', x: 18, y: 2, winrate: 95, scoreLead: 2.8, pv: ['T17'] },
+    { gtp: 'S13', x: 17, y: 6, winrate: 20, scoreLead: -9, pv: ['S13'] },
+  ] as unknown as Parameters<typeof extractCandidatesFromKataGo>[3]);
+  assert.deepEqual(bare.map((c) => c.outcome), ['unknown', 'unknown']);
   // The service's own flag decides when it is there.
   const byFlag = extractCandidatesFromKataGo(19, stones, 'W', [
     move('T17', 18, 2, 2.8, 5, false),

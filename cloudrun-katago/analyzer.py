@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from solver_core import GPU_LIMITS, LineReader, exchange, solve_position
+from solver_core import GPU_LIMITS, EngineStalled, LineReader, exchange, send, solve_position, stop_process
 
 from sgf_core import (
     build_board_snapshots,
@@ -72,14 +72,8 @@ class KataGoGpuEngine:
 
     def close(self) -> None:
         if self.proc is not None:
-            try:
-                if self.proc.stdin:
-                    self.proc.stdin.close()
-                self.proc.wait(timeout=3)
-            except Exception:
-                self.proc.kill()
-            finally:
-                self.proc = None
+            stop_process(self.proc)
+            self.proc = None
 
     def _readline_with_timeout(self, deadline: float) -> str:
         assert self._reader
@@ -129,12 +123,15 @@ class KataGoGpuEngine:
                 },
             }
 
-            self.proc.stdin.write(json.dumps(req) + "\n")
-            self.proc.stdin.flush()
-
             results: dict[int, dict[str, Any]] = {}
             expected = set(analyze_turns)
             deadline = time.monotonic() + timeout_sec
+            try:
+                send(self.proc.stdin, [req], deadline)
+            except (EngineStalled, OSError) as exc:
+                tail = "\n".join(list(self.stderr_tail)[-20:])
+                self.close()
+                raise RuntimeError(f"KataGo did not accept the request.\n{tail}") from exc
 
             while len(results) < len(expected):
                 try:
@@ -181,6 +178,9 @@ class KataGoGpuEngine:
             self._qid += 1
             try:
                 answers = exchange(self.proc.stdin, self._reader, f"pos-{self._qid}", queries, timeout_sec)
+            except EngineStalled as exc:
+                self.close()
+                return exc.answers
             except (EOFError, OSError) as exc:
                 tail = "\n".join(list(self.stderr_tail)[-15:])
                 self.close()

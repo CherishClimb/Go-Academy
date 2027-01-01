@@ -8,28 +8,34 @@ import {
   getDocs,
   limit,
   query,
+  runTransaction,
   serverTimestamp,
-  setDoc,
   where,
   writeBatch,
   type Timestamp,
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import type { BookEntry } from '../lib/bookLevels';
-import { classifyPoolSection, normalizeDraftPuzzle } from '../lib/packExport';
+import { classifyPoolSection, normalizeDraftPuzzle, normalizeVariationTree } from '../lib/packExport';
 import {
   answerFields,
+  answerUpdate,
   buildPoolFields,
   byteLength,
   commitBatches,
   MAX_POOL_DOC_BYTES,
+  mergeFields,
   planPoolWrites,
+  PoolConflictError,
   PoolSaveError,
-  readStoredTree,
+  readStoredTrees,
+  recheckWrites,
   REMOVE_FIELD,
   splitIntoBatches,
+  tagUpdate,
   toPoolDocId,
   withoutRemovals,
+  type PlannedWrite,
   type PoolFields,
 } from '../lib/poolPayload';
 import { puzzleHasLevel } from '../lib/puzzleTags';
@@ -39,6 +45,7 @@ import type {
   PuzzleLevel,
   PuzzleSourceCategory,
   PuzzleStage,
+  VariationMoveNode,
 } from '../types/puzzle';
 
 export interface PoolPuzzleDoc extends AuthorDraftPuzzle {
@@ -47,6 +54,8 @@ export interface PoolPuzzleDoc extends AuthorDraftPuzzle {
   updatedBy: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
+  /** A second stored tree that contradicts `moves`. Saving the answers once removes it. */
+  otherMoves?: VariationMoveNode[];
 }
 
 function requireDb() {
@@ -116,13 +125,78 @@ export async function savePuzzleToPool(
     });
   }
   const ref = doc(firestore, 'problemPool', docId);
-  const existing = await getDoc(ref);
-  if (existing.exists()) {
-    await setDoc(ref, toMergePayload(fields, actorUid), { merge: true });
-  } else {
-    await setDoc(ref, toCreatePayload(fields, actorUid));
-  }
+  await runTransaction(firestore, async (tx) => {
+    const existing = await tx.get(ref);
+    if (existing.exists()) tx.update(ref, toMergePayload(mergeFields(fields, existing.data()), actorUid));
+    else tx.set(ref, toCreatePayload(fields, actorUid));
+  });
   return docId;
+}
+
+/** Changes part of one stored puzzle and returns it as it is afterwards. */
+async function updatePuzzle(
+  puzzleId: string,
+  actorUid: string,
+  plan: (stored: PoolPuzzleDoc | null) => PoolFields
+): Promise<PoolPuzzleDoc> {
+  const firestore = requireDb();
+  const ref = doc(firestore, 'problemPool', toPoolDocId(puzzleId));
+  await runTransaction(firestore, async (tx) => {
+    const snap = await tx.get(ref);
+    const fields = plan(snap.exists() ? mapPoolDoc(snap.id, snap.data()) : null);
+    if (byteLength(withoutRemovals(fields)) > MAX_POOL_DOC_BYTES) {
+      throw new PoolSaveError('The variation tree is too large to store.', {
+        problems: [{ docId: ref.id, title: ref.id, reason: 'too_large' }],
+      });
+    }
+    tx.update(ref, toMergePayload(fields, actorUid));
+  });
+  const saved = await getDoc(ref);
+  if (!saved.exists()) throw new PoolConflictError('deleted');
+  return mapPoolDoc(saved.id, saved.data());
+}
+
+/**
+ * Replaces only the answers. Throws PoolConflictError, without writing, when they are no longer
+ * the ones in `basedOn`, which is the version the teacher started from.
+ */
+export function updatePoolAnswers(
+  basedOn: PoolPuzzleDoc,
+  next: AuthorDraftPuzzle,
+  actorUid: string
+): Promise<PoolPuzzleDoc> {
+  return updatePuzzle(basedOn.id, actorUid, (stored) => answerUpdate(basedOn, next, stored));
+}
+
+/** Writes only the tags that differ between `before` and `after`; the answers are never touched. */
+export function updatePoolTags(
+  before: PoolPuzzleDoc,
+  after: AuthorDraftPuzzle,
+  actorUid: string
+): Promise<PoolPuzzleDoc> {
+  return updatePuzzle(before.id, actorUid, (stored) => {
+    if (!stored) throw new PoolConflictError('deleted');
+    return tagUpdate(before, after);
+  });
+}
+
+/** Writes one batch. Every document is read again first, so nothing created meanwhile is lost. */
+async function commitRechecked(
+  writes: readonly PlannedWrite[],
+  actorUid: string,
+  onUpdate: (fields: PoolFields, stored: PoolFields) => PoolFields
+): Promise<void> {
+  const firestore = requireDb();
+  await runTransaction(firestore, async (tx) => {
+    const refs = writes.map((w) => doc(firestore, 'problemPool', w.docId));
+    const snaps = await Promise.all(refs.map((ref) => tx.get(ref)));
+    const stored = new Map<string, PoolFields>();
+    for (const snap of snaps) if (snap.exists()) stored.set(snap.id, snap.data());
+    recheckWrites(writes, stored).forEach(({ docId, fields, isNew }, i) => {
+      if (isNew) tx.set(refs[i], toCreatePayload(fields, actorUid));
+      else tx.update(refs[i], toMergePayload(onUpdate(fields, stored.get(docId)!), actorUid));
+    });
+  });
 }
 
 /**
@@ -136,20 +210,11 @@ export async function saveBatchToPool(
   onProgress?: (saved: number, total: number) => void
 ): Promise<number> {
   if (puzzles.length === 0) return 0;
-  const firestore = requireDb();
   const existing = await fetchExistingDocs(puzzles.map((p) => toPoolDocId(String(p.id))));
   const batches = splitIntoBatches(planPoolWrites(puzzles, existing));
   return commitBatches(
     batches,
-    async (writes) => {
-      const batch = writeBatch(firestore);
-      for (const { docId, fields, isNew } of writes) {
-        const ref = doc(firestore, 'problemPool', docId);
-        if (isNew) batch.set(ref, toCreatePayload(fields, actorUid));
-        else batch.set(ref, toMergePayload(fields, actorUid), { merge: true });
-      }
-      await batch.commit();
-    },
+    (writes) => commitRechecked(writes, actorUid, mergeFields),
     onProgress
   );
 }
@@ -165,33 +230,33 @@ export async function syncVariationsToPool(
   onProgress?: (saved: number, total: number) => void
 ): Promise<number> {
   if (puzzles.length === 0) return 0;
-  const firestore = requireDb();
   const reviewed = puzzles.map((p) => ({
     ...p,
     kind: p.kind ?? ('puzzle' as const),
     status: p.moves && !p.moves.some((n) => n.outcome === 'right') ? ('draft' as const) : ('ready' as const),
   }));
   const existing = await fetchExistingDocs(reviewed.map((p) => toPoolDocId(String(p.id))));
-  const batches = splitIntoBatches(planPoolWrites(reviewed, existing), 200);
+  const batches = splitIntoBatches(planPoolWrites(reviewed, existing));
   return commitBatches(
     batches,
-    async (writes) => {
-      const batch = writeBatch(firestore);
-      for (const { docId, fields, isNew } of writes) {
-        const ref = doc(firestore, 'problemPool', docId);
-        if (isNew) batch.set(ref, toCreatePayload(fields, actorUid));
-        else batch.set(ref, toMergePayload(answerFields(fields), actorUid), { merge: true });
-      }
-      await batch.commit();
-    },
+    (writes) =>
+      commitRechecked(writes, actorUid, (fields, stored) => mergeFields(answerFields(fields), stored)),
     onProgress
   );
 }
 
 function mapPoolDoc(id: string, data: Record<string, unknown>): PoolPuzzleDoc {
-  const normalized = normalizeDraftPuzzle({ ...data, moves: readStoredTree(data), id });
+  const { tree, other } = readStoredTrees(data);
+  const normalized = normalizeDraftPuzzle({ ...data, moves: tree, id });
+  let otherMoves: VariationMoveNode[] = [];
+  try {
+    if (other) otherMoves = normalizeVariationTree(other, normalized.boardSize, 'moves');
+  } catch {
+    // The second tree is damaged, so the first one is the only candidate left.
+  }
   return {
     ...normalized,
+    ...(otherMoves.length > 0 ? { otherMoves } : {}),
     commercialUse: true,
     createdBy: typeof data.createdBy === 'string' ? data.createdBy : '',
     updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
@@ -377,30 +442,27 @@ export async function batchUpdatePoolLevels(
 ): Promise<number> {
   if (updates.length === 0) return 0;
   const firestore = requireDb();
-  const CHUNK = 400;
-  let updated = 0;
-
-  for (let i = 0; i < updates.length; i += CHUNK) {
-    const slice = updates.slice(i, i + CHUNK);
-    const batch = writeBatch(firestore);
-    for (const item of slice) {
-      const cleanLevels: PuzzleLevel[] =
-        item.levels.length > 0 ? [...item.levels] : ['1d-3d'];
-      batch.set(
-        doc(firestore, 'problemPool', toPoolDocId(item.id)),
-        {
+  const writes = updates.map((u) => ({ docId: toPoolDocId(u.id), levels: u.levels }));
+  const batches: (typeof writes)[] = [];
+  for (let i = 0; i < writes.length; i += 400) batches.push(writes.slice(i, i + 400));
+  return commitBatches(
+    batches,
+    async (slice) => {
+      const batch = writeBatch(firestore);
+      for (const { docId, levels } of slice) {
+        const cleanLevels: PuzzleLevel[] = levels.length > 0 ? [...levels] : ['1d-3d'];
+        batch.update(doc(firestore, 'problemPool', docId), {
           level: cleanLevels[0],
           levels: cleanLevels,
           updatedBy: actorUid,
           updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-      updated += 1;
-    }
-    await batch.commit();
-  }
-  return updated;
+        });
+      }
+      await batch.commit();
+    },
+    undefined,
+    'level'
+  );
 }
 
 /**

@@ -6,6 +6,8 @@ import {
   buildCollectionExport,
   buildDraftFromSolvedCandidates,
   buildFunWithTsumegoExport,
+  buildSolvedCollectionSgf,
+  compareOriginalWithKataGo,
   extractVolumeKey,
   inferOriginalBranchOutcome,
   parseCollectionExportJson,
@@ -25,6 +27,7 @@ import {
   removeFirstMove,
   setFirstMoveOutcome,
 } from '../src/lib/solvedTree.ts';
+import { importIssueText, knownIssueText } from '../src/lib/importIssue.ts';
 import type { PuzzleLevel, VariationMoveNode } from '../src/types/puzzle.ts';
 
 const node = (
@@ -336,4 +339,103 @@ test('derived lists follow the tree, seen from the side to move', () => {
   assert.equal(draft.status, 'ready');
   // The explanation can reach students: no engine wording.
   assert.doesNotMatch(`${draft.explanation} ${draft.aiSummary}`, /AI|KataGo|GPU|CPU|\d+v/);
+});
+
+/** Exports one problem as SGF and reads it back. */
+function viaSgf(moves: VariationMoveNode[]) {
+  const item = bookItem('c', moves);
+  const { sgf, count } = buildSolvedCollectionSgf({ meta: META, items: [item] });
+  assert.equal(count, 1);
+  return { sgf, back: parseUnansweredSgfItem('x.sgf', sgf) };
+}
+
+test('SGF export and import: an unconfirmed line in front is not promoted to the answer', () => {
+  const { sgf, back } = viaSgf([
+    node('B', 5, 5, 'unknown', [node('W', 6, 6, 'unknown')]),
+    node('B', 7, 7, 'right', [node('W', 8, 8, 'right')]),
+    node('B', 9, 9, 'wrong'),
+  ]);
+  assert.match(sgf, /C\[UNKNOWN/);
+  assert.deepEqual(back.originalBranches?.map((b) => b.hintOutcome), ['unknown', 'right', 'wrong']);
+  const verdict = (x: number) =>
+    compareOriginalWithKataGo(back.originalBranches, [
+      { id: 'a', gtp: '?', x, y: x, outcome: 'right', pv: [], moves: [] },
+    ]).verdict;
+  assert.deepEqual([verdict(7), verdict(5)], ['match', 'diff']);
+  // Files exported before the UNKNOWN mark existed are recognised as ours as well.
+  const older = parseUnansweredSgfItem('x.sgf', sgf.replace(/UNKNOWN( — )?/g, ''));
+  assert.equal(older.originalBranches?.[0].hintOutcome, 'unknown');
+  // Even when the file states no answer at all, unlike a printed book.
+  const first = (app: string) =>
+    parseUnansweredSgfItem('x.sgf', `(;SZ[19]${app}PL[B]AB[aa]AW[bb];B[cc])`).originalBranches?.[0].hintOutcome;
+  assert.deepEqual([first('AP[FunWithGoAcademy:1.0]'), first('AP[MultiGo:4.4]')], ['unknown', 'right']);
+});
+
+test('SGF lines with a pass never turn into two moves of the same colour', () => {
+  const pass = (color: 'B' | 'W', children: VariationMoveNode[]): VariationMoveNode => ({
+    color, pass: true, outcome: 'right', children,
+  });
+  const { back } = viaSgf([node('B', 5, 5, 'right', [pass('W', [node('B', 6, 6, 'right')])])]);
+  const [branch] = back.originalBranches ?? [];
+  assert.deepEqual(branch.moves, [{ x: 5, y: 5, color: 'B' }]);
+  assert.equal(branch.pv.at(-1), 'PASS');
+  assert.equal(branch.hintOutcome, 'right');
+});
+
+test('SGF export carries rules and komi', () => {
+  const item = bookItem('c', [node('B', 5, 5, 'right')]);
+  item.parsed = { ...item.parsed, ruleset: 'japanese', komi: 6.5 };
+  const { sgf } = buildSolvedCollectionSgf({ meta: META, items: [item] });
+  const back = parseUnansweredSgfItem('x.sgf', sgf);
+  assert.deepEqual([back.ruleset, back.komi], ['japanese', 6.5]);
+});
+
+test('a book that names its answer further down has no answer in front', () => {
+  const branches = (body: string) =>
+    parseUnansweredSgfItem('x.sgf', `(;SZ[19]PL[B]AB[aa]AW[bb]${body})`).originalBranches;
+  assert.deepEqual(branches('(;B[cc])(;B[dd]C[正解])')?.map((b) => b.hintOutcome), ['unknown', 'right']);
+  assert.deepEqual(branches('(;B[cc])(;B[dd]C[失败图])')?.map((b) => b.hintOutcome), ['right', 'wrong']);
+  const candidates = [{ id: 'a', gtp: '?', x: 4, y: 4, outcome: 'right' as const, pv: [], moves: [] }];
+  const openOnly = branches('(;B[cc]C[变化图])(;B[dd]C[参考图])');
+  assert.equal(compareOriginalWithKataGo(openOnly, candidates).verdict, 'none');
+  assert.equal(compareOriginalWithKataGo(undefined, candidates).verdict, 'none');
+});
+
+test('analysed without a confirmed answer does not count as solved', () => {
+  const items = [bookItem('c', [node('B', 5, 5, 'unknown')]), bookItem('d', [node('B', 5, 5, 'right')])];
+  const progress = buildCollectionExport({ meta: META, items });
+  assert.deepEqual(progress.problems.map((p) => p.status), ['pending', 'solved']);
+  assert.equal(progress.collection.solvedCount, 1);
+  const back = parseCollectionExportJson(JSON.stringify(progress));
+  assert.deepEqual(back.problems.map((p) => [p.status, p.moves.length]), [['pending', 1], ['solved', 1]]);
+});
+
+test('the number of a removed last problem is remembered in the progress file', () => {
+  const items = [bookItem('c', [], { collectionIndex: 1 }), bookItem('d', [], { collectionIndex: 2 })];
+  const progress = buildCollectionExport({ meta: META, items, lastIndex: 3 });
+  assert.equal(parseCollectionExportJson(JSON.stringify(progress)).lastIndex, 3);
+  const older = JSON.parse(JSON.stringify(progress));
+  delete older.collection.lastIndex;
+  assert.equal(parseCollectionExportJson(JSON.stringify(older)).lastIndex, 2);
+});
+
+test('every reason for leaving out an entry exists in German and Chinese', () => {
+  const good = JSON.parse(JSON.stringify(buildCollectionExport({ meta: META, items: [bookItem('c', [])] })));
+  const [p] = good.problems;
+  const bad = [
+    7, { ...p, id: 'a', boardSize: 7 }, { ...p, id: 'b', stones: undefined }, { ...p, id: 'c', stones: [] },
+    { ...p, id: 'd', stones: [{ x: 40, y: 0, color: 'B' }] }, { ...p, id: 'e', stones: [p.stones[0], p.stones[0]] },
+    { ...p, id: 'f', toPlay: 'X' }, p,
+  ];
+  const { invalid } = parseCollectionExportJson(JSON.stringify({ ...good, problems: [p, ...bad] }));
+  assert.equal(invalid.length, bad.length);
+  for (const { reason } of invalid) {
+    for (const locale of ['zh', 'de'] as const) {
+      assert.notEqual(knownIssueText(reason, locale), null, reason);
+      assert.notEqual(importIssueText(reason, locale), reason);
+    }
+    assert.equal(importIssueText(reason, 'en'), reason);
+  }
+  assert.match(importIssueText(new Error('puzzles[3].x: expected an integer'), 'de'), /^fehlerhafte Daten \(/);
+  assert.equal(knownIssueText(new Error('permission-denied'), 'zh'), null);
 });

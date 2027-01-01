@@ -544,6 +544,8 @@ export function exportPuzzleToSgf(puzzle: {
   moves?: readonly VariationMoveNode[];
   rightMoves?: readonly PuzzleAnswer[];
   wrongMoves?: readonly PuzzleAnswer[];
+  ruleset?: 'chinese' | 'japanese';
+  komi?: number;
 }): string {
   const ab = puzzle.stones
     .filter((s) => s.color === 'B')
@@ -561,6 +563,8 @@ export function exportPuzzleToSgf(puzzle: {
     'AP[FunWithGoAcademy:1.0]',
     `PL[${puzzle.toPlay}]`,
   ];
+  if (puzzle.ruleset) headerParts.push(`RU[${puzzle.ruleset === 'japanese' ? 'Japanese' : 'Chinese'}]`);
+  if (puzzle.komi !== undefined) headerParts.push(`KM[${puzzle.komi}]`);
   if (puzzle.title) headerParts.push(`GN[${escapeSgfText(puzzle.title)}]`);
   if (puzzle.objective) headerParts.push(`C[${escapeSgfText(puzzle.objective)}]`);
   if (ab) headerParts.push(`AB${ab}`);

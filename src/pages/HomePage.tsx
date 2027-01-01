@@ -26,7 +26,7 @@ import {
   playWrongTone,
 } from '../lib/stoneSound';
 import { buildUnifiedMoveTree, resolveTreePath } from '../lib/variationTree';
-import { fromAcademyPuzzle, type WarmupMoveNode } from '../lib/warmupAdapter';
+import { fromAcademyPuzzle, judgeStudentMove, type WarmupMoveNode } from '../lib/warmupAdapter';
 import { subscribeToClassesForUser } from '../services/classService';
 import {
   DEFAULT_HOME_HUB_CONFIG,
@@ -304,6 +304,9 @@ export function HomePage() {
     if (!activeDailyPuzzle || showSolution || puzzleState !== 'playing') return;
     if (dailyBoardRender.stones.some((s) => s.x === x && s.y === y)) return;
 
+    const verdict = judgeStudentMove(activeDailyPuzzle.unlistedMoves ?? 'wrong', branchCursor, x, y);
+    if (verdict.kind === 'unconfirmed') return;
+
     playStoneClick();
     const move: GameMove = {
       type: 'play',
@@ -312,11 +315,8 @@ export function HomePage() {
       y,
     };
     const nextMoves = [...playedMoves, move];
-    const matched = branchCursor.find(
-      (n) => !n.pass && n.x === x && n.y === y
-    );
-
-    if (!matched || matched.outcome === 'wrong') {
+    const matched = verdict.node;
+    if (!matched || verdict.kind === 'wrong') {
       setPlayedMoves(nextMoves);
       setPuzzleState('wrong');
       playWrongTone();

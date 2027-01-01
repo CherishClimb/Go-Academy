@@ -1,8 +1,8 @@
-import { importCandidatePack } from './candidateImport';
-import { opposite } from './goEngine';
-import { parsePuzzlePack } from './packExport';
-import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum';
-import type { PuzzleAnswer, PuzzleSourceCategory } from '../types/puzzle';
+import { importCandidatePack } from './candidateImport.ts';
+import { opposite } from './goEngine.ts';
+import { parsePuzzlePack } from './packExport.ts';
+import type { AuthorDraftPuzzle, StoneColor } from '../types/curriculum.ts';
+import type { PuzzleAnswer, PuzzleSourceCategory } from '../types/puzzle.ts';
 
 const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
 
@@ -172,6 +172,51 @@ function answerToMoveNode(
 }
 
 /**
+ * After a correct move the line goes on only as far as it is confirmed. Otherwise the student
+ * would be led into a position where no move can be judged.
+ */
+function endAtUnconfirmed(move: WarmupMoveNode): WarmupMoveNode {
+  if (move.outcome !== 'right') return move;
+  return {
+    ...move,
+    children: move.children
+      .filter((reply) => reply.outcome !== 'unknown')
+      .map((reply) => ({
+        ...reply,
+        children: reply.children.some((next) => next.outcome !== 'unknown')
+          ? reply.children.map(endAtUnconfirmed)
+          : [],
+      })),
+  };
+}
+
+export type MoveVerdict =
+  /** Nobody has confirmed this move: show a notice, place no stone, record nothing. */
+  | { kind: 'unconfirmed' }
+  | { kind: 'wrong'; node: WarmupMoveNode | null }
+  | { kind: 'right'; node: WarmupMoveNode };
+
+/** The one rule by which a student's move is judged, wherever puzzles are solved. */
+export function judgeStudentMove(
+  policy: WarmupPuzzle['unlistedPolicy'],
+  options: readonly WarmupMoveNode[],
+  x: number,
+  y: number
+): MoveVerdict {
+  const node = options.find((n) => !n.pass && n.x === x && n.y === y) ?? null;
+  if (node ? node.outcome === 'unknown' : policy === 'uncovered') return { kind: 'unconfirmed' };
+  return !node || node.outcome === 'wrong' ? { kind: 'wrong', node } : { kind: 'right', node };
+}
+
+/** Whether a student can solve the puzzle at all. */
+export function isPlayable(puzzle: Pick<AuthorDraftPuzzle, 'moves' | 'rightMoves'>): boolean {
+  return (
+    (puzzle.rightMoves?.length ?? 0) > 0 ||
+    (puzzle.moves ?? []).some((n) => n.outcome !== 'unknown' && n.outcome !== 'wrong')
+  );
+}
+
+/**
  * Converts an Academy Pool / Lecture / Author puzzle into the unified WarmupPuzzle runner format.
  * Prioritizes branching `puzzle.moves[]` (teacher-authored or Colab KataGo expanded) and merges
  * any additional top-level `rightMoves` / `wrongMoves` not already present at the root.
@@ -189,7 +234,7 @@ export function fromAcademyPuzzle(puzzle: AuthorDraftPuzzle): WarmupPuzzle {
     children: (n.children ?? []).map(cloneNode),
   });
 
-  const moves: WarmupMoveNode[] = (puzzle.moves ?? []).map(cloneNode);
+  const moves: WarmupMoveNode[] = (puzzle.moves ?? []).map(cloneNode).map(endAtUnconfirmed);
   const rootKey = (n: WarmupMoveNode) =>
     n.pass ? `${n.color}:pass` : `${n.color}:${n.x},${n.y}`;
   const seen = new Set(moves.map(rootKey));
@@ -219,7 +264,7 @@ export function fromAcademyPuzzle(puzzle: AuthorDraftPuzzle): WarmupPuzzle {
     objective: puzzle.objective,
     stones: puzzle.stones.map((s) => ({ x: s.x, y: s.y, color: s.color })),
     moves,
-    unlistedPolicy: 'wrong',
+    unlistedPolicy: puzzle.unlistedMoves ?? 'wrong',
     explanation: puzzle.explanation ?? puzzle.aiSummary,
     ...(puzzle.sourceCategory ? { sourceCategory: puzzle.sourceCategory } : {}),
   };

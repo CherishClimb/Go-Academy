@@ -71,6 +71,7 @@ export interface TsumegoCollectionProblemEntry {
   levels: PuzzleLevel[];
   stage: PuzzleStage;
   topics: PuzzleTopic[];
+  /** 'solved' = at least one first move is confirmed as right. */
   status: 'pending' | 'solved';
   /** Unified interactive variation tree: contains BOTH right moves (with dual defenses) AND wrong moves (with deep refutations & comments). */
   moves: VariationMoveNode[];
@@ -154,6 +155,8 @@ export interface TsumegoCollectionExport {
     exportedAt: string;
     totalProblems: number;
     solvedCount: number;
+    /** Progress files only: the highest number ever given out, even if that problem is gone. */
+    lastIndex?: number;
   };
   problems: TsumegoCollectionProblemEntry[];
 }
@@ -288,6 +291,7 @@ export interface OriginalSgfBranch {
   firstGtp: string;
   firstX: number;
   firstY: number;
+  /** Stones only: a line stops at its first pass, which is then the last entry of `pv`. */
   moves: Array<{ x: number; y: number; color: StoneColor }>;
   pv: string[];
   comment: string;
@@ -626,6 +630,8 @@ export function inferOriginalBranchOutcome(params: {
 }): VariationOutcome {
   const { solver, marks, isFirstBranch } = params;
   const comment = params.comment.trim();
+  // Written by our own export on moves that nobody has confirmed.
+  if (/^UNKNOWN\b/.test(comment)) return 'unknown';
   // A caption at the start names the diagram and outranks the explanation that follows it.
   if (/^(?:失败|错解|错误|wrong|fail|falsch)/i.test(comment)) return 'wrong';
   if (/^(?:正解|正确|right|correct|solution|richtig)/i.test(comment)) return 'right';
@@ -664,6 +670,9 @@ function extractOriginalSgfBranches(
 
   const branches: OriginalSgfBranch[] = [];
   const MAX_BRANCHES = 16;
+  // Printed books put the answer first without saying so. Our own files state every outcome.
+  const ownFile = /^FunWithGoAcademy\b/.test(tree.nodes[tree.rootNodeId].sgfProperties?.AP?.[0] ?? '');
+  let firstIsAssumed = false;
 
   function collect(
     nodeId: string,
@@ -686,9 +695,13 @@ function extractOriginalSgfBranches(
     if (nodeName) nextComments.push(nodeName);
     if (node.comment?.trim()) nextComments.push(node.comment.trim());
 
-    if (node.move && node.move.type === 'play') {
+    const passed = nextPv[nextPv.length - 1] === 'PASS';
+    if (node.move?.type === 'pass' && !passed) nextPv.push('PASS');
+    if (node.move && node.move.type === 'play' && !passed) {
       nextMoves.push({ x: node.move.x, y: node.move.y, color: node.move.color });
       nextPv.push(pointToGtp(node.move.x, node.move.y, metadata.boardSize));
+    }
+    if (node.move) {
       const props = node.sgfProperties;
       nextMarks.push({
         color: node.move.color,
@@ -701,6 +714,16 @@ function extractOriginalSgfBranches(
       if (nextMoves.length > 0) {
         const fullComment = Array.from(new Set(nextComments)).join(' · ');
         const idx = branches.length;
+        const judge = (isFirstBranch: boolean) =>
+          inferOriginalBranchOutcome({
+            comment: fullComment,
+            solver: nextMoves[0].color,
+            marks: nextMarks,
+            isFirstBranch,
+          });
+        const stated = judge(false);
+        const hintOutcome = idx === 0 && !ownFile ? judge(true) : stated;
+        if (hintOutcome !== stated) firstIsAssumed = true;
         branches.push({
           label: nodeName && nodeName.length <= 16 ? nodeName : `#${idx + 1}`,
           firstGtp: nextPv[0],
@@ -709,12 +732,7 @@ function extractOriginalSgfBranches(
           moves: nextMoves,
           pv: nextPv,
           comment: fullComment.slice(0, 180),
-          hintOutcome: inferOriginalBranchOutcome({
-            comment: fullComment,
-            solver: nextMoves[0].color,
-            marks: nextMarks,
-            isFirstBranch: idx === 0,
-          }),
+          hintOutcome,
         });
       }
       return;
@@ -733,6 +751,10 @@ function extractOriginalSgfBranches(
     collect(childId, [], [], [], [], 0);
     if (branches.length >= MAX_BRANCHES) break;
   }
+  // The file names its answer further down, so the unmarked first line is not it.
+  if (firstIsAssumed && branches.slice(1).some((b) => b.hintOutcome === 'right')) {
+    branches[0].hintOutcome = 'unknown';
+  }
   return branches;
 }
 
@@ -740,7 +762,8 @@ export type ComparisonVerdict = 'match' | 'diff' | 'none';
 
 /**
  * Compares the FIRST MOVE of the book's answer with the computed right candidates.
- * A match says nothing about the rest of the line.
+ * A match says nothing about the rest of the line, and without a stated answer there is
+ * nothing to compare.
  */
 export function compareOriginalWithKataGo(
   originalBranches: readonly OriginalSgfBranch[] | undefined,
@@ -752,7 +775,8 @@ export function compareOriginalWithKataGo(
   matchedKataIndex: number;
   originalInKataCandidate: AutoSolvedCandidate | null;
 } {
-  if (!originalBranches || originalBranches.length === 0 || kataCandidates.length === 0) {
+  const targets = (originalBranches ?? []).filter((b) => b.hintOutcome === 'right');
+  if (targets.length === 0 || kataCandidates.length === 0) {
     return {
       verdict: 'none',
       firstMoveMatch: false,
@@ -761,8 +785,6 @@ export function compareOriginalWithKataGo(
       originalInKataCandidate: null,
     };
   }
-  const origRights = originalBranches.filter((b) => b.hintOutcome === 'right');
-  const targets = origRights.length > 0 ? origRights : [originalBranches[0]];
   const primary = targets[0];
 
   const kataRights = kataCandidates.filter((c) => c.outcome === 'right');
@@ -1010,10 +1032,9 @@ export function extractCandidatesFromKataGo(
   maxPlies = 18
 ): AutoSolvedCandidate[] {
   const maxVisits = Math.max(0, ...bestMoves.map((m) => m.visits ?? 0));
-  // Services older than the `verified` flag only report visits (or nothing at all).
+  // Services older than the `verified` flag report visits; without either nothing is confirmed.
   const isVerified = (m: LivePositionBestMove) =>
-    m.verified ??
-    (maxVisits === 0 || (m.visits ?? 0) >= Math.max(12, Math.floor(maxVisits * 0.08)));
+    m.verified ?? (m.visits ?? 0) >= Math.max(12, Math.floor(maxVisits * 0.08));
 
   const seen = new Set<string>();
   const out: AutoSolvedCandidate[] = [];
@@ -1367,6 +1388,8 @@ export function buildCollectionExport(params: {
   meta: CollectionMetaInput;
   items: readonly CollectionBuildItemInput[];
   onlySolved?: boolean;
+  /** Highest number ever given out in this book, so that it is not used again after a deletion. */
+  lastIndex?: number;
   locale?: 'zh' | 'en' | 'de';
 }): TsumegoCollectionExport {
   const { meta, items, onlySolved = false, locale = 'zh' } = params;
@@ -1376,7 +1399,7 @@ export function buildCollectionExport(params: {
   const problems: TsumegoCollectionProblemEntry[] = [];
   items.forEach((it, position) => {
     const moves = answerTree(it, locale);
-    const isSolved = moves.length > 0;
+    const isSolved = hasRightAnswer(moves);
     if (onlySolved && !isSolved) return;
     // Counted over the whole book, so leaving problems out never renumbers the others.
     const seq = it.collectionIndex ?? position + 1;
@@ -1439,6 +1462,9 @@ export function buildCollectionExport(params: {
       exportedAt: new Date().toISOString(),
       totalProblems: problems.length,
       solvedCount,
+      ...(onlySolved
+        ? {}
+        : { lastIndex: problems.reduce((max, p) => Math.max(max, p.index), params.lastIndex ?? 0) }),
     },
     problems,
   };
@@ -1678,6 +1704,8 @@ export interface ParsedCollectionJson {
   problems: TsumegoCollectionProblemEntry[];
   /** Entries that could not be used. The others are still imported. */
   invalid: SkippedEntry[];
+  /** Highest number ever given out in this book; new problems continue after it. */
+  lastIndex: number;
   /** The book name inside the titles when it contradicts the stated source. */
   suspectedTitle?: string;
 }
@@ -1815,7 +1843,8 @@ function bookNameInTitles(titles: readonly string[]): string | null {
 function finishImport(
   meta: CollectionMetaInput,
   problems: TsumegoCollectionProblemEntry[],
-  invalid: SkippedEntry[]
+  invalid: SkippedEntry[],
+  statedLastIndex?: unknown
 ): ParsedCollectionJson {
   // Two entries with one ID would overwrite each other later on: keep the first.
   const ids = new Set<string>();
@@ -1836,7 +1865,11 @@ function finishImport(
   const statedName = `${meta.title} ${meta.id}`.toLowerCase();
   const suspectedTitle =
     inTitles && !statedName.includes(inTitles.toLowerCase()) ? inTitles : undefined;
-  return { meta, problems: unique, invalid, ...(suspectedTitle ? { suspectedTitle } : {}) };
+  const lastIndex = unique.reduce(
+    (max, p) => Math.max(max, p.index),
+    Number.isInteger(statedLastIndex) ? (statedLastIndex as number) : 0
+  );
+  return { meta, problems: unique, invalid, lastIndex, ...(suspectedTitle ? { suspectedTitle } : {}) };
 }
 
 /** Reads each entry on its own, so that one damaged problem never blocks the rest. */
@@ -1913,7 +1946,7 @@ function parseNativeArray(entries: readonly unknown[]): ParsedCollectionJson {
       levels: levels.length > 0 ? levels : [mapTsumegoRankToPuzzleLevel(p.aiRank, p.difficulty)],
       stage: readStage(own.stage),
       topics: readTopics(own.topics).length > 0 ? readTopics(own.topics) : ['死活'],
-      status: moves.length > 0 ? 'solved' : 'pending',
+      status: hasRightAnswer(moves) ? 'solved' : 'pending',
       moves,
       ...readUnlisted(p.unlistedMoves),
       ...readRules(own),
@@ -1983,7 +2016,7 @@ export function parseCollectionExportJson(rawText: string): ParsedCollectionJson
       levels: levels.length > 0 ? levels : ['1d-3d'],
       stage: readStage(p.stage),
       topics: topics.length > 0 ? topics : ['死活'],
-      status: moves.length > 0 ? 'solved' : 'pending',
+      status: hasRightAnswer(moves) ? 'solved' : 'pending',
       moves,
       ...readUnlisted(p.unlistedMoves),
       ...readRules(p),
@@ -1996,18 +2029,22 @@ export function parseCollectionExportJson(rawText: string): ParsedCollectionJson
       ...(moves.length > 0 ? { candidates } : {}),
     };
   });
-  return finishImport(meta, problems, invalid);
+  return finishImport(meta, problems, invalid, col.lastIndex);
 }
 
 function tagLeafOutcomesForSgf(
-  nodes: readonly VariationMoveNode[]
+  nodes: readonly VariationMoveNode[],
+  isFirstMove = true
 ): VariationMoveNode[] {
   return nodes.map((n) => {
     const children =
-      n.children.length > 0 ? tagLeafOutcomesForSgf(n.children) : [];
+      n.children.length > 0 ? tagLeafOutcomesForSgf(n.children, false) : [];
     const isLeaf = children.length === 0;
     let comment = n.comment ?? '';
-    if (isLeaf) {
+    if ((isLeaf || isFirstMove) && n.outcome !== 'right' && n.outcome !== 'wrong') {
+      // SGF has no property for "not confirmed"; without a word it would be read as an answer.
+      comment = comment ? `UNKNOWN — ${comment}` : 'UNKNOWN';
+    } else if (isLeaf) {
       if (n.outcome === 'right' && !/\bRIGHT\b/i.test(comment)) {
         comment = comment ? `RIGHT — ${comment}` : 'RIGHT';
       } else if (n.outcome === 'wrong' && !/\bWRONG\b/i.test(comment)) {
@@ -2024,8 +2061,10 @@ function tagLeafOutcomesForSgf(
 
 /**
  * Exports all solved problems in a collection as a standard FF[4] multi-game SGF file
- * with `TE[1]`/`BM[1]` + `C[RIGHT]`/`C[WRONG]` leaf markers (compatible with Fun with Tsumego,
+ * with `TE[1]`/`BM[1]` + `C[RIGHT]`/`C[WRONG]`/`C[UNKNOWN]` leaf markers (compatible with Fun with Tsumego,
  * Sabaki, MultiGo, and standard SGF tsumego importers; typically ~200 bytes/problem!).
+ * For reading in other programs: IDs, levels, tags and the unlisted-move rule have no place in
+ * SGF. The JSON export is the one to import again.
  */
 export function buildSolvedCollectionSgf(params: {
   meta: CollectionMetaInput;
@@ -2050,6 +2089,8 @@ export function buildSolvedCollectionSgf(params: {
       objective: prob.objective,
       stones: prob.stones,
       moves: taggedMoves,
+      ruleset: prob.ruleset,
+      komi: prob.komi,
     });
     sgfBlocks.push(sgf);
   }
