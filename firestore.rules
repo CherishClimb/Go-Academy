@@ -392,11 +392,23 @@ service cloud.firestore {
         && (!('ruleset' in data) || data.ruleset in ['chinese', 'japanese'])
         && (!('captureTarget' in data) || data.captureTarget == null || (data.captureTarget is int && data.captureTarget >= 1 && data.captureTarget <= 20))
         && data.komi is number && data.komi >= 0 && data.komi <= 15
-        && data.status in ['scheduled', 'open', 'active', 'scoring', 'finished', 'cancelled']
         && (!('sessionType' in data) || data.sessionType in ['in_class', 'after_class'])
-        && (!('scheduledTime' in data) || data.scheduledTime == null || (data.scheduledTime is string && data.scheduledTime.size() <= 80))
         && (!('pairedByTeacher' in data) || data.pairedByTeacher is bool)
         && data.blackUid is string && data.blackName is string && data.blackName.size() > 0
+        && data.createdAt is timestamp
+        && validGameState(data);
+    }
+
+    // Fixed for the whole game: checked when it is created, and never changed afterwards.
+    function sameGame(before, after) {
+      return !after.diff(before).affectedKeys().hasAny(['id', 'schemaVersion', 'classId', 'boardSize', 'ruleset',
+        'captureTarget', 'handicap', 'komi', 'timeControl', 'sessionType', 'pairedByTeacher',
+        'blackUid', 'blackName', 'createdAt']);
+    }
+
+    function validGameState(data) {
+      return data.status in ['scheduled', 'open', 'active', 'scoring', 'finished', 'cancelled']
+        && (!('scheduledTime' in data) || data.scheduledTime == null || (data.scheduledTime is string && data.scheduledTime.size() <= 80))
         && (data.whiteUid == null || (data.whiteUid is string && data.whiteUid != data.blackUid))
         && (data.whiteName == null || data.whiteName is string)
         && data.toPlay in ['B', 'W'] && data.moves is list && data.moves.size() <= 1500
@@ -409,22 +421,22 @@ service cloud.firestore {
         && (data.sgf == null || (data.sgf is string && data.sgf.size() <= 750000))
         && data.reviewRequested is bool
         && (data.reviewedAt == null || data.reviewedAt is timestamp)
-        && data.version is int && data.version > 0 && data.createdAt is timestamp
+        && data.version is int && data.version > 0
         && data.updatedAt == request.time
         && (data.finishedAt == null || data.finishedAt is timestamp);
     }
 
-    function cancelGame(before, after) {
+    function cancelGame(before, after, teacher) {
       return ((before.status == 'open'
-          && (request.auth.uid == before.blackUid || phase3Teacher(before.classId)))
-        || (before.status in ['scheduled', 'active', 'scoring'] && phase3Teacher(before.classId)))
+          && (request.auth.uid == before.blackUid || teacher))
+        || (before.status in ['scheduled', 'active', 'scoring'] && teacher))
         && after.status == 'cancelled'
         && after.diff(before).affectedKeys().hasOnly(['status', 'version', 'updatedAt']);
     }
 
-    function scheduledGameUpdate(before, after) {
+    function scheduledGameUpdate(before, after, teacher) {
       return before.status == 'scheduled'
-        && (gameParticipant(before) || phase3Teacher(before.classId))
+        && (gameParticipant(before) || teacher)
         && (
           (after.status == 'scheduled'
             && after.diff(before).affectedKeys().hasOnly(['scheduledTime', 'version', 'updatedAt']))
@@ -503,9 +515,9 @@ service cloud.firestore {
         && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'endRequestUnfinished', 'clock', 'scoring', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
     }
 
-    function scoringPhaseUpdate(before, after) {
+    function scoringPhaseUpdate(before, after, teacher) {
       return before.status == 'scoring'
-        && (gameParticipant(before) || phase3Teacher(before.classId))
+        && (gameParticipant(before) || teacher)
         && (
           (after.status == 'scoring' && after.scoring is map
             && after.diff(before).affectedKeys().hasOnly(['scoring', 'version', 'updatedAt']))
@@ -516,10 +528,10 @@ service cloud.firestore {
         );
     }
 
-    function teacherAdjudicateGame(before, after) {
+    function teacherAdjudicateGame(before, after, teacher) {
       return (before.status in ['active', 'scoring']
           || (before.status == 'finished' && (before.result == 'Pending' || before.get('endedEarlyUnfinished', false) == true)))
-        && phase3Teacher(before.classId)
+        && teacher
         && (
           (after.status == 'scoring' && after.scoring is map
             && after.diff(before).affectedKeys().hasOnly(['status', 'endRequestedBy', 'endRequestUnfinished', 'scoring', 'clock', 'version', 'updatedAt']))
@@ -530,21 +542,49 @@ service cloud.firestore {
         );
     }
 
-    function timeoutGame(before, after) {
+    function timeoutGame(before, after, teacher) {
       return before.status == 'active' && after.status == 'finished'
-        && (gameParticipant(before) || phase3Teacher(before.classId))
+        && (gameParticipant(before) || teacher)
         && after.result in ['B+T', 'W+T']
         && after.sgf is string && after.finishedAt == request.time
         && after.diff(before).affectedKeys().hasOnly(['status', 'clock', 'result', 'sgf', 'finishedAt', 'version', 'updatedAt']);
     }
 
-    function reviewGame(before, after) {
+    function reviewGame(before, after, teacher) {
       return before.status == 'finished' && after.status == 'finished'
         && ((gameParticipant(before)
             && after.diff(before).affectedKeys().hasOnly(['reviewRequested', 'version', 'updatedAt']))
-          || (phase3Teacher(before.classId)
+          || (teacher
             && after.diff(before).affectedKeys().hasOnly(['reviewRequested', 'reviewedAt', 'version', 'updatedAt'])
             && (after.reviewedAt == before.reviewedAt || after.reviewedAt == request.time)));
+    }
+
+    // Firestore refuses a write after 1000 evaluated expressions. So the teacher is looked up once, and
+    // only the changes that fit the current status are examined. `e2e/game-rules.spec.ts` checks every
+    // change with 200 expressions to spare.
+    function updateGame(before, after) {
+      let teacher = phase3Teacher(before.classId);
+      return (teacher || gameParticipant(before) || isEnrolledStudent(before.classId))
+        && sameGame(before, after)
+        && validGameState(after)
+        && after.version == before.version + 1
+        && (before.status == 'active' ? (playGame(before, after)
+              || endGameMutual(before, after)
+              || resignGame(before, after)
+              || timeoutGame(before, after, teacher)
+              || teacherAdjudicateGame(before, after, teacher)
+              || cancelGame(before, after, teacher))
+          : before.status == 'scoring' ? (scoringPhaseUpdate(before, after, teacher)
+              || endGameMutual(before, after)
+              || resignGame(before, after)
+              || teacherAdjudicateGame(before, after, teacher)
+              || cancelGame(before, after, teacher))
+          : before.status == 'finished' ? (reviewGame(before, after, teacher)
+              || teacherAdjudicateGame(before, after, teacher))
+          : before.status == 'open' ? (joinGame(before, after)
+              || cancelGame(before, after, teacher))
+          : (scheduledGameUpdate(before, after, teacher)
+              || cancelGame(before, after, teacher)));
     }
 
     match /games/{gameId} {
@@ -568,28 +608,8 @@ service cloud.firestore {
             && request.resource.data.whiteUid is string
             && request.resource.data.whiteName is string && request.resource.data.whiteName.size() > 0)
         );
-      allow update: if validGame(request.resource.data, gameId)
-        && isActive()
-        && (gameParticipant(resource.data) || phase3Member(resource.data.classId))
-        && request.resource.data.classId == resource.data.classId
-        && request.resource.data.boardSize == resource.data.boardSize
-        && request.resource.data.get('captureTarget', null) == resource.data.get('captureTarget', null)
-        && request.resource.data.handicap == resource.data.handicap
-        && request.resource.data.komi == resource.data.komi
-        && request.resource.data.blackUid == resource.data.blackUid
-        && request.resource.data.blackName == resource.data.blackName
-        && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.version == resource.data.version + 1
-        && (playGame(resource.data, request.resource.data)
-          || endGameMutual(resource.data, request.resource.data)
-          || scoringPhaseUpdate(resource.data, request.resource.data)
-          || teacherAdjudicateGame(resource.data, request.resource.data)
-          || resignGame(resource.data, request.resource.data)
-          || timeoutGame(resource.data, request.resource.data)
-          || scheduledGameUpdate(resource.data, request.resource.data)
-          || joinGame(resource.data, request.resource.data)
-          || cancelGame(resource.data, request.resource.data)
-          || reviewGame(resource.data, request.resource.data));
+      allow update: if isActive()
+        && updateGame(resource.data, request.resource.data);
       allow delete: if isAdmin();
     }
 
