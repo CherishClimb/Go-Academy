@@ -81,3 +81,13 @@
 - A teacher can approve the page's explicit, complete book matches in one action. Compare every confirmed solution with the current `moves` tree, including colors and continuations.
 - The first-move comparison remains a reading aid. Assumed, unresolved, truncated and pass-dependent lines need individual review.
 - Changing a move or judgment invalidates the badge even if another right move remains. Notes, levels and tags alone preserve it.
+
+### ADR-015 · Game Writes: Rule Budget, Simultaneous Taps, Stored State, Stable Paging
+- **Decision:**
+  1. Every allowed change of a game must pass `firestore.rules` with at least 200 of the 1000 expressions to spare. `e2e/game-rules.spec.ts` checks this for each role; a new kind of change needs a case there, allowed and refused. Look up the teacher once and pass the result on.
+  2. All changes to a game go through `gameTransaction`, which repeats a write that the rules refused because somebody else wrote first.
+  3. The stored pass count decides whether play goes on, not the count replayed from the moves (`src/lib/gameState.ts`). A game that already has a result can be scored again but not resumed. `judgedSummary` is shown only while it matches `result`.
+  4. The stored `scoring` is the only score of a game in the scoring phase. Every screen shows it, players agree to it, and it becomes the result. It is computed again only when dead stones or the estimate setting change, which cancels earlier agreement.
+  5. Pages of games are ordered by time and ID, and the cursor names both. Games pushed out of the live window stay on screen (`src/lib/classGamePages.ts`).
+  6. Browser tests never reach production: local `demo-` project only, Cloud Run addresses blanked.
+- **Reason:** Class teachers were refused ordinary actions because the rules had grown past the limit, while admin accounts hid the fault. The other points were reproduced with the 65-game corpus (`docs/tasks/2027-01-01-game-corpus-and-e2e-matrix.md`).
