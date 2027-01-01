@@ -43,6 +43,10 @@ import {
 import { highestIndex, resolveProblemId, type AssignedProblemId } from '../lib/problemIdentity';
 import {
   canMarkHumanVerified,
+  matchesConfirmedBookAnswers,
+  queuePageRows,
+  QUEUE_PAGE_SIZE,
+  sameReviewedAnswers,
   findNextUnverifiedId,
   matchesAutoSolveFilter,
   reconcileHumanVerified,
@@ -121,7 +125,8 @@ function withAnswers(item: AutoSolveQueueItem, moves: VariationMoveNode[]): Auto
     moves,
     candidates: candidatesFromTree(item.parsed.boardSize, moves, item.candidates),
     status: statusOf(moves),
-    humanVerified: reconcileHumanVerified(item.humanVerified, moves),
+    humanVerified: item.humanVerified === true &&
+      sameReviewedAnswers(item.moves, moves) && canMarkHumanVerified(moves),
     errorMsg: null,
   };
 }
@@ -238,7 +243,6 @@ const checkpointStore = createCheckpointStore<CheckpointPayload>(
 /** Saves at the latest after this many newly solved problems during a batch run. */
 const SAVE_EVERY_SOLVED = 5;
 
-const QUEUE_PAGE_SIZE = 50;
 
 type ReplaceChoice = 'replace' | 'append' | 'cancel';
 
@@ -674,19 +678,6 @@ export function SgfAutoSolveView() {
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [openMenu]);
 
-  // Keep checkedIds pruned if items are removed or cleared
-  useEffect(() => {
-    const valid = new Set(items.map((it) => it.parsed.id));
-    setCheckedIds((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (valid.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [items]);
 
   const L = useMemo(() => {
     if (locale === 'de') {
@@ -1449,7 +1440,7 @@ export function SgfAutoSolveView() {
         const end = Math.max(from, filteredIdx);
         const shouldCheck = !prev.has(itemId);
         for (let i = start; i <= end; i += 1) {
-          const targetId = filteredQueueItems[i]?.it.parsed.id;
+          const targetId = pageRows[i]?.it.parsed.id;
           if (!targetId) continue;
           if (shouldCheck) next.add(targetId);
           else next.delete(targetId);
@@ -1463,29 +1454,22 @@ export function SgfAutoSolveView() {
     lastCheckedIdxRef.current = filteredIdx;
   }
 
-  function handleSelectAllFiltered() {
-    const visibleIds = filteredQueueItems.map(({ it }) => it.parsed.id);
-    if (visibleIds.length === 0) return;
-    const allChecked = visibleIds.every((id) => checkedIds.has(id));
-    setCheckedIds((prev) => {
-      const next = new Set(prev);
-      for (const id of visibleIds) {
-        if (allChecked) next.delete(id);
-        else next.add(id);
-      }
-      return next;
-    });
+  function handleSelectPage() {
+    lastCheckedIdxRef.current = null;
+    setCheckedIds(allPageChecked ? new Set() : new Set(pageRows.map(({ it }) => it.parsed.id)));
   }
 
-  function handleSelectPendingFiltered() {
-    const pendingVisible = filteredQueueItems
+  function handleSelectPendingPage() {
+    lastCheckedIdxRef.current = null;
+    const pendingVisible = pageRows
       .filter(({ it }) => it.status === 'pending' || it.status === 'error')
       .map(({ it }) => it.parsed.id);
     setCheckedIds(new Set(pendingVisible));
   }
 
-  function handleSelectUnverifiedFiltered() {
-    const unverifiedVisible = filteredQueueItems
+  function handleSelectUnverifiedPage() {
+    lastCheckedIdxRef.current = null;
+    const unverifiedVisible = pageRows
       .filter(({ it }) => !it.humanVerified)
       .map(({ it }) => it.parsed.id);
     setCheckedIds(new Set(unverifiedVisible));
@@ -1540,12 +1524,26 @@ export function SgfAutoSolveView() {
     }
   }
 
-  function handleBatchSetHumanVerified(verified: boolean) {
-    if (checkedIds.size === 0) return;
+  function handleVerifyPageMatches() {
+    handleBatchSetHumanVerified(true, bookMatchIds);
+    handleClearSelection();
+    const passed = bookMatchIds.size;
+    const skipped = pageRows.length - passed;
+    setFeedback(
+      locale === 'zh'
+        ? `本页已审核 ${passed} 题，跳过 ${skipped} 题。仅通过原谱明确标为正解且逐手一致的题目。`
+        : locale === 'de'
+          ? `Diese Seite: ${passed} geprüft, ${skipped} übersprungen. Nur vollständige, ausdrücklich richtige Buchlösungen.`
+          : `This page: ${passed} verified, ${skipped} skipped. Only complete, explicitly marked book solutions matched.`
+    );
+  }
+
+  function handleBatchSetHumanVerified(verified: boolean, ids = checkedIds) {
+    if (ids.size === 0) return;
     let updated = 0;
     let skippedNoRight = 0;
     for (const it of items) {
-      if (!checkedIds.has(it.parsed.id)) continue;
+      if (!ids.has(it.parsed.id)) continue;
       if (verified && !canMarkHumanVerified(it.moves)) {
         skippedNoRight += 1;
         continue;
@@ -1554,7 +1552,7 @@ export function SgfAutoSolveView() {
     }
     setItems((prev) =>
       prev.map((it) => {
-        if (!checkedIds.has(it.parsed.id)) return it;
+        if (!ids.has(it.parsed.id)) return it;
         if (verified && !canMarkHumanVerified(it.moves)) return it;
         return { ...it, humanVerified: verified };
       })
@@ -1585,8 +1583,8 @@ export function SgfAutoSolveView() {
   }
 
   function handleSelectFirstN(n: number) {
-    const slice = filteredQueueItems.slice(0, n).map(({ it }) => it.parsed.id);
-    setCheckedIds(new Set(slice));
+    lastCheckedIdxRef.current = null;
+    setCheckedIds(new Set(pageRows.slice(0, n).map(({ it }) => it.parsed.id)));
   }
 
   function handleClearSelection() {
@@ -2332,13 +2330,29 @@ export function SgfAutoSolveView() {
 
   const queuePages = Math.max(1, Math.ceil(filteredQueueItems.length / QUEUE_PAGE_SIZE));
   const safeQueuePage = Math.min(queuePage, queuePages);
-  const queueOffset = (safeQueuePage - 1) * QUEUE_PAGE_SIZE;
   // A new search or filter starts at the top; items changing during a batch run do not.
   useEffect(() => setQueuePage(1), [queueSearch, queueStatusFilter]);
 
-  const allFilteredChecked =
-    filteredQueueItems.length > 0 &&
-    filteredQueueItems.every(({ it }) => checkedIds.has(it.parsed.id));
+  const pageRows = useMemo(
+    () => queuePageRows(filteredQueueItems, safeQueuePage),
+    [filteredQueueItems, safeQueuePage]
+  );
+  useEffect(() => {
+    handleClearSelection();
+  }, [safeQueuePage, queueSearch, queueStatusFilter]);
+  // Rows can leave a filtered page after approval, deletion or a solve, even without navigation.
+  useEffect(() => {
+    const visible = new Set(pageRows.map(({ it }) => it.parsed.id));
+    setCheckedIds((prev) => {
+      const next = new Set([...prev].filter((id) => visible.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [pageRows]);
+  const allPageChecked = pageRows.length > 0 && pageRows.every(({ it }) => checkedIds.has(it.parsed.id));
+  const bookMatchIds = useMemo(() => new Set(
+    pageRows.filter(({ it }) => !it.humanVerified && it.status === 'solved' && matchesConfirmedBookAnswers(it))
+      .map(({ it }) => it.parsed.id)
+  ), [pageRows]);
 
   const checkedSolvedCount = useMemo(() => {
     if (checkedIds.size === 0) return activeItem?.candidates.length ? 1 : 0;
@@ -3412,9 +3426,9 @@ export function SgfAutoSolveView() {
                 <label className="flex cursor-pointer items-center gap-1.5 font-bold text-stone-800">
                   <input
                     type="checkbox"
-                    checked={allFilteredChecked}
-                    disabled={batchRunning || filteredQueueItems.length === 0}
-                    onChange={handleSelectAllFiltered}
+                    checked={allPageChecked}
+                    disabled={batchRunning || pageRows.length === 0}
+                    onChange={handleSelectPage}
                     className="h-3.5 w-3.5 accent-amber-600"
                   />
                   <span>
@@ -3423,38 +3437,38 @@ export function SgfAutoSolveView() {
                         ? `已选 ${checkedIds.size}`
                         : `${checkedIds.size} sel`
                       : locale === 'zh'
-                        ? '全选'
-                        : 'All'}
+                        ? `全选本页（${pageRows.length}）`
+                        : locale === 'de' ? `Seite wählen (${pageRows.length})` : `Select page (${pageRows.length})`}
                   </span>
                 </label>
 
                 <div className="flex flex-wrap items-center gap-1">
-                  {pendingCount > 0 && (
+                  {pageRows.some(({ it }) => it.status === 'pending' || it.status === 'error') && (
                     <button
                       type="button"
                       disabled={batchRunning}
-                      onClick={handleSelectPendingFiltered}
+                      onClick={handleSelectPendingPage}
                       className="cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-700 ring-1 ring-stone-200 hover:bg-stone-100"
                     >
                       {locale === 'zh' ? '未标' : 'Todo'}
                     </button>
                   )}
-                  {unverifiedCount > 0 && (
+                  {pageRows.some(({ it }) => !it.humanVerified) && (
                     <button
                       type="button"
                       disabled={batchRunning}
-                      onClick={handleSelectUnverifiedFiltered}
+                      onClick={handleSelectUnverifiedPage}
                       className="cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 ring-1 ring-emerald-200 hover:bg-emerald-50"
                       title={
                         locale === 'zh'
-                          ? '选中当前筛选出的所有未审核题目'
-                          : 'Select all visible unverified problems'
+                          ? '选中本页所有未审核题目'
+                          : locale === 'de' ? 'Ungeprüfte auf dieser Seite auswählen' : 'Select unverified on this page'
                       }
                     >
                       {locale === 'zh' ? '未审' : 'Unrev'}
                     </button>
                   )}
-                  {filteredQueueItems.length > 10 && (
+                  {pageRows.length > 10 && (
                     <button
                       type="button"
                       disabled={batchRunning}
@@ -3462,6 +3476,27 @@ export function SgfAutoSolveView() {
                       className="cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-700 ring-1 ring-stone-200 hover:bg-stone-100"
                     >
                       {locale === 'zh' ? '前10' : 'Top10'}
+                    </button>
+                  )}
+                  {pageRows.some(({ it }) => it.parsed.originalBranches?.length) && (
+                    <button
+                      type="button"
+                      disabled={batchRunning || bookMatchIds.size === 0}
+                      onClick={handleVerifyPageMatches}
+                      title={
+                        locale === 'zh'
+                          ? '审核本页全部符合条件的未审题。原谱须明确标为正解，所有正解逐手一致。仅首手相同、推测答案和待确认变化均跳过。'
+                          : locale === 'de'
+                            ? 'Alle ungeprüften Aufgaben dieser Seite mit vollständiger Übereinstimmung prüfen. Nur ausdrücklich richtige Buchlösungen, keine Vermutungen oder offenen Varianten.'
+                            : 'Verify all unreviewed full matches on this page. Requires explicitly marked book solutions, including every continuation. Guesses and uncertain lines are skipped.'
+                      }
+                      className="cursor-pointer rounded bg-emerald-700 px-2 py-1 text-[11px] font-bold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {locale === 'zh'
+                        ? `✓ 本页原谱一致，标已审（${bookMatchIds.size}）`
+                        : locale === 'de'
+                          ? `✓ Buchlösungen auf dieser Seite prüfen (${bookMatchIds.size})`
+                          : `✓ Verify book matches on this page (${bookMatchIds.size})`}
                     </button>
                   )}
                   {checkedIds.size > 0 && (
@@ -3686,8 +3721,8 @@ export function SgfAutoSolveView() {
                   ←
                 </button>
                 <span>
-                  {queueOffset + 1}–
-                  {Math.min(queueOffset + QUEUE_PAGE_SIZE, filteredQueueItems.length)} /{' '}
+                  {(safeQueuePage - 1) * QUEUE_PAGE_SIZE + 1}–
+                  {Math.min(safeQueuePage * QUEUE_PAGE_SIZE, filteredQueueItems.length)} /{' '}
                   {filteredQueueItems.length}
                 </span>
                 <button
@@ -3703,10 +3738,7 @@ export function SgfAutoSolveView() {
 
             {/* Problem List */}
             <div className="mt-2 max-h-[640px] space-y-1 overflow-y-auto pr-0.5">
-              {filteredQueueItems
-                .slice(queueOffset, queueOffset + QUEUE_PAGE_SIZE)
-                .map(({ it }, rowIdx) => {
-                const fIdx = queueOffset + rowIdx;
+              {pageRows.map(({ it }, rowIdx) => {
                 const isActive = activeItem?.parsed.id === it.parsed.id;
                 const isChecked = checkedIds.has(it.parsed.id);
                 const itemCmp =
@@ -3744,7 +3776,7 @@ export function SgfAutoSolveView() {
                       checked={isChecked}
                       disabled={batchRunning}
                       onChange={() => {}}
-                      onClick={(e) => handleToggleCheck(it.parsed.id, fIdx, e)}
+                      onClick={(e) => handleToggleCheck(it.parsed.id, rowIdx, e)}
                       title={
                         locale === 'zh'
                           ? '勾选批量解答（支持 Shift+点击连选）'

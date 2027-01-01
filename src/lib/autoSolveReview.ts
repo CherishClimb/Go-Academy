@@ -1,6 +1,14 @@
 import type { VariationMoveNode } from '../types/puzzle.ts';
 import { hasRightAnswer } from './solvedTree.ts';
-import type { ComparisonVerdict } from './sgfAutoSolve.ts';
+import type { ComparisonVerdict, ParsedSgfSolveItem } from './sgfAutoSolve.ts';
+
+export const QUEUE_PAGE_SIZE = 50;
+
+/** Slice after filtering. The list, checkbox range and quick actions share this exact page. */
+export function queuePageRows<T>(filtered: readonly T[], page: number): T[] {
+  const offset = (page - 1) * QUEUE_PAGE_SIZE;
+  return filtered.slice(offset, offset + QUEUE_PAGE_SIZE);
+}
 
 export type AutoSolveQueueFilter =
   | 'all'
@@ -30,6 +38,77 @@ export function reconcileHumanVerified(
   moves: readonly VariationMoveNode[]
 ): boolean {
   return humanVerified === true && canMarkHumanVerified(moves);
+}
+
+/** Only moves and judgments matter. A change to notes, tags or engine figures keeps the review. */
+export function sameReviewedAnswers(
+  before: readonly VariationMoveNode[],
+  after: readonly VariationMoveNode[]
+): boolean {
+  return before.length === after.length && before.every((m, i) => {
+    const next = after[i];
+    return m.color === next.color && m.x === next.x && m.y === next.y &&
+      Boolean(m.pass) === Boolean(next.pass) && m.outcome === next.outcome &&
+      sameReviewedAnswers(m.children, next.children);
+  });
+}
+
+/** The comparison badge checks only the first move. Approval requires the whole set of lines. */
+export function matchesConfirmedBookAnswers(item: {
+  parsed: Pick<ParsedSgfSolveItem, 'originalBranches' | 'toPlay' | 'turnConflict' | 'existingMoveCount' | 'rawSgf'>;
+  moves: readonly VariationMoveNode[];
+}): boolean {
+  const { originalBranches: book, toPlay, turnConflict, existingMoveCount, rawSgf } = item.parsed;
+  if (!book?.length || turnConflict || !canMarkHumanVerified(item.moves)) return false;
+  // IT means "interesting", not "correct". The preview treats it as a useful hint.
+  if (rawSgf && /\bIT\s*\[/.test(rawSgf)) return false;
+  const key = (color: string, x: number, y: number) => `${color}:${x},${y}`;
+  const expected = new Set<string>();
+  const prefixes = new Set<string>();
+  // The SGF preview caps depth and fanout. Restored progress can lack the full move count,
+  // so leave previews at the extraction limits for the teacher to inspect.
+  if (book.length >= 16) return false;
+  const replies = new Map<string, Set<string>>();
+  for (const [index, line] of book.entries()) {
+    if (
+      !line.moves?.length || !Array.isArray(line.pv) || line.pv.length !== line.moves.length ||
+      line.pv.includes('PASS') || line.moves.length >= 20 || line.moves[0].color !== toPlay
+    ) return false;
+    let path = '';
+    for (const m of line.moves) {
+      const step = key(m.color, m.x, m.y);
+      if (!rawSgf) {
+        const choices = replies.get(path) ?? new Set<string>();
+        choices.add(step);
+        if (choices.size >= (path ? 3 : 12)) return false;
+        replies.set(path, choices);
+      }
+      path = path ? path + '/' + step : step;
+      prefixes.add(path);
+    }
+    if (line.hintOutcome === 'wrong') continue;
+    if (
+      line.hintOutcome !== 'right' || line.assumed || (index === 0 && line.assumed === undefined) ||
+      (line.firstOutcome !== undefined && line.firstOutcome !== 'right')
+    ) return false;
+    expected.add(path);
+  }
+  if (!expected.size || prefixes.size < existingMoveCount) return false;
+
+  function visit(nodes: readonly VariationMoveNode[], prefix: string): boolean {
+    let confirmed = false;
+    for (const node of nodes) {
+      if (node.outcome === 'wrong') continue;
+      if (node.outcome !== 'right' || node.pass || node.x == null || node.y == null) return false;
+      const path = prefix + key(node.color, node.x, node.y);
+      if (node.children.length) {
+        if (!visit(node.children, path + '/')) return false;
+      } else if (!expected.delete(path)) return false;
+      confirmed = true;
+    }
+    return confirmed;
+  }
+  return visit(item.moves, '') && expected.size === 0;
 }
 
 export interface BatchSolveCandidate {

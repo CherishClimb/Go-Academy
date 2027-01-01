@@ -75,3 +75,9 @@
 ### ADR-014 · SGF Auto-Solve Human Verification (`humanVerified`) & Batch AI Skip Protection
 - **Decision:** In the SGF Auto-Solve Studio (`SgfAutoSolveView` / `src/lib/autoSolveReview.ts`), problems with at least one confirmed non-pass right move (ADR-012) may be marked `humanVerified: true`. Batch KataGo runs automatically skip all `humanVerified` items (single-item re-run requires confirmation and clears the badge on success), and losing the last confirmed right move clears `humanVerified` automatically. `humanVerified` round-trips across checkpoints, `_progress.json`, `_tsumego.json` (`academy.humanVerified`), and Pool imports.
 - **Reason:** Prevents wasting GPU/CPU compute or overwriting teacher-reviewed answers during subsequent batch passes.
+
+#### Page review and answer changes
+- The rendered page is the selection boundary (50 rows after filtering). Navigation, search and filter changes clear the selection and Shift anchor.
+- A teacher can approve the page's explicit, complete book matches in one action. Compare every confirmed solution with the current `moves` tree, including colors and continuations.
+- The first-move comparison remains a reading aid. Assumed, unresolved, truncated and pass-dependent lines need individual review.
+- Changing a move or judgment invalidates the badge even if another right move remains. Notes, levels and tags alone preserve it.

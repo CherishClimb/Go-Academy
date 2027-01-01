@@ -4,6 +4,9 @@ import {
   canMarkHumanVerified,
   findNextUnverifiedId,
   matchesAutoSolveFilter,
+  matchesConfirmedBookAnswers,
+  queuePageRows,
+  sameReviewedAnswers,
   reconcileHumanVerified,
   selectBatchSolveTargets,
 } from '../src/lib/autoSolveReview.ts';
@@ -13,6 +16,7 @@ import {
   buildCollectionExport,
   buildFunWithTsumegoExport,
   parseCollectionExportJson,
+  parseUnansweredSgfItem,
   parseSolvedJsonForPoolImport,
   type CollectionBuildItemInput,
   type CollectionMetaInput,
@@ -93,6 +97,94 @@ function sampleItem(
     humanVerified,
   };
 }
+
+test('the 121-problem queue selects only the rendered page, including after a filter', () => {
+  const rows = Array.from({ length: 121 }, (_, i) => ({ id: String(i + 1) }));
+  const select = (page: number) => queuePageRows(rows, page).map((row) => row.id);
+  assert.deepEqual([1, 2, 3].map((p) => select(p).length), [50, 50, 21]);
+  assert.equal(select(1).at(-1), '50');
+  assert.equal(select(2)[0], '51');
+  assert.equal(select(3).at(-1), '121');
+  const selection = new Set(select(1));
+  assert.equal(rows.filter((r) => !selection.has(r.id)).length, 71);
+  const filtered = rows.filter((_, i) => i % 2 === 0);
+  assert.equal(queuePageRows(filtered, 2)[0].id, '101');
+  assert.equal(queuePageRows(filtered, 2).length, 11);
+});
+
+function line(coords: string, outcome: VariationMoveNode['outcome'] = 'right'): VariationMoveNode {
+  const [col, row, ...tail] = coords;
+  return {
+    color: 'B', x: col.charCodeAt(0) - 97, y: row.charCodeAt(0) - 97, outcome,
+    children: tail.length ? [line(tail.join(''))] : [],
+  };
+}
+
+function bookMatch(body: string, moves: VariationMoveNode[]) {
+  const parsed = parseUnansweredSgfItem('book.sgf', `(;SZ[19]PL[B]AB[aa]AW[bb]${body})`);
+  return matchesConfirmedBookAnswers({ parsed, moves });
+}
+
+test('one click requires an explicit book solution and every move in the correct color', () => {
+  const book = ';B[gg]TE[1];W[hh];B[ii]C[RIGHT]';
+  const answer = line('gghhii');
+  answer.children[0].color = 'W';
+  assert.ok(bookMatch(book, [answer]));
+  assert.equal(bookMatch(book, [line('gg')]), false);
+  assert.equal(bookMatch(book, [line('gghhii')]), false);
+  assert.equal(bookMatch(';B[gg];W[hh];B[ii]', [answer]), false);
+  assert.equal(bookMatch(';B[gg]IT[1]', [line('gg')]), false);
+  assert.equal(bookMatch(';B[gg]TE[1]', [line('ggie')]), false);
+  assert.equal(bookMatch(';B[gg]TE[1];W[];B[ii]', [line('gg')]), false);
+  assert.equal(bookMatch(';B[gg]TE[1]', [line('gg', 'unknown')]), false);
+  assert.equal(bookMatch(';B[gg]TE[1]', [line('gg'), line('jj', 'unknown')]), false);
+  assert.equal(bookMatch(';B[gg]TE[1]', [line('gg'), line('jj')]), false);
+  assert.equal(bookMatch(';B[gg]TE[1]', [line('gg'), line('jj', 'wrong')]), true);
+  const different = structuredClone(answer);
+  different.children[0].x = 15;
+  assert.equal(bookMatch(book, [different]), false);
+  const uncertain = structuredClone(answer);
+  uncertain.children[0].outcome = 'unknown';
+  assert.equal(bookMatch(book, [uncertain]), false);
+});
+
+test('every right branch must match, even after a shared first move, and previews cannot certify a book', () => {
+  const book = '(;B[gg]TE[1])(;B[jj]TE[1])';
+  assert.equal(bookMatch(book, [line('gg')]), false);
+  assert.equal(bookMatch(book, [line('jj'), line('gg')]), true);
+  const root = line('gg');
+  const reply = (point: string) => ({ ...line(point), color: 'W' as const });
+  root.children = [reply('hh'), reply('ii')];
+  assert.equal(bookMatch(';B[gg]TE[1](;W[hh])(;W[ii])', [root]), true);
+  assert.equal(bookMatch(';B[gg]TE[1](;W[hh])(;W[ii])(;W[jj])(;W[kk])', [root]), false);
+  assert.equal(bookMatch(';B[gg]TE[1](;W[hh])(;W[ii])(;W[jj])(;W[kk])',
+    [{ ...root, children: [...root.children, reply('jj')] }]), false);
+});
+
+test('a long or capped original cannot pass review on a matching preview', () => {
+  const coords = Array.from({ length: 22 }, (_, i) =>
+    String.fromCharCode(97 + (i % 19), 99 + Math.floor(i / 19))
+  );
+  const body = coords.map((pt, i) => ';' + (i % 2 ? 'W' : 'B') + '[' + pt + ']TE[1]').join('');
+  const parsed = parseUnansweredSgfItem('long.sgf', '(;SZ[19]PL[B]AB[aa]AW[bb]' + body + ')');
+  const branch = parsed.originalBranches![0];
+  assert.ok(branch.moves.length < coords.length);
+  const moves = branch.moves.reduceRight<VariationMoveNode[]>(
+    (children, stone) => [{ ...stone, outcome: 'right', children }], []
+  );
+  assert.equal(matchesConfirmedBookAnswers({ parsed, moves }), false);
+  const restored = { ...parsed, rawSgf: '', existingMoveCount: branch.moves.length };
+  assert.equal(matchesConfirmedBookAnswers({ parsed: restored, moves }), false);
+});
+
+test('changing a continuation or judgment invalidates the review even with a surviving right move', () => {
+  const roots = [line('gghhii'), line('jj')];
+  assert.equal(sameReviewedAnswers(roots, structuredClone(roots)), true);
+  assert.equal(sameReviewedAnswers(roots, [{ ...roots[0], comment: 'Teacher note' }, roots[1]]), true);
+  assert.equal(sameReviewedAnswers(roots, [line('gghhkk'), line('jj')]), false);
+  assert.equal(sameReviewedAnswers(roots, [line('gghhii', 'wrong'), line('jj')]), false);
+  assert.equal(sameReviewedAnswers(roots, [line('jj')]), false);
+});
 
 test('batch AI solve skips all humanVerified items while keeping unverified targets', () => {
   const queue = [
