@@ -94,6 +94,8 @@ export interface AuthorDraftPuzzle extends Partial<PuzzleTags>, Partial<Candidat
   aiSummary?: string;
   /** Natural-language teaching explanation for students. */
   explanation?: string;
+  /** True once a teacher/admin has manually reviewed and approved the answer tree (skipped by batch AI re-runs). */
+  humanVerified?: boolean;
   status?: 'draft' | 'ready';
 }
 

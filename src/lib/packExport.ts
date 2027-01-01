@@ -249,6 +249,9 @@ export function normalizeDraftPuzzle(value: unknown, path = 'puzzle'): AuthorDra
   if (draft.unlistedMoves === 'wrong' || draft.unlistedMoves === 'uncovered') {
     puzzle.unlistedMoves = draft.unlistedMoves;
   }
+  if (draft.humanVerified === true) {
+    puzzle.humanVerified = true;
+  }
   if (draft.playerTags !== undefined && draft.playerTags !== null) {
     if (
       !Array.isArray(draft.playerTags) ||

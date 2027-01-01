@@ -281,10 +281,10 @@ export function VariationReviewModal({
           })}
         </div>
 
-        {/* Main Body: Board (left) + Variation Branch List (right) */}
-        <div className="grid flex-1 gap-4 overflow-y-auto p-5 md:grid-cols-[minmax(0,1fr)_340px]">
+        {/* Main Body: Fixed Board (left) + Independently Scrolling Variation Branch List (right) */}
+        <div className="grid min-h-0 flex-1 gap-4 overflow-y-auto p-5 md:grid-cols-[minmax(0,1fr)_340px] md:overflow-hidden">
           {/* Interactive Board */}
-          <div className="flex flex-col">
+          <div className="flex flex-col self-start md:max-h-full">
             <div className="mb-2 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-stone-800">
                 <span
@@ -309,7 +309,7 @@ export function VariationReviewModal({
               )}
             </div>
 
-            <div className="mx-auto w-full max-w-[460px]">
+            <div className="mx-auto w-full max-w-[min(460px,calc(100vh-230px))]">
               <AuthorGoBoard
                 boardSize={current.boardSize}
                 stones={snapshot.stones}
@@ -377,7 +377,7 @@ export function VariationReviewModal({
           </div>
 
           {/* Right: Kept Variation Branches */}
-          <div className="flex flex-col rounded-xl border border-stone-200 bg-stone-50/70 p-3">
+          <div className="flex min-h-0 flex-col rounded-xl border border-stone-200 bg-stone-50/70 p-3 md:overflow-y-auto">
             <div className="flex items-center justify-between gap-2 pb-2">
               <span className="text-xs font-bold text-stone-900">
                 {fmt(t.curriculum.pool.varModal.keptBranches, {

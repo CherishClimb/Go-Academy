@@ -42,6 +42,14 @@ import {
 } from '../lib/sgfAutoSolve';
 import { highestIndex, resolveProblemId, type AssignedProblemId } from '../lib/problemIdentity';
 import {
+  canMarkHumanVerified,
+  findNextUnverifiedId,
+  matchesAutoSolveFilter,
+  reconcileHumanVerified,
+  selectBatchSolveTargets,
+  type AutoSolveQueueFilter,
+} from '../lib/autoSolveReview';
+import {
   candidatesFromTree,
   hasRightAnswer,
   mergeTeacherLines,
@@ -102,6 +110,8 @@ interface AutoSolveQueueItem {
   collectionIndex: number;
   /** ID the problem was imported with. */
   assignedId?: AssignedProblemId;
+  /** True once manually reviewed & approved by teacher/admin (auto-skipped during batch AI runs). */
+  humanVerified?: boolean;
 }
 
 /** Replaces an item's answers and refreshes everything derived from them. */
@@ -111,6 +121,7 @@ function withAnswers(item: AutoSolveQueueItem, moves: VariationMoveNode[]): Auto
     moves,
     candidates: candidatesFromTree(item.parsed.boardSize, moves, item.candidates),
     status: statusOf(moves),
+    humanVerified: reconcileHumanVerified(item.humanVerified, moves),
     errorMsg: null,
   };
 }
@@ -196,6 +207,7 @@ function upgradeSavedItem(item: AutoSolveQueueItem, position: number): AutoSolve
       ? { parsed: { ...item.parsed, originalBranches: readOriginalBranches(item.parsed.originalBranches) } }
       : {}),
     collectionIndex: item.collectionIndex ?? position + 1,
+    humanVerified: reconcileHumanVerified(item.humanVerified, answers.moves),
     status:
       item.status === 'solving' || item.status === 'solved' ? statusOf(answers.moves) : item.status,
   };
@@ -419,9 +431,8 @@ export function SgfAutoSolveView() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [queueSearch, setQueueSearch] = useState('');
   const [queuePage, setQueuePage] = useState(1);
-  const [queueStatusFilter, setQueueStatusFilter] = useState<
-    'all' | 'pending' | 'solved' | 'diff'
-  >('all');
+  const [queueStatusFilter, setQueueStatusFilter] =
+    useState<AutoSolveQueueFilter>('all');
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [batchRunning, setBatchRunning] = useState(false);
@@ -899,6 +910,7 @@ export function SgfAutoSolveView() {
       moves: [],
       candidates: [],
       collectionIndex,
+      humanVerified: false,
     };
   }
 
@@ -1153,6 +1165,7 @@ export function SgfAutoSolveView() {
           ...(p.unlistedMoves ? { unlistedMoves: p.unlistedMoves } : {}),
           collectionIndex: p.index,
           assignedId: { id: p.id, collectionId: meta.id },
+          humanVerified: reconcileHumanVerified(p.humanVerified, p.moves),
         };
       });
 
@@ -1309,6 +1322,7 @@ export function SgfAutoSolveView() {
           { ...cur, candidates },
           mergeTeacherLines(treeFromCandidates(candidates, locale), cur.moves, cur.parsed.boardSize)
         ),
+        humanVerified: false,
         estimatedDifficulty: estimated,
         ...(autoEstimateLevel ? { levels: [estimated.level] } : {}),
         // Strip heavy ownershipMap & raw bestMoves from state (already parsed into `candidates`)
@@ -1341,20 +1355,45 @@ export function SgfAutoSolveView() {
   async function handleSolveCheckedOrActive() {
     if (batchRunning || (!cpuReady && !gpuReady)) return;
 
-    const selectedTargets =
-      checkedIds.size > 0
-        ? items.filter((it) => checkedIds.has(it.parsed.id))
-        : activeItem
-          ? [activeItem]
-          : [];
+    const plan = selectBatchSolveTargets(
+      items.map((it) => ({ id: it.parsed.id, humanVerified: it.humanVerified, item: it })),
+      checkedIds,
+      activeItem
+        ? { id: activeItem.parsed.id, humanVerified: activeItem.humanVerified, item: activeItem }
+        : null
+    );
 
-    if (selectedTargets.length === 0) return;
+    if (plan.mode === 'empty') return;
 
-    // Single-item solve (fast path without full batch progress chrome when only 1 item)
-    if (selectedTargets.length === 1 && checkedIds.size === 0) {
-      await solveSingleItem(selectedTargets[0]);
+    if (plan.mode === 'batch' && plan.targets.length === 0) {
+      setFeedback(
+        locale === 'zh'
+          ? `已选的 ${plan.skippedVerified.length} 题均已人工审核，已自动跳过，未重新运行 AI。如需重跑请先取消「已审核」标记。`
+          : locale === 'de'
+            ? `Alle ${plan.skippedVerified.length} ausgewählten Aufgaben sind bereits manuell geprüft und wurden übersprungen.`
+            : `All ${plan.skippedVerified.length} selected problem(s) are already human-verified and were skipped.`
+      );
       return;
     }
+
+    // Single-item solve (fast path without full batch progress chrome when only 1 item)
+    if (plan.mode === 'single') {
+      const target = plan.targets[0].item;
+      if (target.humanVerified) {
+        const confirmMsg =
+          locale === 'zh'
+            ? `「${target.title}」已标记为「人工已审核」，确定仍要重新运行 KataGo 吗？\n\n重跑成功后将自动取消「已审核」标记，需要重新确认。`
+            : locale === 'de'
+              ? `„${target.title}“ ist bereits als manuell geprüft markiert. Trotzdem neu mit KataGo berechnen?`
+              : `"${target.title}" is already marked Human Verified. Re-run KataGo anyway? (This will clear its verified badge.)`;
+        if (!window.confirm(confirmMsg)) return;
+      }
+      await solveSingleItem(target);
+      return;
+    }
+
+    const selectedTargets = plan.targets.map((t) => t.item);
+    const skippedCount = plan.skippedVerified.length;
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1374,12 +1413,20 @@ export function SgfAutoSolveView() {
     setBatchRunning(false);
     setBatchProgress(null);
     abortRef.current = null;
+    const skippedNote =
+      skippedCount > 0
+        ? locale === 'zh'
+          ? `（已自动跳过 ${skippedCount} 道人工已审核题目）`
+          : locale === 'de'
+            ? ` (${skippedCount} manuell geprüfte übersprungen)`
+            : ` (auto-skipped ${skippedCount} human-verified)`
+        : '';
     setFeedback(
       locale === 'zh'
-        ? `批量解答完成：成功 ${okCount} / ${selectedTargets.length} 题。可点击右上角「导出」生成 Fun with Tsumego JSON 或 SGF。`
+        ? `批量解答完成：成功 ${okCount} / ${selectedTargets.length} 题${skippedNote}。可点击右上角「导出」生成 Fun with Tsumego JSON 或 SGF。`
         : locale === 'de'
-          ? `Fertig: ${okCount} von ${selectedTargets.length} Aufgaben berechnet.`
-          : `Batch complete: solved ${okCount} / ${selectedTargets.length} problems.`
+          ? `Fertig: ${okCount} von ${selectedTargets.length} Aufgaben berechnet${skippedNote}.`
+          : `Batch complete: solved ${okCount} / ${selectedTargets.length} problems${skippedNote}.`
     );
   }
 
@@ -1437,6 +1484,106 @@ export function SgfAutoSolveView() {
     setCheckedIds(new Set(pendingVisible));
   }
 
+  function handleSelectUnverifiedFiltered() {
+    const unverifiedVisible = filteredQueueItems
+      .filter(({ it }) => !it.humanVerified)
+      .map(({ it }) => it.parsed.id);
+    setCheckedIds(new Set(unverifiedVisible));
+  }
+
+  function handleToggleHumanVerified(itemId: string, advanceToNext = false) {
+    const target = items.find((it) => it.parsed.id === itemId);
+    if (!target) return;
+    const nextValue = advanceToNext ? true : !target.humanVerified;
+    if (nextValue && !canMarkHumanVerified(target.moves)) {
+      setFeedback(
+        locale === 'zh'
+          ? '需至少有 1 条确认的「✓ 正解」后，才能标记为人工已审核。'
+          : locale === 'de'
+            ? 'Mindestens eine bestätigte richtige Antwort ist erforderlich, um die Aufgabe als geprüft zu markieren.'
+            : 'At least one confirmed right answer is required before marking Human Verified.'
+      );
+      return;
+    }
+    updateItem(itemId, (cur) => ({
+      ...cur,
+      humanVerified: nextValue ? canMarkHumanVerified(cur.moves) : false,
+    }));
+    if (advanceToNext) {
+      const nextInFiltered = findNextUnverifiedId(
+        filteredQueueItems.map(({ it }) => ({
+          id: it.parsed.id,
+          humanVerified: it.parsed.id === itemId ? true : it.humanVerified,
+        })),
+        itemId
+      );
+      const nextInAll =
+        nextInFiltered ??
+        findNextUnverifiedId(
+          items.map((it) => ({
+            id: it.parsed.id,
+            humanVerified: it.parsed.id === itemId ? true : it.humanVerified,
+          })),
+          itemId
+        );
+      if (nextInAll) {
+        setSelectedId(nextInAll);
+      } else {
+        setFeedback(
+          locale === 'zh'
+            ? '🎉 当前题集所有题目均已完成人工审核！'
+            : locale === 'de'
+              ? '🎉 Alle Aufgaben dieser Sammlung sind nun manuell geprüft!'
+              : '🎉 All problems in this collection are now human-verified!'
+        );
+      }
+    }
+  }
+
+  function handleBatchSetHumanVerified(verified: boolean) {
+    if (checkedIds.size === 0) return;
+    let updated = 0;
+    let skippedNoRight = 0;
+    for (const it of items) {
+      if (!checkedIds.has(it.parsed.id)) continue;
+      if (verified && !canMarkHumanVerified(it.moves)) {
+        skippedNoRight += 1;
+        continue;
+      }
+      if (Boolean(it.humanVerified) !== verified) updated += 1;
+    }
+    setItems((prev) =>
+      prev.map((it) => {
+        if (!checkedIds.has(it.parsed.id)) return it;
+        if (verified && !canMarkHumanVerified(it.moves)) return it;
+        return { ...it, humanVerified: verified };
+      })
+    );
+    if (verified) {
+      const skipNote =
+        skippedNoRight > 0
+          ? locale === 'zh'
+            ? `（跳过 ${skippedNoRight} 道尚无正解的题目）`
+            : ` (${skippedNoRight} without right answer skipped)`
+          : '';
+      setFeedback(
+        locale === 'zh'
+          ? `✅ 已将 ${updated} 题标记为「人工已审核」${skipNote}，后续批量跑 AI 将自动跳过。`
+          : locale === 'de'
+            ? `✅ ${updated} Aufgabe(n) als manuell geprüft markiert${skipNote}.`
+            : `✅ Marked ${updated} problem(s) as Human Verified${skipNote}.`
+      );
+    } else {
+      setFeedback(
+        locale === 'zh'
+          ? `已取消 ${updated} 题的人工审核标记。`
+          : locale === 'de'
+            ? `Prüfstatus bei ${updated} Aufgabe(n) entfernt.`
+            : `Cleared Human Verified tag on ${updated} problem(s).`
+      );
+    }
+  }
+
   function handleSelectFirstN(n: number) {
     const slice = filteredQueueItems.slice(0, n).map(({ it }) => it.parsed.id);
     setCheckedIds(new Set(slice));
@@ -1490,6 +1637,7 @@ export function SgfAutoSolveView() {
           candidates: it.candidates,
           moves: it.moves,
           unlistedMoves: it.unlistedMoves,
+          humanVerified: it.humanVerified,
           kataResult: it.kataResult,
           title: it.title,
           objective: it.objective,
@@ -1647,6 +1795,7 @@ export function SgfAutoSolveView() {
       ...cur,
       parsed: { ...cur.parsed, toPlay: nextTurn, turnConflict: undefined },
       status: 'pending',
+      humanVerified: false,
       kataResult: null,
       moves: [],
       candidates: [],
@@ -2116,6 +2265,8 @@ export function SgfAutoSolveView() {
     (it) => it.status !== 'solved' && it.status !== 'solving'
   ).length;
   const solvedCount = items.filter((it) => it.status === 'solved').length;
+  const verifiedCount = items.filter((it) => it.humanVerified === true).length;
+  const unverifiedCount = items.length - verifiedCount;
 
   const comparisonStats = useMemo(() => {
     let withOriginal = 0;
@@ -2154,14 +2305,22 @@ export function SgfAutoSolveView() {
     return items
       .map((it, origIdx) => ({ it, origIdx }))
       .filter(({ it, origIdx }) => {
-        if (queueStatusFilter === 'pending' && it.status === 'solved') return false;
-        if (queueStatusFilter === 'solved' && it.status !== 'solved') return false;
-        if (queueStatusFilter === 'diff') {
-          const cmp = compareOriginalWithKataGo(
-            it.parsed.originalBranches,
-            it.candidates
-          );
-          if (cmp.verdict !== 'diff') return false;
+        const diffVerdict =
+          queueStatusFilter === 'diff'
+            ? compareOriginalWithKataGo(
+                it.parsed.originalBranches,
+                it.candidates
+              ).verdict
+            : undefined;
+        if (
+          !matchesAutoSolveFilter({
+            status: it.status,
+            humanVerified: it.humanVerified,
+            filter: queueStatusFilter,
+            diffVerdict,
+          })
+        ) {
+          return false;
         }
         if (q) {
           const hay = `#${origIdx + 1} ${it.title} ${it.parsed.fileName}`.toLowerCase();
@@ -2237,17 +2396,41 @@ export function SgfAutoSolveView() {
     locale,
   ]);
 
+  const checkedSolvePlan = useMemo(
+    () =>
+      selectBatchSolveTargets(
+        items.map((it) => ({ id: it.parsed.id, humanVerified: it.humanVerified })),
+        checkedIds,
+        activeItem
+          ? { id: activeItem.parsed.id, humanVerified: activeItem.humanVerified }
+          : null
+      ),
+    [items, checkedIds, activeItem]
+  );
+
   const primarySolveLabel = batchRunning
     ? `⏹ ${L.stopBtn}${batchProgress ? ` (${batchProgress.done}/${batchProgress.total})` : ''}`
     : checkedIds.size > 0
-      ? locale === 'zh'
-        ? `⚡ 一键解答选中 (${checkedIds.size})`
-        : `⚡ Solve Selected (${checkedIds.size})`
+      ? checkedSolvePlan.targets.length === 0
+        ? locale === 'zh'
+          ? `✅ 已选均已审核 (${checkedIds.size})`
+          : `✅ All Selected Verified (${checkedIds.size})`
+        : checkedSolvePlan.skippedVerified.length > 0
+          ? locale === 'zh'
+            ? `⚡ 解答未审 (${checkedSolvePlan.targets.length} · 跳过${checkedSolvePlan.skippedVerified.length}已审)`
+            : `⚡ Solve Unverified (${checkedSolvePlan.targets.length}, skip ${checkedSolvePlan.skippedVerified.length})`
+          : locale === 'zh'
+            ? `⚡ 一键解答选中 (${checkedSolvePlan.targets.length})`
+            : `⚡ Solve Selected (${checkedSolvePlan.targets.length})`
       : activeItem?.status === 'solving'
         ? L.solvingBtn
-        : locale === 'zh'
-          ? '⚡ 一键解答当前题'
-          : '⚡ Solve Current';
+        : activeItem?.humanVerified
+          ? locale === 'zh'
+            ? '🔄 重跑当前题（已审核）'
+            : '🔄 Re-run Current (Verified)'
+          : locale === 'zh'
+            ? '⚡ 一键解答当前题'
+            : '⚡ Solve Current';
 
   return (
     <div className="space-y-3">
@@ -2348,6 +2531,18 @@ export function SgfAutoSolveView() {
             {items.length > 0 && (
               <span className="shrink-0 rounded-full bg-stone-100 px-2.5 py-0.5 text-[11px] font-semibold text-stone-700">
                 {solvedCount}/{items.length}
+              </span>
+            )}
+            {verifiedCount > 0 && (
+              <span
+                className="shrink-0 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800"
+                title={
+                  locale === 'zh'
+                    ? '已人工审核的题目在批量运行 KataGo 时会自动跳过'
+                    : 'Human-verified problems are automatically skipped during batch KataGo runs'
+                }
+              >
+                ✓ {locale === 'zh' ? `已审 ${verifiedCount}` : `Verified ${verifiedCount}`}
               </span>
             )}
             {(saveState === 'saved' || saveState === 'pending') && (
@@ -3161,7 +3356,7 @@ export function SgfAutoSolveView() {
           </div>
         </section>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-[310px_minmax(0,1fr)]">
+        <div className="grid gap-4 xl:grid-cols-[280px_minmax(0,1fr)] xl:items-start">
           {/* Left Multi-Select Problem Queue */}
           <aside className="flex flex-col rounded-2xl border border-stone-200 bg-white p-3 shadow-xs">
             {/* Search & Compact Status Filter */}
@@ -3180,12 +3375,14 @@ export function SgfAutoSolveView() {
                 />
               )}
 
-              <div className="flex gap-1 text-[11px] font-semibold">
+              <div className="grid grid-cols-3 gap-1 text-[11px] font-semibold">
                 {(
                   [
                     ['all', `${locale === 'zh' ? '全部' : 'All'} ${items.length}`],
                     ['pending', `${locale === 'zh' ? '待标' : 'Todo'} ${pendingCount}`],
                     ['solved', `${locale === 'zh' ? '已标' : 'Done'} ${solvedCount}`],
+                    ['unverified', `${locale === 'zh' ? '未审' : 'Unrev'} ${unverifiedCount}`],
+                    ['verified', `${locale === 'zh' ? '✓已审' : '✓Ver'} ${verifiedCount}`],
                     ...(comparisonStats.compared > 0
                       ? ([['diff', `${locale === 'zh' ? '差异' : 'Diff'} ${comparisonStats.diff}`]] as const)
                       : []),
@@ -3195,10 +3392,14 @@ export function SgfAutoSolveView() {
                     key={val}
                     type="button"
                     onClick={() => setQueueStatusFilter(val)}
-                    className={`flex-1 cursor-pointer rounded-md py-1 transition ${
+                    className={`cursor-pointer truncate rounded-md px-1 py-1 transition ${
                       queueStatusFilter === val
-                        ? 'bg-stone-900 text-white'
-                        : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                        ? val === 'verified'
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-stone-900 text-white'
+                        : val === 'verified' && verifiedCount > 0
+                          ? 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                          : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
                     }`}
                   >
                     {lbl}
@@ -3227,7 +3428,7 @@ export function SgfAutoSolveView() {
                   </span>
                 </label>
 
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
                   {pendingCount > 0 && (
                     <button
                       type="button"
@@ -3236,6 +3437,21 @@ export function SgfAutoSolveView() {
                       className="cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-700 ring-1 ring-stone-200 hover:bg-stone-100"
                     >
                       {locale === 'zh' ? '未标' : 'Todo'}
+                    </button>
+                  )}
+                  {unverifiedCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={batchRunning}
+                      onClick={handleSelectUnverifiedFiltered}
+                      className="cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 ring-1 ring-emerald-200 hover:bg-emerald-50"
+                      title={
+                        locale === 'zh'
+                          ? '选中当前筛选出的所有未审核题目'
+                          : 'Select all visible unverified problems'
+                      }
+                    >
+                      {locale === 'zh' ? '未审' : 'Unrev'}
                     </button>
                   )}
                   {filteredQueueItems.length > 10 && (
@@ -3249,14 +3465,42 @@ export function SgfAutoSolveView() {
                     </button>
                   )}
                   {checkedIds.size > 0 && (
-                    <button
-                      type="button"
-                      disabled={batchRunning}
-                      onClick={handleClearSelection}
-                      className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-semibold text-stone-500 hover:bg-stone-200 hover:text-stone-800"
-                    >
-                      {locale === 'zh' ? '清空' : 'None'}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={batchRunning}
+                        onClick={() => handleBatchSetHumanVerified(true)}
+                        className="cursor-pointer rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-700"
+                        title={
+                          locale === 'zh'
+                            ? '将已选中有正解的题目批量标记为人工已审核'
+                            : 'Mark selected solved problems as Human Verified'
+                        }
+                      >
+                        {locale === 'zh' ? '✓标已审' : '✓Verify'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={batchRunning}
+                        onClick={() => handleBatchSetHumanVerified(false)}
+                        className="cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-600 ring-1 ring-stone-200 hover:bg-stone-100"
+                        title={
+                          locale === 'zh'
+                            ? '取消已选题目的已审核标记'
+                            : 'Clear Human Verified tag on selected problems'
+                        }
+                      >
+                        {locale === 'zh' ? '消审' : 'Unver'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={batchRunning}
+                        onClick={handleClearSelection}
+                        className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-semibold text-stone-500 hover:bg-stone-200 hover:text-stone-800"
+                      >
+                        {locale === 'zh' ? '清空' : 'None'}
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -3544,6 +3788,18 @@ export function SgfAutoSolveView() {
                           {it.levels[0]}
                         </span>
                       )}
+                      {it.humanVerified && (
+                        <span
+                          className="rounded bg-emerald-100 px-1 py-0.5 font-bold text-emerald-800"
+                          title={
+                            locale === 'zh'
+                              ? '已人工审核 · 批量跑 AI 时自动跳过'
+                              : 'Human Verified · auto-skipped in batch AI'
+                          }
+                        >
+                          {locale === 'zh' ? '✓审' : '✓'}
+                        </span>
+                      )}
                       {itemCmp === 'diff' && (
                         <span
                           className="rounded bg-amber-100 px-1 py-0.5 font-bold text-amber-900"
@@ -3590,11 +3846,11 @@ export function SgfAutoSolveView() {
             </p>
           </aside>
 
-          {/* Right Workspace: Go Board + Calm 2-Tab Inspector */}
+          {/* Right Workspace: Sticky Complete Go Board + Independently Scrolling Inspector */}
           {activeItem && (
-            <section className="grid gap-5 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs xl:grid-cols-[minmax(320px,450px)_minmax(0,1fr)]">
-              {/* Board Column */}
-              <div className="space-y-3">
+            <section className="grid gap-5 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs md:grid-cols-[minmax(280px,430px)_minmax(0,1fr)] md:items-start">
+              {/* Board Column — stays pinned & complete in viewport while checking variations */}
+              <div className="space-y-3 md:sticky md:top-3 md:self-start">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="rounded-md bg-stone-900 px-2 py-0.5 text-[11px] font-bold text-white">
@@ -3675,7 +3931,7 @@ export function SgfAutoSolveView() {
                   </div>
                 </div>
 
-                <div className="mx-auto max-w-[440px]">
+                <div className="mx-auto w-full max-w-[min(430px,calc(100vh-200px))]">
                   <AuthorGoBoard
                     boardSize={activeItem.parsed.boardSize}
                     stones={playbackSnapshot?.stones ?? activeItem.parsed.stones}
@@ -3913,10 +4169,10 @@ export function SgfAutoSolveView() {
                 )}
               </div>
 
-              {/* Right Calm 2-Tab Inspector */}
-              <div className="flex flex-col space-y-3">
+              {/* Right Calm 2-Tab Inspector — scrolls independently so the Go board never moves */}
+              <div className="flex min-w-0 flex-col space-y-3 md:max-h-[calc(100vh-3rem)] md:overflow-y-auto md:pr-1">
                 {/* Clean Tab Switcher */}
-                <div className="flex items-center justify-between gap-2 border-b border-stone-100 pb-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 bg-white pb-2.5 md:sticky md:top-0 md:z-10">
                   <div className="inline-flex rounded-lg bg-stone-100 p-0.5 text-xs font-semibold">
                     <button
                       type="button"
@@ -3945,7 +4201,60 @@ export function SgfAutoSolveView() {
                   </div>
 
                   {detailTab === 'answers' && (
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={
+                          batchRunning ||
+                          (!activeItem.humanVerified && !canMarkHumanVerified(activeItem.moves))
+                        }
+                        onClick={() => handleToggleHumanVerified(activeItem.parsed.id, false)}
+                        title={
+                          activeItem.humanVerified
+                            ? locale === 'zh'
+                              ? '已人工审核（批量跑 AI 将自动跳过）；点击取消审核'
+                              : 'Human Verified (auto-skipped by batch AI); click to unverify'
+                            : canMarkHumanVerified(activeItem.moves)
+                              ? locale === 'zh'
+                                ? '标记本题答案已人工审核通过，后续批量跑 AI 将自动跳过'
+                                : 'Mark answers as Human Verified so batch AI runs skip this problem'
+                              : locale === 'zh'
+                                ? '需至少有 1 条确认的正解后才能标记已审核'
+                                : 'Requires at least one confirmed right answer first'
+                        }
+                        className={`cursor-pointer rounded-md border px-2.5 py-1 text-[11px] font-bold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                          activeItem.humanVerified
+                            ? 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700'
+                            : 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                        }`}
+                      >
+                        {activeItem.humanVerified
+                          ? locale === 'zh'
+                            ? '✅ 已人工审核'
+                            : locale === 'de'
+                              ? '✅ Geprüft'
+                              : '✅ Human Verified'
+                          : locale === 'zh'
+                            ? '✓ 人工审核通过'
+                            : locale === 'de'
+                              ? '✓ Als geprüft markieren'
+                              : '✓ Mark Verified'}
+                      </button>
+                      {!activeItem.humanVerified && canMarkHumanVerified(activeItem.moves) && (
+                        <button
+                          type="button"
+                          disabled={batchRunning}
+                          onClick={() => handleToggleHumanVerified(activeItem.parsed.id, true)}
+                          title={
+                            locale === 'zh'
+                              ? '标记本题已审核，并直接跳到下一道未审核题目'
+                              : 'Mark verified and jump to the next unverified problem'
+                          }
+                          className="cursor-pointer rounded-md border border-emerald-200 bg-white px-2 py-1 text-[11px] font-semibold text-emerald-800 transition hover:bg-emerald-50 disabled:opacity-40"
+                        >
+                          {locale === 'zh' ? '通过并下一题 →' : 'Verify & Next →'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={batchRunning}
@@ -4002,6 +4311,156 @@ export function SgfAutoSolveView() {
                         {activeItem.parsed.warnings?.join('; ')}
                       </div>
                     )}
+
+                    {/* Original SGF Reference Answers pinned FIRST (right answers sorted to top — zero scrolling!) */}
+                    {activeItem.parsed.originalBranches &&
+                      activeItem.parsed.originalBranches.length > 0 && (
+                        <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold text-indigo-950">
+                              {locale === 'zh'
+                                ? `📖 原著答案 (${activeItem.parsed.originalBranches.length} 分支)`
+                                : locale === 'de'
+                                  ? `📖 Buch-Lösung (${activeItem.parsed.originalBranches.length})`
+                                  : `📖 Original Book (${activeItem.parsed.originalBranches.length})`}
+                            </h4>
+                            {activeComparison?.verdict === 'match' && (
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                ✅{' '}
+                                {locale === 'zh'
+                                  ? '首手一致'
+                                  : locale === 'de'
+                                    ? 'Gleicher erster Zug'
+                                    : 'Same first move'}{' '}
+                                {activeComparison.originalPrimary?.firstGtp}
+                              </span>
+                            )}
+                            {activeComparison?.verdict === 'diff' && (
+                              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                                ⚠️{' '}
+                                {locale === 'zh'
+                                  ? '首手不同'
+                                  : locale === 'de'
+                                    ? 'Anderer erster Zug'
+                                    : 'Different first move'}{' '}
+                                {activeComparison.originalPrimary?.firstGtp} ≠{' '}
+                                {activeItem.candidates[0]?.gtp ?? ''}
+                              </span>
+                            )}
+                            {activeComparison?.assumed && activeComparison.verdict !== 'none' && (
+                              <span className="text-[10px] text-stone-500">
+                                {locale === 'zh'
+                                  ? '原谱未注明正解，按第一条变化推测'
+                                  : locale === 'de'
+                                    ? 'Buch nennt keine Lösung; erste Variante angenommen'
+                                    : 'Book states no answer; first line assumed'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="space-y-1">
+                            {activeItem.parsed.originalBranches
+                              .map((ob, origIdx) => ({ ob, origIdx }))
+                              .sort((a, b) => {
+                                const rank = (o: OriginalSgfBranch) =>
+                                  o.hintOutcome === 'right'
+                                    ? o.assumed
+                                      ? 1
+                                      : 0
+                                    : o.hintOutcome === 'wrong'
+                                      ? 3
+                                      : 2;
+                                return rank(a.ob) - rank(b.ob) || a.origIdx - b.origIdx;
+                              })
+                              .map(({ ob, origIdx }) => {
+                                const isPreviewingOrig = activeOrigBranchIdx === origIdx;
+                                return (
+                                  <div
+                                    key={`${origIdx}-${ob.firstGtp}`}
+                                    onClick={() => {
+                                      playStoneClick();
+                                      setActiveCandIdx(null);
+                                      setActiveVarIdx(0);
+                                      setActiveOrigBranchIdx(origIdx);
+                                      setPlayStep(Math.min(1, ob.moves.length));
+                                    }}
+                                    className={`cursor-pointer rounded-lg border px-2.5 py-1.5 transition ${
+                                      isPreviewingOrig
+                                        ? 'border-indigo-700 bg-white'
+                                        : ob.hintOutcome === 'right'
+                                          ? 'border-emerald-200 bg-emerald-50/50 hover:bg-white'
+                                          : 'border-indigo-100 bg-white/80 hover:bg-white'
+                                    }`}
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                                        <span
+                                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                            ob.hintOutcome === 'wrong'
+                                              ? 'bg-rose-100 text-rose-800'
+                                              : ob.hintOutcome === 'right'
+                                                ? 'bg-emerald-100 text-emerald-800'
+                                                : 'bg-stone-100 text-stone-700'
+                                          }`}
+                                        >
+                                          {ob.hintOutcome === 'wrong'
+                                            ? '原·错'
+                                            : ob.hintOutcome === 'right'
+                                              ? ob.assumed
+                                                ? '原·首'
+                                                : '原·正'
+                                              : ob.label}
+                                        </span>
+                                        <span className="shrink-0 font-mono font-bold text-stone-900">
+                                          {ob.firstGtp}
+                                        </span>
+                                        <span className="truncate font-mono text-[10px] text-stone-500">
+                                          {ob.pv.join(' → ')}
+                                        </span>
+                                      </div>
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleAdoptOriginalBranch(ob, 'right');
+                                          }}
+                                          title={
+                                            locale === 'zh'
+                                              ? '直接采用该原谱分支作为第 1 正解'
+                                              : 'Adopt as #1 right move'
+                                          }
+                                          className="cursor-pointer rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-700"
+                                        >
+                                          {locale === 'zh' ? '采用正解' : 'Use ✓'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleAdoptOriginalBranch(ob, 'wrong');
+                                          }}
+                                          title={
+                                            locale === 'zh'
+                                              ? '直接采用该原谱分支作为错解反击图'
+                                              : 'Adopt as wrong refutation'
+                                          }
+                                          className="cursor-pointer rounded border border-rose-300 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-800 hover:bg-rose-100"
+                                        >
+                                          {locale === 'zh' ? '采用错解' : 'Use ✕'}
+                                        </button>
+                                      </div>
+                                    </div>
+                                    {ob.comment && (
+                                      <p className="mt-0.5 line-clamp-2 text-[10px] text-stone-600">
+                                        {ob.comment}
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                          </div>
+                        </div>
+                      )}
 
                     {activeItem.candidates.length === 0 ? (
                       <div className="rounded-xl border border-dashed border-stone-200 bg-stone-50/70 px-4 py-10 text-center">
@@ -4170,139 +4629,6 @@ export function SgfAutoSolveView() {
                         })}
                       </div>
                     )}
-
-                    {/* Original SGF Side-by-Side Comparison (only if SGF had branches) */}
-                    {activeItem.parsed.originalBranches &&
-                      activeItem.parsed.originalBranches.length > 0 && (
-                        <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <h4 className="text-xs font-bold text-indigo-950">
-                              {locale === 'zh'
-                                ? `⚖️ 原 SGF 对照 (${activeItem.parsed.originalBranches.length} 分支)`
-                                : `⚖️ Original SGF (${activeItem.parsed.originalBranches.length})`}
-                            </h4>
-                            {activeComparison?.verdict === 'match' && (
-                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                                ✅{' '}
-                                {locale === 'zh'
-                                  ? '首手一致'
-                                  : locale === 'de'
-                                    ? 'Gleicher erster Zug'
-                                    : 'Same first move'}{' '}
-                                {activeComparison.originalPrimary?.firstGtp}
-                              </span>
-                            )}
-                            {activeComparison?.verdict === 'diff' && (
-                              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
-                                ⚠️{' '}
-                                {locale === 'zh'
-                                  ? '首手不同'
-                                  : locale === 'de'
-                                    ? 'Anderer erster Zug'
-                                    : 'Different first move'}{' '}
-                                {activeComparison.originalPrimary?.firstGtp} ≠{' '}
-                                {activeItem.candidates[0]?.gtp ?? ''}
-                              </span>
-                            )}
-                            {activeComparison?.assumed && activeComparison.verdict !== 'none' && (
-                              <span className="text-[10px] text-stone-500">
-                                {locale === 'zh'
-                                  ? '原谱没有注明正解，这里按第一条变化推测'
-                                  : locale === 'de'
-                                    ? 'Das Buch nennt keine Lösung; verglichen wird mit seiner ersten Variante'
-                                    : 'The book states no answer; its first line is assumed to be it'}
-                              </span>
-                            )}
-                          </div>
-                          <div className="space-y-1">
-                            {activeItem.parsed.originalBranches.map((ob, bIdx) => {
-                              const isPreviewingOrig = activeOrigBranchIdx === bIdx;
-                              return (
-                                <div
-                                  key={`${bIdx}-${ob.firstGtp}`}
-                                  onClick={() => {
-                                    playStoneClick();
-                                    setActiveCandIdx(null);
-                                    setActiveVarIdx(0);
-                                    setActiveOrigBranchIdx(bIdx);
-                                    setPlayStep(Math.min(1, ob.moves.length));
-                                  }}
-                                  className={`cursor-pointer rounded-lg border px-2.5 py-1.5 transition ${
-                                    isPreviewingOrig
-                                      ? 'border-indigo-700 bg-white'
-                                      : 'border-indigo-100 bg-white/80 hover:bg-white'
-                                  }`}
-                                >
-                                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-                                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                                      <span
-                                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                          ob.hintOutcome === 'wrong'
-                                            ? 'bg-rose-100 text-rose-800'
-                                            : ob.hintOutcome === 'right'
-                                              ? 'bg-emerald-100 text-emerald-800'
-                                              : 'bg-stone-100 text-stone-700'
-                                        }`}
-                                      >
-                                        {ob.hintOutcome === 'wrong'
-                                          ? '原·错'
-                                          : ob.hintOutcome === 'right'
-                                            ? ob.assumed
-                                              ? '原·首'
-                                              : '原·正'
-                                            : ob.label}
-                                      </span>
-                                      <span className="shrink-0 font-mono font-bold text-stone-900">
-                                        {ob.firstGtp}
-                                      </span>
-                                      <span className="truncate font-mono text-[10px] text-stone-500">
-                                        {ob.pv.join(' → ')}
-                                      </span>
-                                    </div>
-                                    <div className="flex shrink-0 items-center gap-1">
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          handleAdoptOriginalBranch(ob, 'right');
-                                        }}
-                                        title={
-                                          locale === 'zh'
-                                            ? '直接采用该原谱分支作为第 1 正解'
-                                            : 'Adopt as #1 right move'
-                                        }
-                                        className="cursor-pointer rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-700"
-                                      >
-                                        {locale === 'zh' ? '采用正解' : 'Use ✓'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          handleAdoptOriginalBranch(ob, 'wrong');
-                                        }}
-                                        title={
-                                          locale === 'zh'
-                                            ? '直接采用该原谱分支作为错解反击图'
-                                            : 'Adopt as wrong refutation'
-                                        }
-                                        className="cursor-pointer rounded border border-rose-300 bg-rose-50 px-1.5 py-0.5 text-[10px] font-bold text-rose-800 hover:bg-rose-100"
-                                      >
-                                        {locale === 'zh' ? '采用错解' : 'Use ✕'}
-                                      </button>
-                                    </div>
-                                  </div>
-                                  {ob.comment && (
-                                    <p className="mt-0.5 line-clamp-2 text-[10px] text-stone-600">
-                                      {ob.comment}
-                                    </p>
-                                  )}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
                   </div>
                 ) : (
                   /* Tab 2: Single Problem Details & Tags */

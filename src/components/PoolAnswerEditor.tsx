@@ -199,19 +199,21 @@ export function PoolAnswerEditor({
     'cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50';
 
   return (
-    <div className="grid gap-4 md:grid-cols-[minmax(0,440px)_minmax(0,1fr)]">
-      <div>
-        <AuthorGoBoard
-          boardSize={puzzle.boardSize}
-          stones={board.stones}
-          lastMove={board.lastMove}
-          branchMarkers={markers}
-          cropBounds={null}
-          interactive
-          activeTool="play"
-          playColor={board.toPlay}
-          onPointAction={handlePoint}
-        />
+    <div className="grid gap-4 md:grid-cols-[minmax(280px,440px)_minmax(0,1fr)] md:items-start">
+      <div className="md:sticky md:top-3 md:self-start">
+        <div className="mx-auto w-full max-w-[min(440px,calc(100vh-160px))]">
+          <AuthorGoBoard
+            boardSize={puzzle.boardSize}
+            stones={board.stones}
+            lastMove={board.lastMove}
+            branchMarkers={markers}
+            cropBounds={null}
+            interactive
+            activeTool="play"
+            playColor={board.toPlay}
+            onPointAction={handlePoint}
+          />
+        </div>
         <div className="mt-2 flex items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-1">
             <button
@@ -243,7 +245,7 @@ export function PoolAnswerEditor({
         </div>
       </div>
 
-      <div className="min-w-0 space-y-3">
+      <div className="min-w-0 space-y-3 md:max-h-[calc(100vh-10rem)] md:overflow-y-auto md:pr-1">
         <VariationTreeGraph
           roots={tree}
           boardSize={puzzle.boardSize}

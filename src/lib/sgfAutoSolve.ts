@@ -75,6 +75,8 @@ export interface TsumegoCollectionProblemEntry {
   topics: PuzzleTopic[];
   /** 'solved' = at least one first move is confirmed as right. */
   status: 'pending' | 'solved';
+  /** True once manually reviewed & locked by a teacher/admin (skipped by batch AI re-runs). */
+  humanVerified?: boolean;
   /** Unified interactive variation tree: contains BOTH right moves (with dual defenses) AND wrong moves (with deep refutations & comments). */
   moves: VariationMoveNode[];
   /** What a move missing from the tree means; absent = the exporter never said. */
@@ -122,6 +124,7 @@ export interface AcademyPuzzleDetails {
   focusBox?: FocusBox;
   ruleset?: GoRuleset;
   komi?: number;
+  humanVerified?: boolean;
 }
 
 /**
@@ -1299,6 +1302,7 @@ export function buildDraftFromSolvedCandidates(params: {
   /** The full answer tree. Falls back to a tree built from `candidates`. */
   moves?: readonly VariationMoveNode[];
   unlistedMoves?: UnlistedMoves;
+  humanVerified?: boolean;
   kataResult?: LivePositionCheckResult | null;
   title?: string;
   objective?: string;
@@ -1361,6 +1365,9 @@ export function buildDraftFromSolvedCandidates(params: {
     wrongMoves,
     moves,
     ...(params.unlistedMoves ? { unlistedMoves: params.unlistedMoves } : {}),
+    ...(params.humanVerified === true && hasRightAnswer(moves)
+      ? { humanVerified: true }
+      : {}),
     aiSummary: summary,
     explanation: summary,
     focusBox,
@@ -1410,6 +1417,7 @@ export interface CollectionBuildItemInput {
   /** The full answer tree (source of truth). Falls back to a tree built from `candidates`. */
   moves?: readonly VariationMoveNode[];
   unlistedMoves?: UnlistedMoves;
+  humanVerified?: boolean;
   /** 1-based place in the complete book; defaults to the position in `items`. */
   collectionIndex?: number;
   /** Set for problems that were imported with an ID. */
@@ -1459,6 +1467,7 @@ export function buildCollectionExport(params: {
       stage: it.stage,
       topics: it.topics.length > 0 ? [...it.topics] : ['死活'],
       status: isSolved ? 'solved' : 'pending',
+      ...(it.humanVerified === true && isSolved ? { humanVerified: true } : {}),
       moves,
       ...(it.unlistedMoves ? { unlistedMoves: it.unlistedMoves } : {}),
       ...(it.parsed.ruleset ? { ruleset: it.parsed.ruleset } : {}),
@@ -1704,6 +1713,7 @@ export function convertCollectionExportToFunWithTsumego(
         ...(prob.focusBox ? { focusBox: prob.focusBox } : {}),
         ...(prob.ruleset ? { ruleset: prob.ruleset } : {}),
         ...(prob.komi !== undefined ? { komi: prob.komi } : {}),
+        ...(prob.humanVerified === true ? { humanVerified: true } : {}),
       },
     });
   }
@@ -1983,6 +1993,7 @@ function parseNativeArray(entries: readonly unknown[]): ParsedCollectionJson {
       stage: readStage(own.stage),
       topics: readTopics(own.topics).length > 0 ? readTopics(own.topics) : ['死活'],
       status: hasRightAnswer(moves) ? 'solved' : 'pending',
+      ...(own.humanVerified === true && hasRightAnswer(moves) ? { humanVerified: true } : {}),
       moves,
       ...readUnlisted(p.unlistedMoves),
       ...readRules(own),
@@ -2055,6 +2066,7 @@ export function parseCollectionExportJson(rawText: string): ParsedCollectionJson
       stage: readStage(p.stage),
       topics: topics.length > 0 ? topics : ['死活'],
       status: hasRightAnswer(moves) ? 'solved' : 'pending',
+      ...(p.humanVerified === true && hasRightAnswer(moves) ? { humanVerified: true } : {}),
       moves,
       ...readUnlisted(p.unlistedMoves),
       ...readRules(p),
@@ -2247,6 +2259,7 @@ export function parseSolvedJsonForPoolImport(
         candidates: prob.candidates ?? [],
         moves: prob.moves,
         unlistedMoves: prob.unlistedMoves,
+        humanVerified: prob.humanVerified,
         title: prob.title,
         objective: prob.objective,
         levels: prob.levels,
