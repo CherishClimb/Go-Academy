@@ -7,16 +7,23 @@ import { spawn } from 'node:child_process';
 const PORT = process.env.E2E_PORT || '4173';
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
+const AUTH_PORT = process.env.E2E_AUTH_PORT || '9099';
+const FIRESTORE_PORT = process.env.E2E_FIRESTORE_PORT || '8080';
+
 const env = {
   ...process.env,
+  // `.env.local` holds the production Cloud Run addresses. Empty values here win over that file,
+  // so a test run can never reach (or pay for) the real engines.
+  VITE_ANALYSIS_API_URL: '',
+  VITE_SCORE_API_URL: '',
   VITE_USE_FIREBASE_EMULATOR: 'true',
   VITE_FIREBASE_PROJECT_ID: process.env.VITE_FIREBASE_PROJECT_ID || 'demo-fwga',
   VITE_FIREBASE_API_KEY: 'demo-fwga-api-key',
   VITE_FIREBASE_AUTH_DOMAIN: 'demo-fwga.firebaseapp.com',
   VITE_FIREBASE_APP_ID: '1:000000000000:web:demo',
-  VITE_FIREBASE_AUTH_EMULATOR_URL: 'http://127.0.0.1:9099',
+  VITE_FIREBASE_AUTH_EMULATOR_URL: `http://127.0.0.1:${AUTH_PORT}`,
   VITE_FIREBASE_FIRESTORE_EMULATOR_HOST: '127.0.0.1',
-  VITE_FIREBASE_FIRESTORE_EMULATOR_PORT: '8080',
+  VITE_FIREBASE_FIRESTORE_EMULATOR_PORT: FIRESTORE_PORT,
   E2E_BASE_URL: BASE_URL,
 };
 

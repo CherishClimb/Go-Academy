@@ -87,7 +87,7 @@ export async function deleteFsDoc(path: string): Promise<void> {
 export async function listFsDocs(
   collectionPath: string
 ): Promise<Array<{ name: string; fields?: Record<string, unknown> }>> {
-  const res = await fetch(`${FS_DOC_BASE}/${collectionPath}`, {
+  const res = await fetch(`${FS_DOC_BASE}/${collectionPath}?pageSize=300`, {
     headers: { Authorization: 'Bearer owner' },
   });
   if (!res.ok) {
@@ -97,6 +97,65 @@ export async function listFsDocs(
     documents?: Array<{ name: string; fields?: Record<string, unknown> }>;
   };
   return json.documents ?? [];
+}
+
+function fromFsValue(v: Record<string, any>): unknown {
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('timestampValue' in v) return new Date(v.timestampValue as string);
+  if ('arrayValue' in v) return (v.arrayValue.values ?? []).map(fromFsValue);
+  if ('mapValue' in v) return fromFsFields(v.mapValue.fields ?? {});
+  return Object.values(v)[0];
+}
+
+function fromFsFields(fields: Record<string, any>): Record<string, any> {
+  return Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, fromFsValue(v)]));
+}
+
+/** One document as plain values. Throws when it does not exist. */
+export async function getFsDoc(path: string): Promise<Record<string, any>> {
+  const res = await fetch(`${FS_DOC_BASE}/${path}`, {
+    headers: { Authorization: 'Bearer owner' },
+  });
+  if (!res.ok) throw new Error(`getFsDoc(${path}) failed: ${res.status} ${await res.text()}`);
+  return fromFsFields(((await res.json()) as { fields?: Record<string, any> }).fields ?? {});
+}
+
+/**
+ * Writes some fields of a document as a signed-in user, so the security rules decide. The named
+ * time fields get the time of the request, like `serverTimestamp()`. Returns null or the refusal.
+ */
+export async function updateFsDocAsUser(
+  path: string,
+  idToken: string,
+  patch: Record<string, unknown>,
+  timeFields: readonly string[] = ['updatedAt']
+): Promise<string | null> {
+  const fields = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, toFsValue(v)]));
+  const res = await fetch(`${FS_DOC_BASE}:commit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+    body: JSON.stringify({
+      writes: [{
+        update: { name: `projects/${PROJECT_ID}/databases/(default)/documents/${path}`, fields },
+        updateMask: { fieldPaths: Object.keys(fields) },
+        updateTransforms: timeFields.map((fieldPath) => ({ fieldPath, setToServerValue: 'REQUEST_TIME' })),
+      }],
+    }),
+  });
+  if (res.ok) return null;
+  const message = await res.text();
+  if (res.status !== 403) throw new Error(`update of ${path}: ${res.status} ${message}`);
+  return message;
+}
+
+/** Replaces the security rules of the emulator, until it starts again or its rules file changes. */
+export async function setRules(content: string): Promise<void> {
+  const res = await fetch(`${FS_EMU}/emulator/v1/projects/${PROJECT_ID}:securityRules`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner' },
+    body: JSON.stringify({ rules: { files: [{ name: 'firestore.rules', content }] } }),
+  });
+  if (!res.ok) throw new Error(`setRules failed: ${res.status} ${await res.text()}`);
 }
 
 export async function getFsDocAsUser(
