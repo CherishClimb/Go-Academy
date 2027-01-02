@@ -115,6 +115,6 @@ Afterwards delete the 8 imported games from the library. They are test data.
 
 ## Before this goes live
 
-- `firestore.rules` and Hosting both need a deployment; finding 1 is fixed in production only by the rules.
+- Deployed on 2027-01-02 from commit `30f333f`: first `firestore.rules`, then Hosting. The live files match the build and signed-out reads are refused (403). Closing a game as a class teacher who is not an admin was not tried in production.
 - Games that are in the scoring phase during the deployment keep the score stored for them.
 - Order: rules first, then Hosting. The new rules accept everything the current website writes.
